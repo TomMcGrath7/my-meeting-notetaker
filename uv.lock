@@ -4,8 +4,8 @@ requires-python = ">=3.10"
 
 [[package]]
 name = "llm-seam"
-version = "0.14.0"
-source = { git = "https://github.com/TomMcGrath7/llm-seam?rev=v0.14.0#90dc52b6510b4a46150da5f9095ccb31b65bff6b" }
+version = "0.14.1"
+source = { git = "https://github.com/TomMcGrath7/llm-seam?rev=v0.14.1#0706a2b3c1e25f0359648798ae4eac56a7e3bf28" }
 
 [[package]]
 name = "my-meeting-notetaker"
@@ -22,7 +22,7 @@ llm-seam = [
 
 [package.metadata]
 requires-dist = [
-    { name = "llm-seam", marker = "extra == 'llm-seam'", git = "https://github.com/TomMcGrath7/llm-seam?rev=v0.14.0" },
+    { name = "llm-seam", marker = "extra == 'llm-seam'", git = "https://github.com/TomMcGrath7/llm-seam?rev=v0.14.1" },
     { name = "pyyaml", specifier = ">=6.0" },
 ]
 provides-extras = ["llm-seam"]
