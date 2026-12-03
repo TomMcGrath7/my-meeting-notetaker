@@ -13,8 +13,11 @@ dependencies = [
 # OPTIONAL, and only installable with access to the private llm-seam repo.
 # Adds --llm-backend claude-cli and the context-sizing --llm-backend ollama;
 # see requirements-llm-seam.txt and "Do you have access to llm-seam?" in the README.
+# Pinned to a release tag so `uv sync` resolves anywhere. To develop against a
+# sibling checkout, keep an uncommitted local override (e.g.
+# `uv pip install -e ../llm-seam` after syncing); do not commit a path here.
 llm-seam = [
-    "llm-seam @ git+https://github.com/TomMcGrath7/llm-seam@v0.12.0",
+    "llm-seam @ git+https://github.com/TomMcGrath7/llm-seam@v0.14.0",
 ]
 
 [tool.uv]
