@@ -17,7 +17,7 @@ dependencies = [
 # sibling checkout, keep an uncommitted local override (e.g.
 # `uv pip install -e ../llm-seam` after syncing); do not commit a path here.
 llm-seam = [
-    "llm-seam @ git+https://github.com/TomMcGrath7/llm-seam@v0.14.1",
+    "llm-seam @ git+https://github.com/TomMcGrath7/llm-seam@v0.15.0",
 ]
 
 [tool.uv]
