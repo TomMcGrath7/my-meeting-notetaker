@@ -83,7 +83,7 @@ itself (llm-seam requires it; the macOS system `python3` is 3.9 and will not do)
 uv sync --extra llm-seam
 ```
 
-That pins llm-seam to a release tag (`v0.14.1`; the context-size option the
+That pins llm-seam to a release tag (`v0.15.0`; the context-size option the
 notetaker needs arrived in `v0.8.0`). With llm-seam checked out beside this repo,
 `uv pip install -e ../llm-seam` follows that checkout instead (until the next
 `uv sync`). `scripts/process.sh`, which DropMemo and the Shortcut call, runs
