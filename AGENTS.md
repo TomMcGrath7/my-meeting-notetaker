@@ -1,0 +1,57 @@
+# my-meeting-notetaker: instructions for agents
+
+## What this is
+
+A post-meeting note taker for macOS on Apple Silicon. You record a meeting as a voice memo,
+and after the call `notetaker.py` processes it in stages: ffmpeg, then the `speech` CLI
+(speech-swift) for denoise, diarization, voice activity and word alignment, all on the
+device. Only text leaves the machine, for the LLM steps: speaker relabelling, translation to
+English and the notes. Those can run on Anthropic, a Claude subscription (`claude-cli`), or a
+local Ollama model. Each stage loads one model and releases it, to keep RAM low. An optional
+second recording of the same meeting can be merged in (`--second`). DropMemo is a small macOS
+app on top of the same pipeline.
+
+## Running and testing
+
+- System tools: `brew install soniqo/tap/speech` and `brew install ffmpeg`.
+- Python deps: `uv sync` (only PyYAML). The optional `llm-seam` extra is a private repo:
+  `uv sync --extra llm-seam`. Without uv: `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`.
+- Check the `speech` output formats first on a new speech-swift version:
+  `python3 notetaker.py check meeting.m4a`
+- Full run: `python3 notetaker.py run meeting.m4a --config config.yaml --out-dir ./out`
+- Re-run only the LLM steps: `python3 notetaker.py run --from-json out/pipeline.json --config config.yaml`
+- Alignment report on a past run: `python3 notetaker.py align-report <out-dir>/pipeline.json`
+- Wrapper used by DropMemo and the Shortcut: `scripts/process.sh <audio> [notetaker flags]`
+- Build the app: `scripts/build_dropmemo.sh` (add `--install` to replace `/Applications/DropMemo.app`)
+- Tests: `python3 -m unittest discover -s tests -v`. Stdlib unittest, no audio, model or
+  network. Tests that need llm-seam are skipped when it is not installed. To run them all:
+  `uv run -q --with-requirements requirements.txt --with-requirements requirements-llm-seam.txt python -m unittest discover -s tests`
+- `BRAIN_INTERFACE.md` gives the brain's test command:
+  `uv run -q --with-requirements requirements.txt python -m unittest discover -s tests`
+
+## Layout
+
+- `notetaker.py`: the whole pipeline and CLI (`check`, `align-report`, `run`). A script, not a package.
+- `tests/test_notetaker.py`: the suite. `tests/fixtures/`: captured real `speech` output the parsers are pinned to.
+- `DropMemo/DropMemoApp.swift`: the macOS app (built with `swiftc`, no Xcode).
+- `scripts/process.sh`: the single entry point for front-ends; defaults come from env vars.
+- `scripts/build_dropmemo.sh`: builds `build/DropMemo.app`.
+- `config.example.yaml`: template for participants and meeting context.
+- `docs/`: decision logs (transcript cut quality, merging two recordings). Read before
+  re-investigating those problems.
+- `BRAIN_INTERFACE.md`: how Personal-AI-Brain runs code tasks here.
+- `requirements.txt`, `requirements-llm-seam.txt`, `pyproject.toml`, `uv.lock`: dependencies.
+
+## Conventions
+
+- Python 3.10 or newer (llm-seam needs it; the macOS system python3 is 3.9). Stdlib plus PyYAML.
+- `llm-seam` is pinned to a release tag in both `pyproject.toml` and
+  `requirements-llm-seam.txt`. Keep the two in step. Never commit a local path source.
+- Meeting content is private. `config.yaml`, `config.*.yaml`, `out/`, `out-*/`, audio files
+  and `pipeline.json` are gitignored: never commit them or copy their content anywhere.
+  Only `config.example.yaml` is tracked.
+- Credentials come from the environment (`ANTHROPIC_API_KEY` for the anthropic backend);
+  there is no `.env` file.
+- Per the README: never run `speech transcribe` on a whole long file; the pipeline chunks it.
+- If a new speech-swift version changes its output format, re-capture the fixtures.
+- Commit messages and PR descriptions: no em or en dashes, and no Co-Authored-By or other AI attribution lines.
