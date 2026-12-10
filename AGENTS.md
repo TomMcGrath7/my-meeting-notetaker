@@ -55,3 +55,8 @@ app on top of the same pipeline.
 - Per the README: never run `speech transcribe` on a whole long file; the pipeline chunks it.
 - If a new speech-swift version changes its output format, re-capture the fixtures.
 - Commit messages and PR descriptions: no em or en dashes, and no Co-Authored-By or other AI attribution lines.
+- PR titles, and the squash commit each becomes: `type(scope): what changed, in plain words`.
+  Types: feat, fix, docs, refactor, test, perf, chore, ci, build, revert; `!` after the type or
+  scope marks a breaking change. Scope is optional, one word for the area (`billing`, `ingest`).
+  After the colon, a sentence a reader understands without opening the diff, never "fix: updates"
+  or a list of files. A pure version-bump or release PR is `chore(release): X.Y.Z`.
