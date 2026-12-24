@@ -1,0 +1,208 @@
+import Foundation
+import MeetingKit
+#if canImport(Glibc)
+import Glibc
+#elseif canImport(Darwin)
+import Darwin
+#endif
+
+/// Where a command writes: results to `out`, everything else to `err`.
+public struct Console: Sendable {
+    public var out: @Sendable (String) -> Void
+    public var err: @Sendable (String) -> Void
+    /// Whether `out` is a terminal, so that matches may be shown in bold.
+    public var isTerminal: Bool
+    public init(out: @escaping @Sendable (String) -> Void, err: @escaping @Sendable (String) -> Void, isTerminal: Bool = false) {
+        self.out = out
+        self.err = err
+        self.isTerminal = isTerminal
+    }
+
+    /// The real one. Nothing is held back: `follow` and the MCP server are read while they run.
+    public static var standard: Console {
+        Console(out: { text in
+            guard put(text, 1) else {
+                // A full disk behind `meetings transcript last > file` must not look like a short meeting.
+                _ = put("meetings: the output could not be written: \(String(cString: strerror(errno))).\n", 2)
+                exit(1)
+            }
+        }, err: { _ = put($0, 2) }, isTerminal: isatty(1) == 1)
+    }
+
+    private static func put(_ text: String, _ file: Int32) -> Bool {
+        var rest = Array(text.utf8)[...]
+        while !rest.isEmpty {
+            let n = rest.withUnsafeBytes { write(file, $0.baseAddress, $0.count) }
+            if n >= 0 { rest = rest.dropFirst(n); continue }
+            if errno == EAGAIN {
+                // The other end made the pipe non-blocking and is slow.
+                var p = pollfd(fd: file, events: Int16(POLLOUT), revents: 0)
+                _ = poll(&p, 1, 1000)
+            } else if errno != EINTR { return false }
+        }
+        return true
+    }
+}
+
+/// The command was typed wrongly: exit code 2.
+struct UsageProblem: Error, CustomStringConvertible {
+    let description: String
+    init(_ sentence: String) { description = sentence }
+}
+
+struct CommandSpec: Sendable {
+    let name: String
+    /// What stands behind the name in the help: `<id>`.
+    let words: String
+    let about: String
+    /// Options with a value: name, what the value is called, explanation.
+    var options: [(name: String, value: String, about: String)] = []
+    var details = ""
+
+    static let all: [CommandSpec] = [
+        CommandSpec(name: "list", words: "", about: "The meetings, newest first", options: [
+            ("from", "date", "Only meetings from this day on"),
+            ("to", "date", "Only meetings up to and including this day"),
+            ("person", "name", "Only with this guest (part of the name or address)"),
+            ("app", "name", "Only calls in this app"),
+            ("title", "text", "Only titles with this text"),
+            ("limit", "n", "How many (20)"),
+        ]),
+        CommandSpec(name: "show", words: "<meeting>", about: "The facts of one meeting: times, people, files, problems"),
+        CommandSpec(name: "transcript", words: "<meeting>", about: "What was said, with the line numbers summaries point to", options: [
+            ("from", "time", "Start at this time in the recording, like 12:30"),
+            ("to", "time", "Stop at this time"),
+            ("lines", "a-b", "Only these line numbers: 12 or 12-30"),
+        ]),
+        CommandSpec(name: "summary", words: "<meeting>", about: "The summary"),
+        CommandSpec(name: "notes", words: "<meeting>", about: "What you typed yourself"),
+        CommandSpec(name: "search", words: "<words...>", about: "Find words in titles, people, transcripts, summaries and notes", options: [
+            ("from", "date", "Only meetings from this day on"),
+            ("to", "date", "Only meetings up to and including this day"),
+            ("person", "name", "Only meetings where this person was a guest or spoke"),
+            ("app", "name", "Only calls in this app"),
+            ("limit", "n", "How many (20)"),
+            ("skip", "n", "Leave out the first n, for the next page"),
+        ], details: """
+            Put a phrase in quotes: meetings search '"second floor" landlord'. Case and accents do not matter, and
+            the last word may be the beginning of one. The first search builds an index, which can take a while.
+            """),
+        CommandSpec(name: "follow", words: "[meeting]", about: "Print the lines of a running call as they come, until it ends"),
+        CommandSpec(name: "path", words: "<meeting> [transcript|summary|notes|facts|audio]", about: "Where the files are"),
+        CommandSpec(name: "summarise", words: "<meeting>", about: "Write the summary with a model of Ollama on this machine", options: [
+            ("model", "name", "Which model (`ollama list` shows the ones you have). There is no default"),
+            ("server", "address", "Where Ollama listens (OLLAMA_HOST, or 127.0.0.1:11434)"),
+            ("language", "name", "Write in this language instead of that of the meeting"),
+            ("window", "tokens", "Largest window to ask for (32768). More needs more memory, less means more parts"),
+        ]),
+        CommandSpec(name: "doctor", words: "", about: "Check what is there and what is missing"),
+        CommandSpec(name: "mcp", words: "", about: "Serve the meetings to an agent: Model Context Protocol on stdin and stdout, read only"),
+        CommandSpec(name: "version", words: "", about: "The version of this program"),
+    ]
+
+    static let everywhere: [(name: String, value: String, about: String)] = [
+        ("root", "folder", "The folder with the meetings (MEETINGS_HOME, or ~/Meetings)"),
+    ]
+
+    var help: String {
+        var out = "\(about).\n\nUsage: meetings \(name)\(words.isEmpty ? "" : " \(words)")\((options.isEmpty ? "" : " [options]"))\n\nOptions:\n"
+        for o in options + Self.everywhere { out += Self.row("--\(o.name) <\(o.value)>", o.about) }
+        if name != "mcp" { out += Self.row("--json", "Answer as JSON") }
+        if words.contains("meeting") { out += "\n<meeting> is an id, a part of one that fits a single meeting, or \"last\".\n" }
+        return out + (details.isEmpty ? "" : "\n\(details)\n")
+    }
+
+    private static func row(_ left: String, _ right: String) -> String {
+        "  \(left)\(String(repeating: " ", count: max(2, 22 - left.count)))\(right)\n"
+    }
+
+    static var overview: String {
+        "Your meetings: transcripts, summaries and search, from the plain files on this machine.\n\nUsage: meetings <command> [options]\n\nCommands:\n"
+            + all.map { row($0.name, $0.about) }.joined()
+            + "\nOptions for every command:\n" + everywhere.map { row("--\($0.name) <\($0.value)>", $0.about) }.joined()
+            + row("--json", "Answer as JSON") + row("--help", "Explain a command")
+            + "\nExit codes: 0 good, 1 not found or failed, 2 typed wrongly.\n"
+    }
+}
+
+/// What was typed, sorted out.
+struct Typed {
+    var words: [String] = []
+    var values: [String: String] = [:]
+    var json = false
+    var help = false
+
+    init(_ arguments: [String], _ spec: CommandSpec?) throws {
+        let known = Set(((spec?.options ?? []) + CommandSpec.everywhere).map(\.name))
+        var rest = arguments[...]
+        while let arg = rest.popFirst() {
+            if arg == "--" { words += rest; break }
+            if arg == "--json" { json = true; continue }
+            if arg == "--help" || arg == "-h" { help = true; continue }
+            guard arg.hasPrefix("-"), arg.count > 1 else { words.append(arg); continue }
+            let parts = arg.drop { $0 == "-" }.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            guard arg.hasPrefix("--"), let name = parts.first, known.contains(name) else {
+                throw UsageProblem("There is no option \(arg)\(spec.map { " for \"meetings \($0.name)\"" } ?? "").")
+            }
+            guard let value = parts.count == 2 ? parts[1] : rest.popFirst(), !value.isEmpty else { throw UsageProblem("--\(name) needs a value.") }
+            values[name] = value
+        }
+    }
+
+    func number(_ name: String, _ range: ClosedRange<Int>) throws -> Int? {
+        guard let text = values[name] else { return nil }
+        guard let n = Int(text), range.contains(n) else { throw UsageProblem("--\(name) must be a whole number from \(range.lowerBound) to \(range.upperBound), not \"\(text)\".") }
+        return n
+    }
+}
+
+extension MeetingTools {
+    /// The `meetings` command. Returns the exit code: 0 good, 1 not found or failed, 2 typed wrongly.
+    public static func run(_ arguments: [String], environment: [String: String] = ProcessInfo.processInfo.environment,
+                           console: Console = .standard, timeZone: TimeZone = .current,
+                           now: @escaping @Sendable () -> Date = { Date() }) async -> Int32 {
+        do {
+            // The command may stand behind options: `meetings --json list`.
+            let first = firstWord(arguments)
+            let spec = CommandSpec.all.first { $0.name == (first == "summarize" ? "summarise" : first) }
+            guard let spec else {
+                if arguments == ["--version"] { console.out("meetings \(version)\n"); return 0 }
+                let typed = try Typed(arguments, nil)
+                if let word = typed.words.first, word != "help" { throw UsageProblem("There is no command \"\(SafeText.line(word))\".") }
+                if typed.words.count > 1 {
+                    guard let wanted = CommandSpec.all.first(where: { $0.name == typed.words[1] }) else { throw UsageProblem("There is no command \"\(SafeText.line(typed.words[1]))\".") }
+                    console.out(wanted.help)
+                    return 0
+                }
+                if typed.words.isEmpty, !typed.help { console.err(CommandSpec.overview); return 2 }
+                console.out(CommandSpec.overview)
+                return 0
+            }
+            var typed = try Typed(arguments, spec)
+            typed.words.removeFirst()
+            if typed.help { console.out(spec.help); return 0 }
+            let root = typed.values["root"].map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true) }
+                ?? MeetingStore.defaultRoot(environment)
+            let store = MeetingStore(root: root, timeZone: timeZone)
+            let library = Library(store: store, index: SearchIndex(store: store, file: SearchIndex.defaultFile(for: store.root, environment)),
+                                  clock: Clockwork(timeZone: timeZone, now: now))
+            return try await Command(typed: typed, library: library, console: console, environment: environment).run(spec)
+        } catch let problem as UsageProblem {
+            console.err("meetings: \(SafeText.line(problem.description)) See `meetings help`.\n")
+            return 2
+        } catch {
+            console.err("meetings: \(SafeText.line("\(error)"))\n")
+            return 1
+        }
+    }
+
+    /// The first word that is not an option or the value of one.
+    private static func firstWord(_ arguments: [String]) -> String? {
+        var rest = arguments[...]
+        while let arg = rest.popFirst() {
+            if !arg.hasPrefix("-") { return arg }
+            if CommandSpec.everywhere.contains(where: { "--\($0.name)" == arg }) { _ = rest.popFirst() }
+        }
+        return nil
+    }
+}
