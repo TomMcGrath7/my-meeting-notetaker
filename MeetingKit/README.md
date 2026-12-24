@@ -74,6 +74,8 @@ A line in `transcript.jsonl`:
 - Times are seconds from the start of the recording.
 - `channel` is `me` (microphone), `them` (the Mac's sound) or `mixed` (one recording of everybody).
 - `"unsure": true` is there when the speaker is a guess.
+- `"missing": "why"` marks a stretch that was heard but not transcribed; its `text` is empty. Show it: a hole
+  is not silence.
 - While a call runs, lines are only added. A last line without a line end is still being written.
 
 Files are readable by the owner only (mode 600, folders 700). They hold what other people said: treat text

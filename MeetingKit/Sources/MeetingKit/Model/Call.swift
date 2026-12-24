@@ -5,10 +5,20 @@ public struct MicUser: Hashable, Codable, Sendable {
     /// The app's bundle id, or the path of a program without one.
     public var bundleID: String
     public var name: String?
-    public init(bundleID: String, name: String? = nil) {
+    /// True while the program also plays sound. A messenger that records a voice message does not; one
+    /// in a call does.
+    public var isPlaying: Bool
+    public init(bundleID: String, name: String? = nil, isPlaying: Bool = false) {
         self.bundleID = bundleID
         self.name = name
+        self.isPlaying = isPlaying
     }
+}
+
+/// Which programs use the microphone: Core Audio on the Mac, a script in a test.
+public protocol MicUseSource: Sendable {
+    /// The whole set, once at the start and again at every change. Never holds this app itself.
+    var users: AsyncStream<Set<MicUser>> { get }
 }
 
 /// An entry in the calendar, already freed of the calendar's own oddities.

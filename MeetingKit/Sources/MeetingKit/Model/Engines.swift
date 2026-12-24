@@ -6,8 +6,9 @@ import Foundation
 public enum LiveEvent: Sendable, Equatable {
     /// A guess at the line being spoken now. Replaces the previous guess of the same channel.
     case partial(channel: AudioChannel, start: Double, text: String)
-    /// The line is done and will not change. Its words carry times when the engine knows them.
-    case final(channel: AudioChannel, start: Double, end: Double, text: String, words: [Word])
+    /// The line is done and will not change. Its words carry times when the engine knows them. `speaker`
+    /// is the engine's own label for the voice ("1", "2"), nil when it cannot tell voices apart.
+    case final(channel: AudioChannel, start: Double, end: Double, text: String, words: [Word], speaker: String?)
     /// This stretch was not transcribed (the engine fell behind or failed). It must show as a hole in
     /// the transcript, never as silence.
     case missed(channel: AudioChannel, start: Double, end: Double, reason: String)

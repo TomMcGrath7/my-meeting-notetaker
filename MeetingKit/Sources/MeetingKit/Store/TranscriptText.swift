@@ -9,6 +9,10 @@ public enum TranscriptText {
         }
         if lines.isEmpty { return out + "Nothing was transcribed.\n" }
         for block in blocks(lines) {
+            if let why = block.missing {
+                out += "*[\(clock(block.start)) to \(clock(block.end)) not transcribed: \(oneLine(why))]*\n\n"
+                continue
+            }
             let doubt = block.unsure ? " (speaker not certain)" : ""
             out += "**\(oneLine(block.speaker))** [\(clock(block.start))]\(doubt)\n\(oneLine(block.text))\n\n"
         }
@@ -18,24 +22,27 @@ public enum TranscriptText {
     public struct Block: Equatable, Sendable {
         public var speaker: String
         public var start: Double
+        public var end: Double
         public var text: String
         public var unsure: Bool
+        public var missing: String?
         public var lineIDs: [Int]
     }
 
     /// Lines of one speaker in a row become one block; a pause over 30 seconds starts a new one, so
-    /// that the times stay useful in a long monologue.
+    /// that the times stay useful in a long monologue. A stretch that was not transcribed stands alone.
     public static func blocks(_ lines: [TranscriptLine]) -> [Block] {
         var out: [Block] = []
         var lastEnd = 0.0
         for line in lines {
-            if let last = out.indices.last, out[last].speaker == line.speaker, out[last].unsure == line.unsure,
+            if let last = out.indices.last, line.missing == nil, out[last].missing == nil, out[last].speaker == line.speaker, out[last].unsure == line.unsure,
                line.start - lastEnd <= 30, out[last].text.count < 1200 {
                 out[last].text += " " + line.text
+                out[last].end = max(out[last].end, line.end)
                 out[last].lineIDs.append(line.id)
             } else {
-                out.append(Block(speaker: line.speaker, start: line.start, text: line.text,
-                                 unsure: line.unsure, lineIDs: [line.id]))
+                out.append(Block(speaker: line.speaker, start: line.start, end: line.end, text: line.text,
+                                 unsure: line.unsure, missing: line.missing, lineIDs: [line.id]))
             }
             lastEnd = max(lastEnd, line.end)
         }

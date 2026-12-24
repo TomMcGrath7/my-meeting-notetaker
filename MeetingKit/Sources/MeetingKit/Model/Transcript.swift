@@ -35,9 +35,12 @@ public struct TranscriptLine: Codable, Hashable, Sendable, Identifiable {
     public var text: String
     /// True when the speaker is a guess the reader should check.
     public var unsure: Bool
+    /// Set when this stretch was heard but not transcribed: why, in plain words. `text` is empty then.
+    /// Every reader must show it, so that a hole is never taken for silence.
+    public var missing: String?
 
     public init(id: Int, channel: AudioChannel, speaker: String, start: Double, end: Double,
-                text: String, unsure: Bool = false) {
+                text: String, unsure: Bool = false, missing: String? = nil) {
         self.id = id
         self.channel = channel
         self.speaker = speaker
@@ -45,9 +48,10 @@ public struct TranscriptLine: Codable, Hashable, Sendable, Identifiable {
         self.end = end
         self.text = text
         self.unsure = unsure
+        self.missing = missing
     }
 
-    private enum CodingKeys: String, CodingKey { case id, channel, speaker, start, end, text, unsure }
+    private enum CodingKeys: String, CodingKey { case id, channel, speaker, start, end, text, unsure, missing }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -58,6 +62,7 @@ public struct TranscriptLine: Codable, Hashable, Sendable, Identifiable {
         end = try c.decode(Double.self, forKey: .end)
         text = try c.decode(String.self, forKey: .text)
         unsure = try c.decodeIfPresent(Bool.self, forKey: .unsure) ?? false
+        missing = try c.decodeIfPresent(String.self, forKey: .missing)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -69,6 +74,7 @@ public struct TranscriptLine: Codable, Hashable, Sendable, Identifiable {
         try c.encode(end, forKey: .end)
         try c.encode(text, forKey: .text)
         if unsure { try c.encode(unsure, forKey: .unsure) }
+        try c.encodeIfPresent(missing, forKey: .missing)
     }
 }
 

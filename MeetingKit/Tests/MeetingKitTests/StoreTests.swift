@@ -125,6 +125,18 @@ func line(_ id: Int, _ speaker: String, _ start: Double, _ text: String, channel
         #expect(try t.store.text(at: files.transcriptText)!.contains("**Me** [00:00]\nHello again"))
     }
 
+    @Test func aHoleInTheTranscriptIsShownNotHidden() throws {
+        let t = TempStore()
+        let m = try t.store.create(title: "Call", start: christmasEve)
+        var hole = line(2, "Them", 2, "")
+        hole.missing = "the engine fell behind"
+        try t.store.replaceTranscript(m.id, with: [line(1, "Them", 0, "Before"), hole, line(3, "Them", 4, "after")], madeBy: "test")
+        #expect(try t.store.transcript(m.id).map(\.missing) == [nil, "the engine fell behind", nil])
+        let text = try t.store.text(at: t.store.files(m.id).transcriptText)!
+        #expect(text.contains("*[00:02 to 00:04 not transcribed: the engine fell behind]*"))
+        #expect(TranscriptText.blocks(try t.store.transcript(m.id)).map(\.text) == ["Before", "", "after"])
+    }
+
     @Test func onlyTheOwnerCanReadTheFiles() throws {
         let t = TempStore()
         let m = try t.store.create(title: "Call", start: christmasEve)
