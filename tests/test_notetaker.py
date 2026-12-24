@@ -2337,6 +2337,328 @@ class TestProcessSh(unittest.TestCase):
         self.assertEqual(args[-1], "--denoise")
         self.assertTrue(out[-1].startswith("OUT_DIR="), out)
 
+    def test_a_failed_run_still_says_where_the_transcript_is(self):
+        args, out, code = self._run(FAILS="3", WRITES="1")
+        self.assertEqual(code, 3)
+        self.assertEqual(out[-1], "OUT_DIR=" + args[args.index("--out-dir") + 1])
+        # with nothing written there is no folder to point at
+        _, out, code = self._run(FAILS="1")
+        self.assertEqual(code, 1)
+        self.assertFalse([line for line in out if line.startswith("OUT_DIR=")])
+
+
+# --------------------------------------------------------------------------- #
+# `run` as a whole: the work is kept, whatever step fails
+# --------------------------------------------------------------------------- #
+
+class _Run(unittest.TestCase):
+    """`run` on a recording with the audio tools faked, so everything from the
+    first saved file to the last printed line is the real code."""
+
+    NAMES = {"label_map": {"SPEAKER_00": "Tom", "SPEAKER_01": "Marina"}, "flagged": []}
+    TURNS = [N.Turn("SPEAKER_00", 0, 30), N.Turn("SPEAKER_01", 30.001, 60)]
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.tmp = Path(d.name)
+        self.out = self.tmp / "out"
+        (self.tmp / "memo.m4a").write_bytes(b"")
+        self.config(participants=["Tom", "Marina"])
+        self.asked = []            # the system prompt of every LLM call
+        N._noticed.clear()
+
+    def config(self, **cfg):
+        (self.tmp / "c.json").write_text(json.dumps(cfg))
+
+    def llm(self, **answers):
+        """A fake llm(): `label`, `notes`, `translate`, `judge` are each an
+        answer, an exception to raise, or a function of the user's message."""
+        steps = {N.LABEL_SYSTEM: "label", N.NOTES_SYSTEM: "notes",
+                 N.TRANSLATE_SYSTEM: "translate", N.JUDGE_SYSTEM: "judge"}
+        given = {"label": json.dumps(self.NAMES), "notes": "## Summary",
+                 "translate": lambda user: re.sub(r"(?m)^(\[\d+\]) .*", r"\1 in English", user),
+                 "judge": "[]", **answers}
+
+        def call(messages, system, **kw):
+            step = steps[system]
+            self.asked.append(step)
+            got = given[step]
+            got = got(messages[0]["content"]) if callable(got) else got
+            if isinstance(got, BaseException):
+                raise got
+            return got
+        return call
+
+    def run_it(self, *flags, llm=None, words=None, turns=None, audio=True, **patches):
+        """Runs `run`; `self.said` is stdout, `self.err` stderr. Returns the text
+        it exited with, or None when it finished."""
+        words = _talk(120, prefix="palabra") if words is None else words
+        turns = self.TURNS if turns is None else turns
+        diarized = json.dumps([{"speaker": t.speaker, "start": t.start, "end": t.end}
+                               for t in turns])
+        first = [str(self.tmp / "memo.m4a")] if audio else []
+        args = N.build_parser().parse_args([
+            "run", *first, "--config", str(self.tmp / "c.json"),
+            "--out-dir", str(self.out), *flags])
+        fakes = dict(need=lambda b: None, to_wav16k=lambda s, o: o,
+                     run_diarize=lambda *a: diarized, _wav_duration=lambda w: 60.0,
+                     transcribe_speech=lambda *a, **k: list(words))
+        if llm is not None:
+            fakes["llm"] = llm
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for name, fake in {**fakes, **patches}.items():
+                stack.enter_context(mock.patch.object(N, name, fake))
+            stack.enter_context(contextlib.redirect_stdout(out))
+            stack.enter_context(redirect_stderr(err))
+            try:
+                args.func(args)
+                ended = None
+            except SystemExit as e:
+                ended = str(e)
+        self.said, self.err = out.getvalue(), err.getvalue()
+        return ended
+
+    def read(self, name):
+        return (self.out / name).read_text(encoding="utf-8")
+
+    def saved(self):
+        return N.Pipeline.from_json(self.read("pipeline.json"))
+
+
+class TestStepFailure(_Run):
+    """One failed LLM call used to throw away an hour of audio work, and one
+    failed translation batch the notes with it."""
+
+    @property
+    def DOWN(self):
+        return N.LlmError("the plan's limit is reached")
+
+    def test_the_words_are_on_disk_before_the_first_model_call(self):
+        seen = []
+
+        def label(user):
+            seen.append(self.saved())
+            return json.dumps(self.NAMES)
+        self.assertIsNone(self.run_it(llm=self.llm(label=label)))
+        self.assertEqual(len(seen[0].words), 120)
+        self.assertEqual(len(seen[0].turns), 2)
+        self.assertEqual({s.speaker for s in seen[0].segments}, {"SPEAKER_00", "SPEAKER_01"})
+        # and again with the names, words and turns still beside them
+        after = self.saved()
+        self.assertEqual({s.speaker for s in after.segments}, {"Tom", "Marina"})
+        self.assertEqual((len(after.words), len(after.turns)), (120, 2))
+
+    def test_with_no_llm_at_all_the_transcript_is_still_there(self):
+        ended = self.run_it(llm=self.llm(label=self.DOWN, notes=self.DOWN,
+                                         translate=self.DOWN))
+        self.assertIn("SPEAKER_01", self.read("transcript_named.md"))
+        self.assertEqual(len(self.saved().words), 120)
+        for step in ("naming the speakers", "writing the notes", "translating to English"):
+            self.assertIn(f"{step}: the plan's limit is reached", ended)
+        self.assertFalse((self.out / "notes.md").exists())
+        self.assertFalse((self.out / "transcript_en.md").exists())
+        self.assertNotIn("✓", self.said)
+        # everything has to be done again, so the command switches nothing off
+        self.assertIn(f"--from-json {self.out.resolve() / 'pipeline.json'}", ended)
+        for flag in ("--keep-speakers", "--no-notes", "--no-translate"):
+            self.assertNotIn(flag, ended)
+
+    def test_a_failed_translation_leaves_the_notes(self):
+        ended = self.run_it("--llm-backend", "ollama", "--model-llm", "my model",
+                            llm=self.llm(translate=self.DOWN))
+        self.assertEqual(self.read("notes.md"), "## Summary")
+        self.assertIn("translating to English", ended)
+        self.assertNotIn("writing the notes", ended)
+        for part in ("--keep-speakers", "--no-notes", "--llm-backend ollama",
+                     "--model-llm 'my model'"):
+            self.assertIn(part, ended)
+        self.assertNotIn("--no-translate", ended)
+
+    def test_a_failed_naming_does_not_stop_the_notes(self):
+        ended = self.run_it(llm=self.llm(label="no idea"))
+        self.assertIn("naming the speakers", ended)
+        self.assertEqual(self.asked, ["label", "notes", "translate"])
+        self.assertTrue((self.out / "notes.md").exists())
+
+    def test_a_bug_in_one_step_is_shown_and_does_not_stop_the_others(self):
+        ended = self.run_it(llm=self.llm(notes=TypeError("oops")))
+        self.assertIn("writing the notes: TypeError: oops", ended)
+        self.assertIn("Traceback", self.err)
+        self.assertIn("in English", self.read("transcript_en.md"))
+
+    def test_finished_translation_batches_are_kept(self):
+        words = [N.Word(f"palabra{i}.", i * 0.5, i * 0.5 + 0.4) for i in range(4000)]
+
+        def second_batch_fails(error):
+            calls = []
+
+            def translate(user):
+                calls.append(user)
+                if len(calls) == 2:
+                    raise error
+                return re.sub(r"(?m)^(\[\d+\]) .*", r"\1 in English", user)
+            return translate, calls
+
+        # The backend is gone: what is done is kept, and nobody asks again.
+        translate, calls = second_batch_fails(self.DOWN)
+        ended = self.run_it(llm=self.llm(translate=translate), words=words)
+        self.assertEqual(len(calls), 2)
+        text = self.read("transcript_en.md")
+        self.assertIn("in English", text)
+        self.assertIn("[untranslated] palabra", text)
+        self.assertIn("not complete", text.lower())
+        self.assertIn("translating to English", ended)
+        # One answer was cut off: the batches after it are still asked for.
+        translate, calls = second_batch_fails(N.LlmAnswerError("cut off"))
+        ended = self.run_it(llm=self.llm(translate=translate), words=words)
+        self.assertEqual(len(calls), 3)
+        self.assertLess(self.read("transcript_en.md").count("[untranslated]"),
+                        text.count("[untranslated]"))
+        self.assertIn("cut off", ended)
+
+    def test_the_command_it_prints_does_the_rest(self):
+        """For real: the command runs as its own process against a server that
+        works again, and makes only the calls that are missing."""
+        with _Server(lambda n, *a: (200, {}, _chat("## Summary\nmade later"))) as s:
+            def notes_fail(messages, system, **kw):
+                if system is N.NOTES_SYSTEM:
+                    raise N.LlmError("the server went away")
+                return self.llm()(messages, system)
+            ended = self.run_it("--llm-backend", "openai", "--base-url", s.url,
+                                "--model-llm", "m", llm=notes_fail)
+            before = self.read("transcript_en.md")
+            command = ended.strip().splitlines()[-1].strip()
+            done = subprocess.run(command, shell=True, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(len(s.seen), 1)
+            self.assertIn(b"**" not in s.seen[0][3] and b"Marina: palabra", s.seen[0][3])
+        self.assertEqual(self.read("notes.md"), "## Summary\nmade later")
+        self.assertEqual(self.read("transcript_en.md"), before)
+        self.assertIn("Tom", self.read("transcript_named.md"))
+
+    def test_a_broken_second_recording_costs_only_the_merge(self):
+        (self.tmp / "other.m4a").write_bytes(b"")
+        def asr(wav, *a, **k):
+            if wav.name.startswith("audio2"):
+                raise RuntimeError("command failed (1): speech align")
+            return _talk(120, prefix="palabra")
+        ended = self.run_it("--second", str(self.tmp / "other.m4a"), "--primary", "first",
+                            llm=self.llm(), transcribe_speech=asr)
+        self.assertIn("reading the second recording", ended)
+        self.assertIn(f"--second {self.tmp.resolve() / 'other.m4a'}", ended)
+        self.assertEqual(self.read("notes.md"), "## Summary")
+        self.assertFalse((self.out / "transcript_merged.md").exists())
+
+    def test_a_failed_judge_still_leaves_the_merged_transcript(self):
+        (self.tmp / "other.m4a").write_bytes(b"")
+        ended = self.run_it("--second", str(self.tmp / "other.m4a"), "--primary", "first",
+                            llm=self.llm(judge=self.DOWN))
+        self.assertIn("merging the two recordings", ended)
+        self.assertIn("Tom", self.read("transcript_merged.md"))
+        self.assertIn("Not judged on meaning", self.read("disagreements.md"))
+        # the second recording's words are saved: no audio work next time
+        self.assertIn(f"--second {self.out.resolve() / 'second.json'}", ended)
+        self.assertIn("--no-notes", ended)
+
+    def test_words_without_speakers_are_not_thrown_away(self):
+        self.assertIsNone(self.run_it(llm=self.llm(), turns=[]))
+        self.assertIn("palabra", self.read("transcript_named.md"))
+        self.assertNotIn("label", self.asked)      # one block is not one person
+        self.assertIn("one speaker", self.err)
+
+    def test_a_recording_without_words_says_so(self):
+        ended = self.run_it(llm=self.llm(), words=[])
+        self.assertIn("no speech", ended)
+        self.assertEqual(self.asked, [])
+
+
+class TestWriteText(unittest.TestCase):
+    def test_the_old_file_survives_a_write_that_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "notes.md"
+            N.write_text(f, "old ✓")
+            with mock.patch.object(N.os, "replace", side_effect=OSError("disk full")), \
+                    self.assertRaises(OSError):
+                N.write_text(f, "new")
+            self.assertEqual(f.read_text(encoding="utf-8"), "old ✓")
+            N.write_text(f, "new")
+            self.assertEqual(f.read_text(encoding="utf-8"), "new")
+            self.assertEqual([p.name for p in Path(d).iterdir()], ["notes.md"])
+
+
+class TestFromJson(_Run):
+    """--from-json used to rename the names of the run before, so a wrong
+    attribution could not be corrected."""
+
+    SWAPPED = {"label_map": {"SPEAKER_00": "Marina", "SPEAKER_01": "Tom"},
+               "flagged": [{"index": 0, "reason": "unsure"}]}
+
+    def setUp(self):
+        super().setUp()
+        self.assertIsNone(self.run_it(llm=self.llm(label=json.dumps(self.SWAPPED))))
+        self.assertIn("uncertain", self.read("transcript_named.md"))
+        self.asked.clear()
+
+    def again(self, *flags, **answers):
+        return self.run_it("--from-json", str(self.out / "pipeline.json"), *flags,
+                           llm=self.llm(**answers), audio=False)
+
+    def test_naming_starts_again_from_the_raw_speakers(self):
+        prompts = []
+
+        def label(user):
+            prompts.append(user)
+            return json.dumps(self.NAMES)
+        self.assertIsNone(self.again(label=label))
+        self.assertIn("SPEAKER LABELS TO MAP: SPEAKER_00, SPEAKER_01", prompts[0])
+        text = self.read("transcript_named.md")
+        self.assertTrue(text.startswith("**Tom** (0:00)\n"), text[:40])
+        self.assertNotIn("uncertain", text)
+        self.assertEqual(self.saved().label_map, self.NAMES["label_map"])
+
+    def test_two_speakers_put_together_by_mistake_come_apart_again(self):
+        one = json.dumps({"label_map": {"SPEAKER_00": "Tom", "SPEAKER_01": "Tom"}})
+        self.assertIsNone(self.again(label=one))
+        self.assertEqual(len(self.saved().segments), 1)
+        self.assertIsNone(self.again())
+        self.assertEqual([s.speaker for s in self.saved().segments], ["Tom", "Marina"])
+
+    def test_keep_speakers_keeps_the_saved_names(self):
+        before = self.read("transcript_named.md")
+        self.assertIsNone(self.again("--keep-speakers", notes="new notes"))
+        self.assertNotIn("label", self.asked)
+        self.assertEqual(self.read("transcript_named.md"), before)
+        self.assertEqual(self.read("notes.md"), "new notes")
+
+    def test_keep_speakers_needs_a_saved_run(self):
+        self.assertIn("--from-json", self.run_it("--keep-speakers", llm=self.llm()))
+        self.assertEqual(self.asked, [])
+
+    def test_a_failed_renaming_keeps_the_names_there_were(self):
+        before = self.read("transcript_named.md")
+        ended = self.again(label=N.LlmError("down"))
+        self.assertIn("naming the speakers", ended)
+        self.assertEqual(self.read("transcript_named.md"), before)
+        self.assertEqual({s.speaker for s in self.saved().segments}, {"Tom", "Marina"})
+
+    def test_without_participants_there_is_nothing_to_name_them_with(self):
+        self.config()
+        before = self.read("transcript_named.md")
+        self.assertIsNone(self.again())
+        self.assertEqual(self.read("transcript_named.md"), before)
+
+    def test_a_file_that_is_no_saved_run_says_so(self):
+        for text in ("", "[]", '{"audio": 1, "words": [{"x": 1}]}', None):
+            f = self.tmp / "odd.json"
+            f.unlink(missing_ok=True)
+            if text is not None:
+                f.write_text(text)
+            ended = self.run_it("--from-json", str(f), llm=self.llm(), audio=False)
+            self.assertIn("odd.json", ended)
+            self.assertNotIn("\n", ended)
+
 
 if __name__ == "__main__":
     unittest.main()

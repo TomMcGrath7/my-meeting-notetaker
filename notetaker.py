@@ -29,16 +29,19 @@ prints the raw tool output next to what we parsed so you can confirm in ~30s.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import http.client
 import ipaddress
 import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import time
+import traceback
 import wave
 import urllib.request
 import urllib.error
@@ -67,6 +70,20 @@ def sh(cmd: list[str], capture: bool = True) -> str:
 def need(binary: str) -> None:
     if shutil.which(binary) is None:
         sys.exit(f"error: required binary '{binary}' not found on PATH.")
+
+def write_text(path: Path, text: str) -> None:
+    """Write a file whole or not at all: whatever ends the run half way, the
+    old file or the new one is there, never a piece of one."""
+    tmp = path.with_name(f".{path.name}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 def load_config(path: Path) -> dict:
     try:
@@ -164,6 +181,14 @@ class Pipeline:
         p.segments = [Segment(**s) for s in d.get("segments", [])]
         p.label_map = d.get("label_map", {})
         return p
+
+def read_pipeline(path: Path) -> Pipeline:
+    """A pipeline.json from disk, or one line that says why it is none."""
+    try:
+        return Pipeline.from_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        why = e.strerror if isinstance(e, OSError) else type(e).__name__
+        sys.exit(f"error: {path} is not a pipeline.json of an earlier run ({why}).")
 
 # --------------------------------------------------------------------------- #
 # stage 1 — audio prep
@@ -853,7 +878,9 @@ def _llm_seam():
 class LlmError(SystemExit):
     """An LLM step failed; the text says why, in words for the person who
     started the run. It is a SystemExit so that a call outside `run` ends with
-    that one line instead of a traceback."""
+    that one line instead of a traceback. `partial` is what the step had
+    finished by then, for a step made of several calls."""
+    partial = None
 
 class LlmAnswerError(LlmError):
     """The model answered, but not with a whole answer: cut off, refused, empty
@@ -1493,6 +1520,7 @@ If EVERY line is already in English, output only the word ALREADY_ENGLISH."""
 TRANSLATE_PIECE_WORDS = 120     # a long turn is translated in pieces this size
 TRANSLATE_BATCH_WORDS = 1500    # words per LLM call
 ALREADY_ENGLISH = "ALREADY_ENGLISH"
+UNTRANSLATED = "[untranslated]"
 _NUMBERED = re.compile(r"^\s*\[(\d+)\]\s?(.*)$")
 
 def _split_turn(text: str, limit: int = TRANSLATE_PIECE_WORDS) -> list[str]:
@@ -1513,7 +1541,11 @@ def translate_segments(segs: list[Segment], **llm_kw) -> list[str] | None:
     """English text for each segment, or None when the transcript is already
     English. Each batch is asked on its own: a memo that opens in English and
     turns to Spanish must still be translated, so one English batch keeps its
-    own lines as they are and only an all-English answer skips the file."""
+    own lines as they are and only an all-English answer skips the file.
+
+    When a batch fails, the error carries the text so far as `partial`, with
+    the missing lines marked. After one bad answer the next batch is still
+    asked for; when the backend itself fails, no more are."""
     pieces: list[tuple[int, str]] = [(i, p) for i, s in enumerate(segs)
                                      for p in _split_turn(s.text)]
     batches: list[list[int]] = [[]]
@@ -1527,10 +1559,17 @@ def translate_segments(segs: list[Segment], **llm_kw) -> list[str] | None:
         count += n
     english: dict[int, str] = {}
     english_batches = 0
+    failed: LlmError | None = None
     for batch in batches:
         user = "\n".join(f"[{k}] {pieces[k][1]}" for k in batch)
-        out = llm([{"role": "user", "content": user}], TRANSLATE_SYSTEM,
-                  max_tokens=8000, **llm_kw)
+        try:
+            out = llm([{"role": "user", "content": user}], TRANSLATE_SYSTEM,
+                      max_tokens=8000, **llm_kw)
+        except LlmError as e:
+            failed = e
+            if isinstance(e, LlmAnswerError):
+                continue
+            break
         if out.strip().strip("`*.\"' ").upper() == ALREADY_ENGLISH:
             english_batches += 1
             english.update((k, pieces[k][1]) for k in batch)
@@ -1548,6 +1587,8 @@ def translate_segments(segs: list[Segment], **llm_kw) -> list[str] | None:
                 english[last] += " " + line.strip()   # a wrapped line
     if english_batches == len(batches):
         return None
+    if failed and not english:
+        raise failed
     missing = [k for k in range(len(pieces)) if k not in english]
     if missing:
         print(f"warning: {len(missing)} of {len(pieces)} transcript lines came back "
@@ -1555,8 +1596,11 @@ def translate_segments(segs: list[Segment], **llm_kw) -> list[str] | None:
               file=sys.stderr)
     out_texts = [""] * len(segs)
     for k, (i, text) in enumerate(pieces):
-        part = english.get(k, f"[untranslated] {text}")
+        part = english.get(k, f"{UNTRANSLATED} {text}")
         out_texts[i] = f"{out_texts[i]} {part}".strip()
+    if failed:
+        failed.partial = out_texts
+        raise failed
     return out_texts
 
 # --------------------------------------------------------------------------- #
@@ -1579,6 +1623,9 @@ def render_english(segs: list[Segment], english: list[str]) -> str:
     head = ("_English translation of transcript_named.md, made by an LLM from the "
             "speech-to-text. [unclear] marks what could not be made out; the "
             "original is the reference._\n\n")
+    if any(UNTRANSLATED in t for t in english):
+        head += (f"_Not complete: what follows {UNTRANSLATED} is still in the "
+                 f"original language._\n\n")
     return head + render_named([replace(s, text=t) for s, t in zip(segs, english)])
 
 # --------------------------------------------------------------------------- #
@@ -1774,15 +1821,23 @@ def judge_windows(windows: list[MergeWindow], **llm_kw) -> int:
     """Ask the LLM, JUDGE_BATCH windows a call, whether the two recordings say
     the same thing in each window that both have text for. Fills verdict and
     note in place. Every batch is checked for every id; returns how many
-    windows came back without a usable verdict (they stay unjudged)."""
+    windows came back without a usable verdict (they stay unjudged). A batch
+    that fails is an LlmError at the end; the verdicts so far are in place."""
     ids = [i for i, w in enumerate(windows) if w.a and w.b]
     missing = 0
+    failed: LlmError | None = None
     for at in range(0, len(ids), JUDGE_BATCH):
         batch = ids[at:at + JUDGE_BATCH]
         user = json.dumps([{"id": i, "a": windows[i].a, "b": windows[i].b}
                            for i in batch], ensure_ascii=False)
-        out = llm([{"role": "user", "content": user}], JUDGE_SYSTEM,
-                  max_tokens=4000, **llm_kw)
+        try:
+            out = llm([{"role": "user", "content": user}], JUDGE_SYSTEM,
+                      max_tokens=4000, **llm_kw)
+        except LlmError as e:
+            failed = e
+            if isinstance(e, LlmAnswerError):
+                continue
+            break
         try:
             data = _extract_json(out)
         except json.JSONDecodeError:
@@ -1803,6 +1858,8 @@ def judge_windows(windows: list[MergeWindow], **llm_kw) -> int:
         print(f"warning: {missing} of {len(ids)} windows came back from the LLM "
               f"without a verdict; they are ranked by word overlap instead.",
               file=sys.stderr)
+    if failed:
+        raise failed
     return missing
 
 def rank_disagreements(windows: list[MergeWindow]) -> list[MergeWindow]:
@@ -1933,13 +1990,9 @@ def render_disagreements(windows: list[MergeWindow], sync: Sync,
     return "\n".join(out)
 
 def second_recording_words(src: Path, out_dir: Path, args) -> list[Word]:
-    """The second recording's words on its own clock. A pipeline.json from an
-    earlier run is read as it is; audio is transcribed the way the first
-    recording is (speech only, loops dropped). It is never diarized: speakers
-    come from the primary."""
-    if src.suffix.lower() == ".json":
-        return Pipeline.from_json(src.read_text()).words
-    need("speech")
+    """The second recording's words on its own clock, transcribed the way the
+    first recording is (speech only, loops dropped). It is never diarized:
+    speakers come from the primary."""
     wav = to_wav16k(src, out_dir / "audio2.wav")
     if args.denoise:
         wav = denoise(wav, out_dir / "audio2.clean.wav")
@@ -1955,15 +2008,16 @@ def second_recording_words(src: Path, out_dir: Path, args) -> list[Word]:
     words, dropped = drop_loops(words)
     if dropped:
         print(f"  dropped {dropped} words of decoder loop (marked {LOOP_MARK})")
-    (out_dir / "second.json").write_text(
-        Pipeline(audio=str(src), words=words).to_json())
+    write_text(out_dir / "second.json",
+               Pipeline(audio=str(src), words=words).to_json())
     return words
 
 def merge_second(pipe: Pipeline, b_words: list[Word], b_name: str,
                  out_dir: Path, judge: bool, **llm_kw) -> bool:
     """Align the second recording to the primary and write
     transcript_merged.md, disagreements.md and merge.json. False (and nothing
-    written) when the two cannot be lined up."""
+    written) when the two cannot be lined up. When the judge fails, the files
+    are written with the verdicts there are, and the LlmError goes on."""
     a_name = Path(pipe.audio).name
     sync = sync_recordings(pipe.words, b_words) if pipe.words and b_words else None
     if sync is None:
@@ -1978,16 +2032,22 @@ def merge_second(pipe: Pipeline, b_words: list[Word], b_name: str,
     windows = merge_windows(pipe.words, onto_primary(b_words, sync))
     both = sum(1 for w in windows if w.a and w.b)
     print(f"  {len(windows)} windows, {both} heard by both recordings")
+    failed = None
     if judge and both:
         print("• judging where the two recordings disagree via LLM…")
-        judge_windows(windows, **llm_kw)
-    (out_dir / "transcript_merged.md").write_text(
-        render_merged(windows, pipe.segments, a_name, b_name))
-    (out_dir / "disagreements.md").write_text(
-        render_disagreements(windows, sync, a_name, b_name))
-    (out_dir / "merge.json").write_text(json.dumps(
+        try:
+            judge_windows(windows, **llm_kw)
+        except LlmError as e:
+            failed = e
+    write_text(out_dir / "transcript_merged.md",
+               render_merged(windows, pipe.segments, a_name, b_name))
+    write_text(out_dir / "disagreements.md",
+               render_disagreements(windows, sync, a_name, b_name))
+    write_text(out_dir / "merge.json", json.dumps(
         {"primary": pipe.audio, "second": b_name, "sync": asdict(sync),
          "windows": [asdict(w) for w in windows]}, indent=2, ensure_ascii=False))
+    if failed:
+        raise failed
     return True
 
 # --------------------------------------------------------------------------- #
@@ -2014,7 +2074,7 @@ def print_align_trace(trace: dict, turns: list[Turn]) -> None:
 def cmd_align_report(args):
     """Per-chunk near-zero share and coverage for a saved pipeline.json."""
     path = Path(args.pipeline)
-    pipe = Pipeline.from_json(path.read_text())
+    pipe = read_pipeline(path)
     if not pipe.words:
         sys.exit(f"error: {path} has no words")
     wav = Path(args.audio) if args.audio else path.parent / "audio.wav"
@@ -2137,162 +2197,271 @@ def pick_primary(first: Path, second: Path, choice: str,
               f"is the default")
     return (first, second) if choice == "first" else (second, first)
 
+def transcribe_primary(src: Path, out_dir: Path, args,
+                       transcript_text: str | None) -> Pipeline:
+    """The audio work on the main recording: who speaks when, the words, and
+    from the two the segments under raw speaker labels."""
+    wav = to_wav16k(src, out_dir / "audio.wav")
+    if args.denoise:
+        print("• denoising…")
+        wav = denoise(wav, out_dir / "audio.clean.wav")
+    print("• diarizing…")
+    turns = parse_diarize(run_diarize(wav, args.diarize_engine, args.vad_filter,
+                                       args.cluster_threshold))
+    print(f"  {len(turns)} turns, "
+          f"{len({t.speaker for t in turns})} apparent speakers")
+    # Force-aligning provided text overloads the aligner sooner than
+    # transcribing does, so it needs a smaller default window (see
+    # ALIGN_CHUNK_SECONDS_FORCED). An explicit --align-chunk always wins.
+    align_chunk = args.align_chunk or (
+        ALIGN_CHUNK_SECONDS_FORCED if transcript_text else ALIGN_CHUNK_SECONDS)
+    dur = _wav_duration(wav)
+    fixed_chunks = bool(transcript_text) or args.no_vad
+    if fixed_chunks and dur > align_chunk + 1.0:
+        n = int(dur // align_chunk) + (1 if dur % align_chunk else 0)
+        mode = "forced-align" if transcript_text else "transcribe"
+        print(f"• aligning words… ({dur/60:.0f} min → {n} chunks, "
+              f"{align_chunk:.0f}s, {mode})")
+    elif fixed_chunks:
+        print("• aligning words…")
+    progress = lambda i, n, t: print(f"  chunk {i}/{n} … {t} words")
+    words = None
+    # Speech-only is the default when transcribing. A provided transcript
+    # is split across chunks by duration, which only holds on the plain
+    # timeline, so --transcript (and --no-vad) keep the fixed chunks.
+    if not fixed_chunks:
+        print("• finding speech…")
+        words = transcribe_speech(wav, args.model, args.language,
+                                  chunk_seconds=args.vad_chunk,
+                                  progress=progress)
+        if words is None:
+            print("  no speech found by the VAD; transcribing the whole file")
+    if words is None:
+        trace: dict = {}
+        try:
+            words = align_words(wav, args.model, args.language,
+                                transcript=transcript_text,
+                                chunk_seconds=align_chunk,
+                                strict=args.strict,
+                                progress=progress,
+                                realign_passes=args.realign_passes,
+                                trace=trace)
+        except AlignmentCollapse as e:
+            if args.align_report:
+                print_align_trace(trace, turns)
+            sys.exit(f"error: {e}. Re-run with a smaller --align-chunk, or drop "
+                     f"--strict to accept the unreliable timestamps.")
+        if args.align_report:
+            print_align_trace(trace, turns)
+    if not transcript_text:
+        words, dropped = drop_loops(words)
+        if dropped:
+            print(f"  dropped {dropped} words of decoder loop (marked {LOOP_MARK})")
+    print(f"  {len(words)} words")
+    if not words:
+        sys.exit("error: no speech was recognised in the recording, so there is "
+                 "nothing to write. If it does hold speech, run `notetaker.py "
+                 "check <file>` to see what the `speech` tool makes of it.")
+    if not turns:
+        print("warning: the recording could not be split by speaker, so the "
+              "whole transcript stands under one speaker.", file=sys.stderr)
+    return Pipeline(audio=str(src), turns=turns, words=words,
+                    segments=merge(words, turns))
+
+# What a run can leave behind for a person to use, in the order it is listed.
+OUTPUTS = (("transcript_named.md", "speaker-attributed transcript"),
+           ("transcript_en.md", "the same transcript in English"),
+           ("transcript_merged.md", "both recordings as one transcript"),
+           ("disagreements.md", "where the two recordings disagree, ranked"),
+           ("notes.md", "summary / decisions / action items"),
+           ("pipeline.json", "all intermediates (reuse with --from-json)"))
+
+# The steps after the audio work, as the end of a run names them.
+NAMING, SAVING = "naming the speakers", "saving the transcript"
+NOTES = "writing the notes"
+TRANSLATING = "translating to English"
+SECOND, MERGING = "reading the second recording", "merging the two recordings"
+
+def resume_command(args, out_dir: Path, failed: list[str], second: Path | None) -> str:
+    """The command that does what `failed` names and nothing that worked: no
+    audio work, and no second call for an answer that is already saved."""
+    out_dir = out_dir.resolve()
+    cmd = [sys.executable, str(Path(__file__).resolve()), "run",
+           "--from-json", str(out_dir / "pipeline.json"),
+           "--config", str(Path(args.config).resolve()), "--out-dir", str(out_dir),
+           "--llm-backend", args.llm_backend]
+    for flag in ("--model-llm", "--base-url", "--num-ctx-max", "--language"):
+        value = getattr(args, flag[2:].replace("-", "_"))
+        if value:
+            cmd += [flag, str(value)]
+    # Everything after the naming is made from the names, so that comes again too.
+    renamed = NAMING in failed or SAVING in failed
+    if not renamed:
+        cmd.append("--keep-speakers")
+    if args.no_notes or not (renamed or NOTES in failed):
+        cmd.append("--no-notes")
+    if args.no_translate or not (renamed or TRANSLATING in failed):
+        cmd.append("--no-translate")
+    if second and (renamed or SECOND in failed or MERGING in failed):
+        words = out_dir / "second.json"
+        if SECOND in failed or second.suffix.lower() == ".json":
+            words = second.resolve()
+        cmd += ["--second", str(words)]
+        if SECOND in failed:
+            cmd += ["--model", args.model]
+            cmd += [f for f, on in (("--denoise", args.denoise),
+                                    ("--no-vad", args.no_vad)) if on]
+        if args.no_judge:
+            cmd.append("--no-judge")
+    return shlex.join(cmd)
+
 def cmd_run(args):
     cfg = load_config(Path(args.config))
     roster = read_roster(cfg)
     context = str(cfg.get("context") or "").strip()
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    llm_kw = dict(backend=args.llm_backend,
-                  model=resolve_model(args.model_llm, args.llm_backend, args.base_url),
-                  base_url=args.base_url or DEFAULT_BASE_URLS.get(args.llm_backend, ""),
-                  num_ctx_max=resolve_num_ctx_max(args.num_ctx_max, cfg))
+    if args.keep_speakers and not args.from_json:
+        sys.exit("error: --keep-speakers keeps the names of a saved run, so it "
+                 "needs --from-json <pipeline.json>.")
 
     second = Path(args.second) if args.second else None
     if second and not second.is_file():
         sys.exit(f"error: --second file not found: {second}")
-    both_audio = bool(second and not args.from_json
-                      and second.suffix.lower() != ".json")
+    second_audio = bool(second and second.suffix.lower() != ".json")
+    both_audio = second_audio and not args.from_json
     if second and args.primary == "second" and not both_audio:
         sys.exit("error: --primary second needs two audio files. With a "
                  "pipeline.json on either side, the first one is the default: "
                  "swap the two instead.")
+    if not args.from_json and not Path(args.file).is_file():
+        sys.exit(f"error: audio file not found: {args.file}")
 
-    if args.from_json:
-        pipe = Pipeline.from_json(Path(args.from_json).read_text())
-    else:
+    # What can be wrong is looked at now, not after an hour of audio work.
+    if not args.from_json or second_audio:
+        need("ffmpeg")
         need("speech")
+    saved = read_pipeline(Path(args.from_json)) if args.from_json else None
+    b_words = read_pipeline(second).words if second and not second_audio else None
+    transcript_text = None
+    if args.transcript and not saved:
+        try:
+            transcript_text = Path(args.transcript).read_text(encoding="utf-8").strip() or None
+        except (OSError, ValueError) as e:
+            sys.exit(f"error: --transcript {args.transcript} cannot be read: {e}")
+    naming = bool(roster) and not args.keep_speakers
+    translating = not args.no_translate and not (args.language or "").lower().startswith("en")
+    judging = bool(second) and not args.no_judge
+    llm_kw = {}
+    if naming or translating or judging or not args.no_notes:
+        llm_kw = dict(
+            backend=args.llm_backend,
+            model=resolve_model(args.model_llm, args.llm_backend, args.base_url),
+            base_url=args.base_url or DEFAULT_BASE_URLS[args.llm_backend],
+            num_ctx_max=resolve_num_ctx_max(args.num_ctx_max, cfg))
+        print(f"LLM: {args.llm_backend}, {llm_kw['model']}"
+              + ("" if (args.model_llm or "").strip() else " (default)"))
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if saved:
+        pipe = saved
+    else:
         src = Path(args.file)
         if both_audio:
             src, second = pick_primary(src, second, args.primary,
                                        bool(args.transcript))
-        wav = to_wav16k(src, out_dir / "audio.wav")
-        if args.denoise:
-            print("• denoising…")
-            wav = denoise(wav, out_dir / "audio.clean.wav")
-        print("• diarizing…")
-        turns = parse_diarize(run_diarize(wav, args.diarize_engine, args.vad_filter,
-                                           args.cluster_threshold))
-        print(f"  {len(turns)} turns, "
-              f"{len({t.speaker for t in turns})} apparent speakers")
-        transcript_text = None
-        if getattr(args, "transcript", None):
-            transcript_text = Path(args.transcript).read_text().strip() or None
-        # Force-aligning provided text overloads the aligner sooner than
-        # transcribing does, so it needs a smaller default window (see
-        # ALIGN_CHUNK_SECONDS_FORCED). An explicit --align-chunk always wins.
-        align_chunk = args.align_chunk or (
-            ALIGN_CHUNK_SECONDS_FORCED if transcript_text else ALIGN_CHUNK_SECONDS)
-        dur = _wav_duration(wav)
-        fixed_chunks = bool(transcript_text) or args.no_vad
-        if fixed_chunks and dur > align_chunk + 1.0:
-            n = int(dur // align_chunk) + (1 if dur % align_chunk else 0)
-            mode = "forced-align" if transcript_text else "transcribe"
-            print(f"• aligning words… ({dur/60:.0f} min → {n} chunks, "
-                  f"{align_chunk:.0f}s, {mode})")
-        elif fixed_chunks:
-            print("• aligning words…")
-        progress = lambda i, n, t: print(f"  chunk {i}/{n} … {t} words")
-        words = None
-        # Speech-only is the default when transcribing. A provided transcript
-        # is split across chunks by duration, which only holds on the plain
-        # timeline, so --transcript (and --no-vad) keep the fixed chunks.
-        if not fixed_chunks:
-            print("• finding speech…")
-            words = transcribe_speech(wav, args.model, args.language,
-                                      chunk_seconds=args.vad_chunk,
-                                      progress=progress)
-            if words is None:
-                print("  no speech found by the VAD; transcribing the whole file")
-        if words is None:
-            trace: dict = {}
-            try:
-                words = align_words(wav, args.model, args.language,
-                                    transcript=transcript_text,
-                                    chunk_seconds=align_chunk,
-                                    strict=args.strict,
-                                    progress=progress,
-                                    realign_passes=args.realign_passes,
-                                    trace=trace)
-            except AlignmentCollapse as e:
-                if args.align_report:
-                    print_align_trace(trace, turns)
-                sys.exit(f"error: {e}. Re-run with a smaller --align-chunk, or drop "
-                         f"--strict to accept the unreliable timestamps.")
-            if args.align_report:
-                print_align_trace(trace, turns)
-        if not transcript_text:
-            words, dropped = drop_loops(words)
-            if dropped:
-                print(f"  dropped {dropped} words of decoder loop (marked {LOOP_MARK})")
-        print(f"  {len(words)} words")
-        if not turns or not words:
-            sys.exit("error: diarization or alignment produced nothing. "
-                     "Run `notetaker.py check <file>` and fix the parsers.")
-        pipe = Pipeline(audio=str(src), turns=turns, words=words)
-        pipe.segments = merge(words, turns)
-
+        pipe = transcribe_primary(src, out_dir, args, transcript_text)
+        # The hour of work, safe before any model is asked for anything.
+        write_text(out_dir / "pipeline.json", pipe.to_json())
+    raw = merge(pipe.words, pipe.turns) if pipe.words and pipe.turns else pipe.segments
     if not pipe.segments:
-        pipe.segments = merge(pipe.words, pipe.turns)
+        pipe.segments = raw or merge(pipe.words, pipe.turns)
+
+    # From here on a step that fails is told about and the others go on. What
+    # is missing is named at the end, with the command that makes it.
+    failed: dict[str, str] = {}
+
+    @contextlib.contextmanager
+    def step(name: str):
+        try:
+            yield
+        except (SystemExit, Exception) as e:
+            failed[name] = str(e)
+            if not isinstance(e, (SystemExit, OSError, RuntimeError)):
+                failed[name] = f"{type(e).__name__}: {e}"
+                traceback.print_exc()
+            print(f"✗ {name}: {failed[name]}", file=sys.stderr)
 
     # The second recording's audio work happens here, before any LLM step, so
     # the ASR model is never resident beside a local LLM.
-    b_words = None
     if second:
         print(f"• second recording: {second.name}")
-        b_words = second_recording_words(second, out_dir, args)
-        print(f"  {len(b_words)} words")
+        with step(SECOND):
+            if second_audio:
+                b_words = second_recording_words(second, out_dir, args)
+            print(f"  {len(b_words)} words")
 
-    if roster:
-        print("• attributing speakers via LLM…")
-        pipe.label_map, flagged = label_and_correct(pipe.segments, roster,
-                                                    context, **llm_kw)
-        pipe.segments = name_speakers(pipe.segments, roster, pipe.label_map, flagged)
-        print(f"  {len({s.speaker for s in pipe.segments} & set(roster))} of "
-              f"{len(roster)} participants named")
+    if not naming:
+        print("• speakers: kept as saved" if args.keep_speakers else
+              "• no participants in config — skipping LLM attribution.")
+    elif not pipe.turns and len(roster) > 1 and pipe.words:
+        print("• one block of speech for several participants — nobody to name.")
     else:
-        print("• no participants in config — skipping LLM attribution.")
+        print("• attributing speakers via LLM…")
+        with step(NAMING):
+            label_map, flagged = label_and_correct(raw, roster, context, **llm_kw)
+            pipe.segments = name_speakers(raw, roster, label_map, flagged)
+            pipe.label_map = label_map
+            print(f"  {len({s.speaker for s in pipe.segments} & set(roster))} of "
+                  f"{len(roster)} participants named")
 
     before = len(pipe.segments)
     pipe.segments = tidy_segments(pipe.segments)
     if len(pipe.segments) < before:
         print(f"• tidied segments: {before} → {len(pipe.segments)} "
               f"(merged same-speaker splits / absorbed stray words)")
+    with step(SAVING):
+        write_text(out_dir / "transcript_named.md", render_named(pipe.segments))
+        write_text(out_dir / "pipeline.json", pipe.to_json())
 
-    (out_dir / "transcript_named.md").write_text(render_named(pipe.segments))
-    (out_dir / "pipeline.json").write_text(pipe.to_json())
-
-    english = None
-    if not args.no_translate and not (args.language or "").lower().startswith("en"):
-        print("• translating the transcript to English via LLM…")
-        english = translate_segments(pipe.segments, **llm_kw)
-        if english is None:
-            print("  already English; no translation written")
-        else:
-            (out_dir / "transcript_en.md").write_text(
-                render_english(pipe.segments, english))
-
+    # Notes before the translation: one call against many, and the one most
+    # people wait for.
     if not args.no_notes:
         print("• writing notes via LLM…")
-        notes = make_notes(pipe.segments, context, **llm_kw)
-        (out_dir / "notes.md").write_text(notes)
+        with step(NOTES):
+            write_text(out_dir / "notes.md", make_notes(pipe.segments, context, **llm_kw))
 
-    merged = False
-    if second:
+    if translating:
+        print("• translating the transcript to English via LLM…")
+        with step(TRANSLATING):
+            problem = None
+            try:
+                english = translate_segments(pipe.segments, **llm_kw)
+            except LlmError as e:
+                english, problem = e.partial, e
+            if english is not None:
+                write_text(out_dir / "transcript_en.md",
+                           render_english(pipe.segments, english))
+            elif problem is None:
+                print("  already English; no translation written")
+            if problem is not None:
+                raise problem
+
+    if b_words is not None:
         print("• merging the two recordings…")
-        merged = merge_second(pipe, b_words, second.name, out_dir,
-                              judge=not args.no_judge, **llm_kw)
+        with step(MERGING):
+            merge_second(pipe, b_words, second.name, out_dir,
+                         judge=judging, **llm_kw)
 
-    print(f"\n✓ done → {out_dir}/")
-    print("  transcript_named.md   speaker-attributed transcript")
-    if english is not None:
-        print("  transcript_en.md      the same transcript in English")
-    if merged:
-        print("  transcript_merged.md  both recordings as one transcript")
-        print("  disagreements.md      where the two recordings disagree, ranked")
-    print("  pipeline.json         all intermediates (reuse with --from-json)")
-    if not args.no_notes:
-        print("  notes.md              summary / decisions / action items")
+    print(f"\n{'✗ not complete' if failed else '✓ done'} → {out_dir}/")
+    for name, what in OUTPUTS:
+        if (out_dir / name).exists():
+            print(f"  {name:<21} {what}")
+    if failed:
+        sys.exit("\nerror: this did not work:\n"
+                 + "\n".join(f"  - {name}: {why}" for name, why in failed.items())
+                 + "\nThe files above are saved. This makes what is missing, without "
+                 "doing the audio work again:\n"
+                 + resume_command(args, out_dir, list(failed), second))
 
 # --------------------------------------------------------------------------- #
 # argparse
@@ -2399,7 +2568,11 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--no-notes", action="store_true",
                    help="skip the notes-generation LLM step")
     r.add_argument("--from-json",
-                   help="reuse a previous pipeline.json (skip all audio stages)")
+                   help="reuse a previous pipeline.json (skip all audio stages). "
+                        "The speakers are named again from the raw ones")
+    r.add_argument("--keep-speakers", action="store_true",
+                   help="with --from-json: keep the names that are saved, and only "
+                        "make the notes, the translation or the merge again")
     r.add_argument("--llm-backend",
                    choices=["anthropic", "ollama", "openai", "claude-cli"],
                    default="anthropic",
