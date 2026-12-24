@@ -1,0 +1,38 @@
+// swift-tools-version: 6.0
+//
+// MeetingKit: the live side of the note taker. The core (MeetingKit, MeetingTools, the `meetings`
+// command) builds and is tested on Linux and macOS. MeetingMac and MeetingApp hold everything that
+// needs a Mac; on Linux they compile to a stub, so `swift build` and `swift test` stay green there.
+
+import PackageDescription
+
+// The box that runs the tests has the SQLite library but not its developer files, so there is no
+// plain `libsqlite3.so` to link to. macOS links the system library the normal way.
+#if os(Linux)
+let sqliteLink: [LinkerSetting] = [.unsafeFlags(["-l:libsqlite3.so.0"])]
+#else
+let sqliteLink: [LinkerSetting] = [.linkedLibrary("sqlite3")]
+#endif
+
+let package = Package(
+    name: "MeetingKit",
+    platforms: [.macOS("14.4")],
+    products: [
+        .library(name: "MeetingKit", targets: ["MeetingKit"]),
+        .executable(name: "meetings", targets: ["meetings"]),
+        .executable(name: "MeetingApp", targets: ["MeetingApp"]),
+    ],
+    targets: [
+        .target(name: "CSQLite", linkerSettings: sqliteLink),
+        .target(name: "MeetingKit", dependencies: ["CSQLite"]),
+        .target(name: "MeetingTools", dependencies: ["MeetingKit"]),
+        .executableTarget(name: "meetings", dependencies: ["MeetingTools"]),
+        // Swift 5 mode: Core Audio and AppKit callbacks predate strict concurrency.
+        .target(name: "MeetingMac", dependencies: ["MeetingKit"],
+                swiftSettings: [.swiftLanguageMode(.v5)]),
+        .executableTarget(name: "MeetingApp", dependencies: ["MeetingKit", "MeetingMac", "MeetingTools"],
+                          swiftSettings: [.swiftLanguageMode(.v5)]),
+        .testTarget(name: "MeetingKitTests", dependencies: ["MeetingKit"]),
+        .testTarget(name: "MeetingToolsTests", dependencies: ["MeetingTools", "MeetingKit"]),
+    ]
+)
