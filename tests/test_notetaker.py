@@ -45,6 +45,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
@@ -2403,7 +2404,8 @@ class _Run(unittest.TestCase):
             "--out-dir", str(self.out), *flags])
         fakes = dict(need=lambda b: None, to_wav16k=lambda s, o: o,
                      run_diarize=lambda *a: diarized, _wav_duration=lambda w: 60.0,
-                     transcribe_speech=lambda *a, **k: list(words))
+                     transcribe_speech=lambda *a, **k: list(words),
+                     check_backend=lambda *a: None)
         if llm is not None:
             fakes["llm"] = llm
         out, err = io.StringIO(), io.StringIO()
@@ -2572,6 +2574,101 @@ class TestStepFailure(_Run):
         ended = self.run_it(llm=self.llm(), words=[])
         self.assertIn("no speech", ended)
         self.assertEqual(self.asked, [])
+
+
+class TestBackendCheck(_Run):
+    """A missing key or a server that is off is told about before the audio
+    work, not after it."""
+
+    REAL = staticmethod(N.check_backend)
+
+    def start(self, *flags, **patches):
+        """`run` with the real check: what it exited with, and whether the
+        audio work had begun."""
+        began = []
+
+        def to_wav(src, out):
+            began.append(src)
+            return out
+        ended = self.run_it(*flags, llm=self.llm(), check_backend=self.REAL,
+                            to_wav16k=to_wav, **patches)
+        return ended, bool(began)
+
+    def test_no_key_stops_before_the_audio(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+            ended, began = self.start("--llm-backend", "anthropic")
+        self.assertIn("ANTHROPIC_API_KEY", ended)
+        self.assertFalse(began)
+
+    def test_claude_cli_needs_llm_seam_and_the_claude_command(self):
+        ended, began = self.start("--llm-backend", "claude-cli",
+                                  _llm_seam=lambda: (None, "llm-seam is not installed"))
+        self.assertIn("llm-seam is not installed", ended)
+        self.assertFalse(began)
+        with mock.patch.object(N.shutil, "which", lambda name: None):
+            ended, began = self.start("--llm-backend", "claude-cli",
+                                      _llm_seam=lambda: (mock.Mock(), None))
+        self.assertIn("claude", ended)
+        self.assertIn("PATH", ended)
+        self.assertFalse(began)
+
+    def test_a_server_that_is_off_or_lacks_the_model(self):
+        with _Server(lambda *a: None) as s:
+            closed = s.url
+        for backend in ("ollama", "openai"):
+            ended, began = self.start("--llm-backend", backend, "--base-url", closed,
+                                      "--model-llm", "m")
+            self.assertIn(closed, ended)
+            self.assertFalse(began)
+        with _Server(lambda *a: (404, {}, {"error": "model 'm' not found"})) as s:
+            ended, began = self.start("--llm-backend", "ollama", "--base-url", s.url + "/v1",
+                                      "--model-llm", "m")
+        self.assertIn("ollama pull m", ended)
+        self.assertFalse(began)
+        self.assertEqual(s.seen[0][1], "/api/show")
+
+    def test_a_key_that_is_refused(self):
+        with _Server(lambda *a: (401, {}, {"error": {"message": "invalid x-api-key"}})) as s, \
+                mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "k"}):
+            for backend in ("anthropic", "openai"):
+                ended, began = self.start("--llm-backend", backend, "--base-url", s.url,
+                                          "--model-llm", "m")
+                self.assertIn("invalid x-api-key", ended)
+                self.assertFalse(began)
+
+    def test_a_server_that_works_is_asked_once_and_told_nothing(self):
+        # (what it answers, by backend: some servers know no such page)
+        for backend, answer in (("ollama", (200, {}, {})), ("openai", (200, {}, {"data": []})),
+                                ("openai", (404, {}, b"no such page")),
+                                ("openai", (200, {}, b"<html>")),
+                                ("anthropic", (404, {}, {})), ("anthropic", (200, {}, {}))):
+            with _Server(lambda *a: answer) as s, \
+                    mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "k"}):
+                ended, began = self.start("--llm-backend", backend, "--base-url", s.url,
+                                          "--model-llm", "m")
+            self.assertEqual((ended, began), (None, True), (backend, answer))
+            self.assertEqual(len(s.seen), 1)
+            self.assertNotIn("Marina", str(s.seen))
+
+    def test_a_model_the_official_api_does_not_know(self):
+        def no_such_model(req, timeout):
+            self.assertTrue(req.full_url.startswith("https://api.anthropic.com/v1/models/"))
+            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(
+                b'{"error": {"message": "model: claude-old-1"}}'))
+        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "k"}):
+            ended, began = self.start("--llm-backend", "anthropic", "--model-llm",
+                                      "claude-old-1", _open_url=no_such_model)
+        self.assertIn("claude-old-1", ended)
+        self.assertFalse(began)
+
+    def test_nothing_is_checked_when_no_model_is_needed(self):
+        never = mock.Mock(side_effect=AssertionError("checked"))
+        self.config()
+        self.assertIsNone(self.run_it("--no-notes", "--no-translate", check_backend=never))
+        # with --from-json no audio work can be lost: the step itself will say it
+        self.assertIsNone(self.run_it("--from-json", str(self.out / "pipeline.json"),
+                                      llm=self.llm(), audio=False, check_backend=never))
 
 
 class TestWriteText(unittest.TestCase):

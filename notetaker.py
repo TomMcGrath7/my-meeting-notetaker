@@ -945,11 +945,7 @@ def llm(messages: list[dict], system: str, *, backend: str, model: str,
         _notice_once("--llm-backend openai cannot size the context window. "
                      "If this server is Ollama, use --llm-backend ollama.")
     if backend == "claude-cli":
-        seam, why = _llm_seam()
-        if seam is None:
-            raise LlmError(f"--llm-backend claude-cli needs llm-seam, and "
-                           f"{why}. {LLM_SEAM_INSTALL}, or use --llm-backend "
-                           f"anthropic / ollama.")
+        seam = _need_claude_cli()
         ClaudeCli, LlmSeamError = seam.ClaudeCli, seam.LlmSeamError
         user = "\n\n".join(m["content"] for m in messages if m.get("role") == "user")
         cli = ClaudeCli(
@@ -967,10 +963,7 @@ def llm(messages: list[dict], system: str, *, backend: str, model: str,
         except LlmSeamError as e:
             raise LlmError(f"claude-cli backend failed: {e}")
     if backend == "anthropic":
-        key = os.environ.get("ANTHROPIC_API_KEY")
-        if not key:
-            raise LlmError("ANTHROPIC_API_KEY is not set (or use another "
-                           "--llm-backend).")
+        key = _need_anthropic_key()
         url = base_url.rstrip("/") + "/v1/messages"
         body = {"model": model, "max_tokens": max_tokens + THINKING_ROOM,
                 "system": system, "messages": messages}
@@ -2147,6 +2140,63 @@ def resolve_model(picked: str | None, backend: str, base_url: str | None) -> str
                  f"no default for it: add --model-llm <name>.")
     return DEFAULT_MODELS[backend]
 
+def _need_claude_cli():
+    """llm_seam, for the claude-cli backend, which cannot do without it."""
+    seam, why = _llm_seam()
+    if seam is None:
+        raise LlmError(f"--llm-backend claude-cli needs llm-seam, and "
+                       f"{why}. {LLM_SEAM_INSTALL}, or use --llm-backend "
+                       f"anthropic / ollama.")
+    return seam
+
+def _need_anthropic_key() -> str:
+    key = os.environ.get("ANTHROPIC_API_KEY")
+    if not key:
+        raise LlmError("ANTHROPIC_API_KEY is not set (or use another "
+                       "--llm-backend).")
+    return key
+
+def check_backend(backend: str, model: str, base_url: str) -> None:
+    """Stop now when the LLM steps could not work: no key, no program, a server
+    that is off, a model it does not have. Nothing is sent but the question
+    whether the model is there, which costs nothing."""
+    if backend == "claude-cli":
+        _need_claude_cli()
+        if shutil.which("claude") is None:
+            raise LlmError("--llm-backend claude-cli needs the `claude` command, "
+                           "and it is not on PATH. Install Claude Code, or use "
+                           "another --llm-backend.")
+        return
+    root, body, headers = _server_root(base_url), None, {}
+    if backend == "anthropic":
+        headers = {"x-api-key": _need_anthropic_key(), "anthropic-version": "2023-06-01"}
+        url = f"{root}/v1/models/{urllib.parse.quote(model, safe='')}"
+    elif backend == "ollama":
+        url, body = f"{root}/api/show", json.dumps({"model": model}).encode()
+        headers = {"content-type": "application/json"}
+    else:
+        url = f"{root}/v1/models"
+        headers = {"authorization": f"Bearer {os.environ.get('OPENAI_API_KEY', 'not-needed')}"}
+    try:
+        with _open_url(urllib.request.Request(url, data=body, headers=headers), timeout=20):
+            return
+    except urllib.error.HTTPError as e:
+        # Something answers. Only what it says about the key or the model
+        # counts: not every server knows these pages.
+        if e.code in (401, 403):
+            raise LlmError(f"{root} refuses the key: {_error_text(e)}") from None
+        if e.code == 404 and backend == "ollama":
+            raise LlmError(f"Ollama does not have the model {model}. Get it with "
+                           f"`ollama pull {model}`, or name one you have with "
+                           f"--model-llm.") from None
+        if e.code == 404 and root == DEFAULT_BASE_URLS["anthropic"]:
+            raise LlmError(f"the Anthropic API does not know the model {model} "
+                           f"({_error_text(e)}). Pick another with --model-llm.") from None
+    except (OSError, http.client.HTTPException) as e:
+        raise LlmError(f"nothing answers at {root} ({getattr(e, 'reason', e)}). Start "
+                       f"the server or go online first, or use another "
+                       f"--llm-backend.") from None
+
 def cmd_defaults(args):
     """The defaults, for a person or (--json) for another program."""
     if args.json:
@@ -2355,10 +2405,12 @@ def cmd_run(args):
         llm_kw = dict(
             backend=args.llm_backend,
             model=resolve_model(args.model_llm, args.llm_backend, args.base_url),
-            base_url=args.base_url or DEFAULT_BASE_URLS[args.llm_backend],
+            base_url=args.base_url or DEFAULT_BASE_URLS.get(args.llm_backend, ""),
             num_ctx_max=resolve_num_ctx_max(args.num_ctx_max, cfg))
         print(f"LLM: {args.llm_backend}, {llm_kw['model']}"
               + ("" if (args.model_llm or "").strip() else " (default)"))
+        if not saved:
+            check_backend(args.llm_backend, llm_kw["model"], llm_kw["base_url"])
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
