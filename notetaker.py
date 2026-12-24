@@ -29,6 +29,7 @@ prints the raw tool output next to what we parsed so you can confirm in ~30s.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import math
 import os
@@ -39,6 +40,7 @@ import sys
 import wave
 import urllib.request
 import urllib.error
+import urllib.parse
 from dataclasses import dataclass, asdict, field, replace
 from pathlib import Path
 
@@ -1100,6 +1102,29 @@ def _ollama_native(seam, messages: list[dict], system: str, *, model: str,
                        model)
     return result.text
 
+def _is_this_machine(url: str) -> bool:
+    """Whether `url` is served by this machine: a loopback address, or the
+    unspecified one (`0.0.0.0`, which a client reaches here). The same rule as
+    llm-seam's `is_loopback`. Any other host name counts as elsewhere, because
+    DNS decides where a name leads."""
+    host = (urllib.parse.urlsplit(url).hostname or "").rstrip(".")
+    if host == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    address = getattr(address, "ipv4_mapped", None) or address
+    return address.is_loopback or address.is_unspecified
+
+def _open_url(req: urllib.request.Request, timeout: float):
+    """`urlopen`, but a call to this machine never goes through a proxy: with
+    HTTP_PROXY set, urllib would hand the meeting's text to that proxy."""
+    if _is_this_machine(req.full_url):
+        direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return direct.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
 def _post(url: str, body: dict, headers: dict, timeout: int = 600) -> dict:
     # Local models (e.g. a 30B via Ollama) can cold-load for a minute+ before
     # the first token, so the timeout is generous and a lone read-timeout (a
@@ -1108,7 +1133,7 @@ def _post(url: str, body: dict, headers: dict, timeout: int = 600) -> dict:
                                  headers=headers, method="POST")
     for attempt in (1, 2):
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with _open_url(req, timeout=timeout) as r:
                 return json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
             sys.exit(f"LLM HTTP {e.code}: {e.read().decode()[:500]}")

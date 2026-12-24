@@ -34,11 +34,14 @@ llm-seam is not installed (it is optional). Run both ways:
 """
 
 import contextlib
+import http.server
 import importlib
 import io
 import json
 import os
 import sys
+import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -619,7 +622,7 @@ class TestPromptTruncation(unittest.TestCase):
             self.sent.append(req)
             return _FakeResponse(payload)
 
-        with mock.patch.object(N.urllib.request, "urlopen", fake_urlopen):
+        with mock.patch.object(N, "_open_url", fake_urlopen):
             return N.llm([{"role": "user", "content": transcript}], "system",
                          **self.KW)
 
@@ -679,15 +682,130 @@ class TestPromptTruncation(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
+# HTTP: a real server on this machine, for what a fake cannot show
+# --------------------------------------------------------------------------- #
+
+class _Server:
+    """A real HTTP server on 127.0.0.1. `answer(n, method, path, body)` gives
+    (status, headers, payload) for the n-th request (from 0); a dict or list
+    payload goes out as JSON, bytes as they are, None drops the connection
+    without an answer. `seen` holds every request as (method, path, headers,
+    body)."""
+
+    def __init__(self, answer):
+        self.seen = []
+        server = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def handle_one(self):
+                size = int(self.headers.get("content-length") or 0)
+                body = self.rfile.read(size)
+                n = len(server.seen)
+                server.seen.append((self.command, self.path,
+                                    dict(self.headers.items()), body))
+                got = answer(n, self.command, self.path, body)
+                if got is None:
+                    self.close_connection = True
+                    return
+                status, headers, payload = got
+                if not isinstance(payload, bytes):
+                    payload = json.dumps(payload).encode()
+                self.send_response(status)
+                for k, v in headers.items():
+                    self.send_header(k, v)
+                self.send_header("content-length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            do_GET = do_POST = handle_one
+
+            def log_message(self, *a):
+                pass
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever,
+                                       kwargs={"poll_interval": 0.01}, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join()
+        return False
+
+
+def _chat(text, finish="stop", **more):
+    """A /v1/chat/completions answer."""
+    return {"choices": [{"message": {"content": text}, "finish_reason": finish}],
+            **more}
+
+
+class TestNoProxyForThisMachine(unittest.TestCase):
+    """A prompt for a model on this machine is the meeting's text. With
+    HTTP_PROXY set and no NO_PROXY, urllib would hand it to the proxy."""
+
+    THIS_MACHINE = ["http://localhost:11434/v1", "http://LOCALHOST", "http://localhost.",
+                    "http://127.0.0.1:1", "http://127.8.8.8", "http://[::1]:11434",
+                    "http://[::ffff:127.0.0.1]", "http://0.0.0.0:11434", "http://[::]"]
+    ELSEWHERE = ["https://api.anthropic.com", "http://192.168.1.7:11434",
+                 "http://10.0.0.1", "http://localhost.example.com",
+                 "http://127.0.0.1.example.com", "http://studio.local:11434",
+                 "http://[::ffff:192.168.1.7]", "http://"]
+
+    def test_what_counts_as_this_machine(self):
+        for url in self.THIS_MACHINE:
+            self.assertTrue(N._is_this_machine(url), url)
+        for url in self.ELSEWHERE:
+            self.assertFalse(N._is_this_machine(url), url)
+
+    @NEEDS_SEAM
+    def test_the_rule_is_llm_seams_rule(self):
+        for url in self.THIS_MACHINE + self.ELSEWHERE:
+            self.assertEqual(N._is_this_machine(url), SEAM_TRANSPORT.is_loopback(url),
+                             url)
+
+    def _with_a_proxy_set(self, backend, seam):
+        """One llm() call against a real server with a real recording proxy in
+        the environment: (what the server saw, what the proxy saw)."""
+        with _Server(lambda *a: (200, {}, _chat("notes"))) as model, \
+                _Server(lambda *a: (502, {}, {"error": "went through the proxy"})) as proxy:
+            env = {k: proxy.url for k in ("http_proxy", "HTTP_PROXY", "all_proxy")}
+            env.update(no_proxy="", NO_PROXY="")
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch.object(N, "_llm_seam", lambda: seam), \
+                    redirect_stderr(io.StringIO()):
+                try:
+                    out = N.llm([{"role": "user", "content": "PRIVATE"}], "system",
+                                backend=backend, model="m", base_url=model.url,
+                                max_tokens=10)
+                except SystemExit as e:
+                    out = str(e)
+            return out, model.seen, proxy.seen
+
+    def test_a_local_call_never_reaches_the_proxy(self):
+        for backend in ("openai", "ollama"):      # ollama: the no-llm-seam path
+            out, at_model, at_proxy = self._with_a_proxy_set(
+                backend, (None, "llm-seam is not installed"))
+            self.assertEqual(at_proxy, [], backend)
+            self.assertEqual(out, "notes")
+            self.assertIn(b"PRIVATE", at_model[0][3])
+
+
+# --------------------------------------------------------------------------- #
 # llm(backend="ollama"): the window is sized to the prompt, through llm-seam
 # --------------------------------------------------------------------------- #
 
 @contextlib.contextmanager
 def _fake_http(fake):
-    """Both HTTP seams answered by `fake`: the /v1 path's own `urlopen`, and,
+    """Both HTTP seams answered by `fake`: the /v1 path's own `_open_url`, and,
     when llm-seam is installed, its `open_url` (a loopback call never reaches
     `urlopen`, so faking only that would call a real Ollama)."""
-    with mock.patch.object(N.urllib.request, "urlopen", fake):
+    with mock.patch.object(N, "_open_url", fake):
         if SEAM_TRANSPORT is None:
             yield
             return
