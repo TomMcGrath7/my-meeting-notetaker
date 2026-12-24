@@ -55,6 +55,7 @@ public final class MicUse: MicUseSource, @unchecked Sendable {
     private func listen() {
         known = [:]
         inputs = [:]
+        systemWatches = []   // the old ones go before the new ones come
         systemWatches = [
             PropertyWatch(HAL.system, kAudioHardwarePropertyProcessObjectList, on: queue) { [weak self] in
                 self?.look()

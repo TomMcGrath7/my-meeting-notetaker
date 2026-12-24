@@ -152,10 +152,13 @@ final class Broadcast<Value: Sendable>: Sendable {
     }
 
     func send(_ value: Value) {
-        state.use {
+        let listeners = state.use {
             $0.kept = Array(($0.kept + [value]).suffix(keeping))
-            $0.listeners.values.forEach { $0.yield(value) }
+            return $0.listeners
         }
+        // Without the lock: a listener that is just being cancelled holds a lock that `yield` needs, and
+        // wants this one to leave.
+        listeners.values.forEach { $0.yield(value) }
     }
 
     func forget() { state.use { $0.kept = [] } }

@@ -72,8 +72,12 @@ public final class CallSound: AudioSource, Sendable {
             guard $0.recording == nil else { throw FileProblem(sentence: Self.taken) }
             $0.recording = Recording(id: id, channels: captures, out: out)
         }
-        // Also when the one who reads the stream goes away without a word.
-        out.onTermination = { [weak self] _ in self?.finish(id) }
+        // Also when the one who reads the stream goes away without a word. Not in this call: Swift holds a lock
+        // on the cancelled task here, and the sound that `finish` waits for may just want that same lock.
+        out.onTermination = { [weak self] reason in
+            guard case .cancelled = reason else { return }
+            DispatchQueue.global().async { [weak self] in self?.finish(id) }
+        }
 
         // The microphone first: opening it switches a Bluetooth headset from music to call quality, and a
         // tap opened just before that switch often stays dead (Anarlog: 9 of 30 times, against 0 of 30).
@@ -153,7 +157,7 @@ private final class ChannelCapture: @unchecked Sendable {
     }
 
     /// `then` runs after the first attempt, whether it worked or not. Only the first call counts.
-    func begin(after seconds: Double, then: @escaping () -> Void) {
+    func begin(after seconds: Double, then: @escaping @Sendable () -> Void) {
         control.asyncAfter(deadline: .now() + seconds) { [self] in
             guard !begun, !stopped else { return }
             begun = true
@@ -405,11 +409,10 @@ struct Resampler {
         let input = Int(rate.rounded()), output = AudioBlock.sampleRate
         var (a, b) = (input, output)
         while b != 0 { (a, b) = (b, a % b) }
-        up = output / a
-        down = input / a
+        let up = output / a
         // Of the lower of the two rates, 92 % of what it can carry: the filter needs room to fall off.
         let cutoff = 0.92 * min(1, Double(output) / Double(input))
-        reach = Int((16 / cutoff).rounded(.up))
+        let reach = Int((16 / cutoff).rounded(.up))
         var weights: [Float] = []
         weights.reserveCapacity(up * 2 * reach)
         for place in 0..<up {
@@ -422,6 +425,9 @@ struct Resampler {
             let sum = row.reduce(0, +)   // so that every place is equally loud
             weights += row.map { Float($0 / sum) }
         }
+        self.up = up
+        down = input / a
+        self.reach = reach
         self.weights = weights
         held = [Float](repeating: 0, count: reach)
         heldFrom = -reach
