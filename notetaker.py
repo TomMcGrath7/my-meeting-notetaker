@@ -1595,7 +1595,8 @@ _ENGLISH = frozenset("""the and to you that it this for with have are be not the
     people work these those much any after before let look say said mean kind lot actually
     maybe sure great she his her him its up out by at all us being went does didn't doesn't
     can't isn't there's what's he's they're give take two other into only back first last
-    next new time things thing way still already""".split())
+    next new time things thing way still already every each nothing everything never always
+    again around under until while both through down over there yet same such""".split())
 _SHARED = frozenset("""a an in is was we so of he had no me on or as do also will want
     over""".split())
 _NOT_ENGLISH = frozenset("""que el la los las una por para pero como muy porque hola gracias
@@ -1622,7 +1623,7 @@ def _plainly_english(text: str) -> bool | None:
         return False
     if not english and (words <= 2 or shared > words / 2):
         return None
-    return english > 0 and english + shared >= 0.35 * words
+    return english > 0 and english + shared >= 0.25 * words
 
 def translate_segments(segs: list[Segment], **llm_kw) -> list[str] | None:
     """English text for each segment, or None when the transcript is already

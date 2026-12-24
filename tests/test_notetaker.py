@@ -2377,6 +2377,16 @@ class TestDefaults(unittest.TestCase):
             for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
                 self.assertIsNone(name.search(line), f"{f.name}:{n}: {line.strip()}")
 
+    def test_the_readme_names_the_defaults_in_one_table(self):
+        readme = (REPO / "README.md").read_text(encoding="utf-8")
+        rows = dict(re.findall(r"(?m)^\| `([a-z-]+)` \| `([^`]+)` \|", readme))
+        self.assertEqual({b: rows.get(b) for b in N.DEFAULT_MODELS}, N.DEFAULT_MODELS)
+        rest = re.sub(r"(?m)^\| `(?:anthropic|claude-cli|ollama|openai)` .*$", "", readme)
+        for model in N.DEFAULT_MODELS.values():
+            self.assertNotIn(f"`{model}`", rest)
+            self.assertNotIn(f" {model}\n", rest)
+        self.assertIn(f"(`--model`) defaults to `{N.DEFAULT_ASR_MODEL}`", readme)
+
     def test_the_apps_speech_model_picker_starts_on_the_default(self):
         # The picker has to start somewhere, and the voice note calls `speech`
         # itself, whose own default is another size.
