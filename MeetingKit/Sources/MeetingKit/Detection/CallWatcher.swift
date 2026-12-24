@@ -1,0 +1,585 @@
+import Foundation
+
+/// Decides when to ask "take notes?", when to record and when to stop.
+///
+/// A plain value without a clock: everything that happens is handed in with its time, and what is to be done
+/// comes back. It never records without a yes, except for apps the owner set to `always`, and never has two
+/// questions open.
+///
+/// How it thinks of a call: an app takes the microphone and holds it (a `Hold`) until it has let go for
+/// `letGo` seconds. Asked is once for each hold, and once for each event in the calendar; `EventMatcher` says
+/// which of the two belong together.
+///
+/// A yes to the question of the calendar starts the recording at once, also when nobody has joined yet: the
+/// owner sees that it works, and the first words are never lost. The app that joins later is then taken to
+/// carry the call (`Action.update`).
+public struct CallWatcher: Sendable {
+    public private(set) var settings: Settings
+
+    /// One app's use of the microphone, from taking it to letting go of it for good.
+    private struct Hold {
+        /// Whether to ask about it. `settled`: we did, or it was recorded. `refused`: the owner said no.
+        enum Standing { case open, settled, refused }
+        var app: KnownApp
+        var since: Date
+        var playingSince: Date?
+        /// Since when it has let go; nil while it holds on.
+        var goneSince: Date?
+        /// Since when its call is over although it may hold on.
+        var overSince: Date?
+        /// It may have begun before `since`: it was there when we first looked.
+        var isOlder: Bool
+        var standing = Standing.open
+
+        var isOn: Bool { goneSince == nil && overSince == nil }
+        /// Apps that make calls, not ones that merely listen.
+        var isCall: Bool { [.call, .messenger, .browser].contains(app.kind) }
+    }
+
+    private struct Ask {
+        let question: Question
+        let since: Date
+        var app: String?
+        var event: CalendarEvent?
+    }
+
+    private struct Recording {
+        let id: RecordingID
+        var context: CallContext
+        let byHand: Bool
+        let since: Date
+        /// The app that carries the call; nil until one has joined.
+        var app: String?
+        /// The call already ran when the recording began, so there is no doubt which one it is.
+        let isJoined: Bool
+        /// When an app of this call last held the microphone.
+        var lastUse: Date
+        /// Since when the microphone is free, once that is sure.
+        var freeSince: Date?
+        /// The shorter of the two silences; nil until one was reported.
+        var quiet: TimeInterval?
+        var question: StopQuestion?
+        var questionSince = Date.distantPast
+        // The owner answered "go on" to a question of this kind.
+        var goOnWithoutMicrophone = false, goOnInSilence = false, goOnPastEnd = false
+        var hasStarted = false
+    }
+
+    private enum Phase { case idle, asking(Ask), recording(Recording) }
+
+    /// What became of the question about an event. `unanswered`: nobody was there to answer, so the call may
+    /// be asked about once more when it really begins.
+    private enum Outcome { case unanswered, refused, recorded }
+
+    private var phase = Phase.idle
+    private var holds: [String: Hold] = [:]
+    private var events: [CalendarEvent] = []
+    private var asked: [(event: CalendarEvent, outcome: Outcome)] = []
+    private var lastNumber = 0
+    private var hasSeenMicrophone = false
+
+    /// The time on the clock, for everything that has to do with the calendar.
+    private var wall = Date.distantPast
+    /// Our own time, for everything that is waited for: like the clock, but it never goes back.
+    private var now = Date.distantPast
+    private var shift: TimeInterval = 0
+    private var asleepSince: Date?
+    /// The last time the Mac slept.
+    private var nap: ClosedRange<Date>?
+    /// The event whose recording was cut off by that sleep.
+    private var cutOff: String?
+
+    public init(settings: Settings = Settings()) { self.settings = settings }
+
+    public var state: State {
+        switch phase {
+        case .idle: return .idle
+        case .asking(let ask): return .asking(ask.question)
+        case .recording(let r): return r.hasStarted ? .recording(r.id, r.context) : .starting(r.id, r.context)
+        }
+    }
+
+    /// Takes in what happened at `time` and says what is to be done now.
+    public mutating func handle(_ input: Input, at time: Date) -> [Action] {
+        var out: [Action] = []
+        let previous = wall
+        wall = time
+        if time.addingTimeInterval(shift) < now { shift = now.timeIntervalSince(time) }
+        now = max(now, time.addingTimeInterval(shift))
+
+        switch input {
+        case .tick: break
+        case .micUsers(let users):
+            // First what was true until this moment: the tick before may be a second old.
+            advance(&out)
+            take(users)
+        case .callEnded(let bundleID):
+            advance(&out)
+            let id = KnownApps.find(bundleID).id
+            if let hold = holds[id], hold.overSince == nil { holds[id]?.overSince = hold.goneSince ?? now }
+        case .calendar(let all): events = CalendarRules.meetings(all)
+        case .settings(let new): settings = new
+        case .answer(let id, let answer): take(answer, to: id, &out)
+        case .answerStop(let id, let stop): takeStop(stop, to: id, &out)
+        case .startByHand: startByHand(&out)
+        case .stopByHand:
+            if case .recording(let r) = phase { endForOwner(r, at: wall, &out) }
+        case .recordingStarted(let id):
+            if case .recording(var r) = phase, r.id == id { r.hasStarted = true; phase = .recording(r) }
+        case .recordingFailed(let id), .recordingEnded(let id):
+            // Not asked about again: it would most likely break off again. The owner is told why, and can press record.
+            if case .recording(let r) = phase, r.id == id {
+                if let question = r.question { out.append(.withdraw(question.id)) }
+                phase = .idle
+            }
+        case .silence(let me, let them):
+            if case .recording(var r) = phase { r.quiet = max(0, min(me, them)); phase = .recording(r) }
+        case .willSleep: if asleepSince == nil { fallAsleep(at: wall, &out) }
+        case .didWake:
+            // Nobody told us that it went to sleep: then it was after the last we heard.
+            if asleepSince == nil { fallAsleep(at: previous, &out) }
+            wakeUp()
+        }
+        advance(&out)
+        return out
+    }
+
+    /// What time alone decides.
+    private mutating func advance(_ out: inout [Action]) {
+        guard asleepSince == nil else { return }
+        forgetHolds()
+        if case .recording(let r) = phase { watch(r, &out) }
+        if case .asking(let ask) = phase { watch(ask, &out) }
+        if case .idle = phase { look(&out) }
+    }
+
+    // MARK: - The microphone
+
+    private mutating func take(_ users: Set<MicUser>) {
+        var apps: [String: (app: KnownApp, isPlaying: Bool)] = [:]
+        for user in users {
+            let app = KnownApps.find(user)
+            apps[app.id] = (app, user.isPlaying || apps[app.id]?.isPlaying == true)
+        }
+        for id in holds.keys where apps[id] == nil && holds[id]?.goneSince == nil {
+            holds[id]?.goneSince = now
+            holds[id]?.playingSince = nil
+        }
+        for (id, use) in apps {
+            var hold = holds[id] ?? Hold(app: use.app, since: now, isOlder: !hasSeenMicrophone)
+            if let gone = hold.goneSince {
+                // Back again. After a real break it may be another call.
+                if hold.overSince != nil || wait(gone) >= settings.letGo { hold.since = now; hold.isOlder = false }
+                hold.goneSince = nil
+                hold.overSince = nil
+            }
+            hold.playingSince = use.isPlaying ? hold.playingSince ?? now : nil
+            holds[id] = hold
+            // "Not now" was about the call before, when the calendar says that the next one begins.
+            if hold.standing == .refused, hold.since == now, let event = event(of: id), outcome(event) != .refused,
+               isStarting(event) { holds[id]?.standing = .open }
+        }
+        hasSeenMicrophone = true
+    }
+
+    /// Lets go of what is over, so that the next use of the microphone is a new call.
+    private mutating func forgetHolds() {
+        var carrier: String?
+        if case .recording(let r) = phase { carrier = r.app }
+        for (id, hold) in holds where id != carrier {
+            guard let gone = hold.goneSince else { continue }
+            let patience: TimeInterval
+            switch hold.standing {
+            case .open: patience = settings.debounce
+            case .settled: patience = settings.letGo
+            case .refused: patience = hold.app.kind == .browser ? max(settings.mutedPage, settings.letGo) : settings.letGo
+            }
+            if hold.overSince != nil || wait(gone) >= patience { holds[id] = nil }
+        }
+    }
+
+    private func isRipe(_ hold: Hold) -> Bool {
+        guard hold.isOn else { return false }
+        switch hold.app.kind {
+        case .call: return wait(hold.since) >= settings.holdCallApp
+        case .messenger:
+            return wait(hold.since) >= settings.holdMessenger || hold.playingSince.map { wait($0) >= settings.holdCallApp } == true
+        case .browser, .unknown, .never: return wait(hold.since) >= settings.holdOther
+        }
+    }
+
+    private func rule(_ app: KnownApp) -> Rule {
+        if let rule = settings.rules[app.id] { return rule }
+        // Somebody may have written down the id of a helper, or in other capitals.
+        let same = settings.rules.filter { KnownApps.find($0.key).id == app.id }.map(\.value)
+        return same.contains(.never) ? .never : same.first ?? (app.kind == .never ? .never : .ask)
+    }
+
+    private func wait(_ since: Date) -> TimeInterval { now.timeIntervalSince(since) }
+    /// Our own time as the clock on the wall shows it.
+    private func onWall(_ time: Date) -> Date { wall.addingTimeInterval(-wait(time)) }
+
+    // MARK: - The calendar
+
+    private func event(of id: String) -> CalendarEvent? {
+        guard let hold = holds[id] else { return nil }
+        func call(_ h: Hold) -> EventMatcher.Call { .init(app: h.app, since: onWall(h.since), isOlder: h.isOlder) }
+        let others = holds.filter { $0.key != id && $0.value.isOn }.values.map(call)
+        return EventMatcher.event(for: call(hold), others: others, among: events)
+    }
+
+    /// The event as the calendar has it now; nil when it is gone or was moved to a later time.
+    private func current(_ event: CalendarEvent) -> CalendarEvent? {
+        let now = events.first { $0.id == event.id } ?? events.first { CalendarRules.isSame($0, event) }
+        return now.flatMap { $0.start < event.start.addingTimeInterval(60) ? $0 : nil }
+    }
+
+    /// What became of the question about this event; nil when it was not asked, or was moved to a later time since.
+    private func outcome(_ event: CalendarEvent) -> Outcome? { place(event).map { asked[$0].outcome } }
+
+    private func place(_ event: CalendarEvent) -> Int? {
+        asked.lastIndex {
+            ($0.event.id == event.id && event.start < $0.event.start.addingTimeInterval(60)) || CalendarRules.isSame($0.event, event)
+        }
+    }
+
+    private mutating func remember(_ event: CalendarEvent, _ outcome: Outcome) {
+        asked.removeAll { $0.event.end < wall.addingTimeInterval(-86_400) }
+        forget(event)
+        asked.append((event, outcome))
+    }
+
+    private mutating func forget(_ event: CalendarEvent) { if let i = place(event) { asked.remove(at: i) } }
+
+    private func isDue(_ event: CalendarEvent) -> Bool {
+        guard wall >= event.start.addingTimeInterval(-settings.askBefore), wall < CalendarRules.end(of: event) else { return false }
+        let last = event.start.addingTimeInterval(settings.askAfterStart)
+        // Later than that only when the Mac slept: when it was time to ask, or in the middle of the recording.
+        return wall <= last || nap?.contains(last) == true || event.id == cutOff
+    }
+
+    private func isStarting(_ event: CalendarEvent) -> Bool { event.start <= wall.addingTimeInterval(120) }
+
+    private func service(_ event: CalendarEvent?) -> CallService? { event?.joinLink.flatMap { JoinLink($0)?.service } }
+
+    private func context(_ id: String?, _ event: CalendarEvent?) -> CallContext {
+        guard let app = id.flatMap({ holds[$0]?.app }) else { return CallContext(app: nil, event: event) }
+        let isPage = app.kind == .browser || app.kind == .unknown
+        if isPage, let service = service(event), service.worksInBrowser { return CallContext(app: service.name, event: event) }
+        return CallContext(app: app.name, event: event)
+    }
+
+    // MARK: - Nothing going on
+
+    /// Looks for a call to ask about, first among those that run, then in the calendar.
+    private mutating func look(_ out: inout [Action]) {
+        if let (id, event) = alwaysCall() { return start(id, event, byHand: false, &out) }
+        let calls = holds.filter { $0.value.standing == .open && isRipe($0.value) && rule($0.value.app) == .ask }
+        for (id, _) in calls.sorted(by: { ($0.value.since, $0.key) < ($1.value.since, $1.key) }) {
+            let event = event(of: id)
+            // The owner already said no to this call, when the calendar asked.
+            if let event, outcome(event) == .refused { holds[id]?.standing = .refused; continue }
+            return ask(id, event, &out)
+        }
+        for event in events where isDue(event) && outcome(event) == nil {
+            // An app that is always or never recorded needs no question from the calendar either.
+            if let app = service(event).flatMap(KnownApps.app(for:)), rule(app) != .ask { continue }
+            guard let id = holds.keys.sorted().first(where: { holds[$0].map { $0.isOn && $0.isCall } == true && self.event(of: $0) == event }),
+                  let hold = holds[id] else { return ask(nil, event, &out) }
+            // Already joined. If that call was asked about, this is the same question.
+            switch rule(hold.app) {
+            case .always: continue
+            case .ask where hold.standing == .open: return ask(id, event, &out)
+            case .ask, .never: remember(event, .refused)
+            }
+        }
+    }
+
+    /// A call of an app the owner set to `always`.
+    private mutating func alwaysCall() -> (String, CalendarEvent?)? {
+        let calls = holds.filter { $0.value.standing == .open && isRipe($0.value) && rule($0.value.app) == .always }
+        for (id, _) in calls.sorted(by: { ($0.value.since, $0.key) < ($1.value.since, $1.key) }) {
+            let event = event(of: id)
+            if let event, outcome(event) == .refused { holds[id]?.standing = .refused; continue }
+            return (id, event)
+        }
+        return nil
+    }
+
+    private mutating func number() -> Int { lastNumber += 1; return lastNumber }
+
+    private mutating func ask(_ id: String?, _ event: CalendarEvent?, _ out: inout [Action]) {
+        let question = Question(id: QuestionID(number: number()), context: context(id, event),
+                                app: id.flatMap { holds[$0]?.app }, showFor: settings.showQuestion)
+        if let id { holds[id]?.standing = .settled }
+        if let event { remember(event, .unanswered) }
+        phase = .asking(Ask(question: question, since: now, app: id, event: event))
+        out.append(.ask(question))
+    }
+
+    private mutating func start(_ id: String?, _ event: CalendarEvent?, byHand: Bool, _ out: inout [Action]) {
+        if let id { holds[id]?.standing = .settled }
+        if let event { remember(event, .recorded) }
+        let r = Recording(id: RecordingID(number: number()), context: context(id, event), byHand: byHand, since: now,
+                          app: id, isJoined: id != nil, lastUse: now)
+        phase = .recording(r)
+        out.append(.start(r.id, r.context))
+    }
+
+    private mutating func startByHand(_ out: inout [Action]) {
+        // Whoever presses a button is awake.
+        if asleepSince != nil { wakeUp() }
+        switch phase {
+        case .recording: return
+        case .asking(let ask):
+            out.append(.withdraw(ask.question.id))
+            start(ask.app, ask.event, byHand: true, &out)
+        case .idle:
+            // A call app before a browser, which may hold the microphone for something else; then the latest.
+            let id = holds.filter { $0.value.isOn && $0.value.isCall }.min {
+                ($0.value.app.kind == .browser ? 1 : 0, $1.value.since, $0.key) < ($1.value.app.kind == .browser ? 1 : 0, $0.value.since, $1.key)
+            }?.key
+            // Without a call it may be a meeting in a room.
+            start(id, id.map { event(of: $0) } ?? EventMatcher.event(at: wall, among: events), byHand: true, &out)
+        }
+    }
+
+    // MARK: - A question is open
+
+    private mutating func watch(_ old: Ask, _ out: inout [Action]) {
+        var ask = old
+        if let event = ask.event {
+            ask.event = current(event)
+            // Moved to a later time: it will be asked about again then.
+            if ask.event == nil { forget(event) }
+        }
+        if let id = ask.app, holds[id]?.overSince != nil || holds[id].map({ rule($0.app) == .never }) ?? true { ask.app = nil }
+
+        if let (id, event) = alwaysCall() {
+            out.append(.withdraw(ask.question.id))
+            if let mine = ask.event { forget(mine) }
+            return start(id, event, byHand: false, &out)
+        }
+        // The call that the calendar announced has begun: still the same question.
+        if ask.app == nil, let event = ask.event,
+           let id = holds.keys.sorted().first(where: { holds[$0].map { $0.standing == .open && isRipe($0) && rule($0.app) == .ask } == true && self.event(of: $0) == event }) {
+            ask.app = id
+            holds[id]?.standing = .settled
+        }
+        phase = .asking(ask)
+
+        let isOver: Bool
+        if ask.app != nil { isOver = false } else if let event = ask.event {
+            // A question about a call that runs ends with the call; one from the calendar waits for the call.
+            isOver = ask.question.app != nil || wall >= CalendarRules.end(of: event)
+        } else { isOver = true }
+        if isOver {
+            // Joined early and left again: the calendar may still ask when it is time.
+            if let event = ask.event, wall < event.start.addingTimeInterval(-settings.askBefore) { forget(event) }
+        } else if wait(ask.since) >= ask.question.showFor {
+            // During the call the owner saw it and let it pass.
+            if let app = ask.app {
+                holds[app]?.standing = .refused
+                if let event = ask.event { remember(event, .refused) }
+            }
+        } else { return }
+        out.append(.withdraw(ask.question.id))
+        phase = .idle
+    }
+
+    private mutating func take(_ answer: Answer, to id: QuestionID, _ out: inout [Action]) {
+        guard case .asking(let ask) = phase, ask.question.id == id else { return }
+        if answer == .yes { return start(ask.app, ask.event ?? ask.app.flatMap { event(of: $0) }, byHand: false, &out) }
+        if answer == .neverForApp, let app = ask.question.app {
+            settings.rules[app.id] = .never
+            out.append(.saveRule(app: app.id, .never))
+        }
+        if let app = ask.app { holds[app]?.standing = .refused }
+        if let event = ask.event { remember(event, .refused) }
+        phase = .idle
+    }
+
+    // MARK: - A recording runs
+
+    private mutating func watch(_ old: Recording, _ out: inout [Action]) {
+        var r = old
+        learn(&r, &out)
+        guard follow(&r, &out) else { return }
+
+        // What there is to ask. Only the free microphone ends a recording without an answer.
+        if (r.quiet ?? 0) < settings.silence { r.goOnInSilence = false }
+        let cause: StopQuestion.Cause? = r.freeSince != nil && !r.goOnWithoutMicrophone ? .microphoneFree
+            : (r.quiet ?? 0) >= settings.silence && !r.goOnInSilence ? .silence
+            : isPastEnd(r) && !r.goOnPastEnd ? .eventOver : nil
+        if let question = r.question, cause == nil || (question.cause == .microphoneFree) != (cause == .microphoneFree) {
+            out.append(.withdraw(question.id))
+            r.question = nil
+        }
+        if let cause, r.question == nil {
+            let question = StopQuestion(id: QuestionID(number: number()), recording: r.id, cause: cause,
+                                        countdown: cause == .microphoneFree ? settings.countdown : nil)
+            r.question = question
+            r.questionSince = now
+            out.append(.askToStop(question))
+        }
+        if let free = r.freeSince, let countdown = r.question?.countdown, wait(r.questionSince) >= countdown {
+            return end(r, .callEnded, at: onWall(free), &out)
+        }
+        phase = .recording(r)
+    }
+
+    /// The app that carries the call, and the event, may only be known after the start.
+    private mutating func learn(_ r: inout Recording, _ out: inout [Action]) {
+        let before = r.context
+        if r.app == nil, let id = joined(r) {
+            r.app = id
+            r.lastUse = now
+            holds[id]?.standing = .settled
+            r.context = context(id, r.context.event)
+        }
+        if r.context.event == nil, let id = r.app, holds[id]?.isOn == true, let event = event(of: id) {
+            r.context = context(id, event)
+            remember(event, .recorded)
+        }
+        if r.context != before { out.append(.update(r.id, r.context)) }
+    }
+
+    /// The call that belongs to a recording that began without one.
+    private func joined(_ r: Recording) -> String? {
+        let on = holds.filter { $0.value.isOn }
+        return on.compactMap { id, hold -> (id: String, fit: Int)? in
+            guard hold.isCall, isRipe(hold), rule(hold.app) != .never else { return nil }
+            let fit = r.context.event.map { EventMatcher.fit(hold.app, $0, others: on.filter { $0.key != id }.map(\.value.app)) } ?? 1
+            // An app with a call the owner refused can still hold this one, if the link says so.
+            return fit >= (hold.standing == .refused ? 2 : 1) ? (id, fit) : nil
+        }.min { ($1.fit, $0.id) < ($0.fit, $1.id) }?.id
+    }
+
+    /// Follows the call by the microphone. False when the recording has ended.
+    private mutating func follow(_ r: inout Recording, _ out: inout [Action]) -> Bool {
+        guard let id = r.app, let hold = holds[id] else { return true }
+        if hold.isOn {
+            r.lastUse = now
+            guard let free = r.freeSince else { return true }
+            // It was gone for a while and is back: unmuted, or already the next call.
+            if isNextCall(id, after: r) {
+                holds[id]?.standing = .open
+                end(r, .nextCall, at: onWall(free), &out)
+                return false
+            }
+            r.freeSince = nil
+            r.goOnWithoutMicrophone = false
+            return true
+        }
+        let gone = hold.overSince ?? hold.goneSince ?? now
+        let isGone = hold.overSince != nil || wait(gone) >= settings.letGo
+        if let other = newcomer(r) {
+            // The owner moved the call to another app, or the next one began before this one ended.
+            r.lastUse = now
+            guard isGone else { return true }
+            if isNextCall(other, after: r) { end(r, .nextCall, at: onWall(gone), &out); return false }
+            r.app = other
+            holds[other]?.standing = .settled
+            r.freeSince = nil
+            r.goOnWithoutMicrophone = false
+            return true
+        }
+        guard hold.overSince != nil || wait(r.lastUse) >= settings.letGo else { return true }
+        let end = hold.overSince ?? r.lastUse
+        if endsWithItsApp(r, hold.app) { self.end(r, .callEnded, at: onWall(end), &out); return false }
+        r.freeSince = r.freeSince ?? end
+        return true
+    }
+
+    /// Another call app that took the microphone while we recorded. One that held it before is something else.
+    private func newcomer(_ r: Recording) -> String? {
+        holds.filter { id, hold in
+            id != r.app && hold.isOn && hold.isCall && hold.standing == .open && hold.since >= r.since && rule(hold.app) != .never
+                && (hold.app.kind != .messenger || isRipe(hold))
+        }.keys.min()
+    }
+
+    /// Whether the calendar says that this is no longer the recorded call but the one after it.
+    private func isNextCall(_ id: String, after r: Recording) -> Bool {
+        guard let next = event(of: id), isStarting(next) else { return false }
+        guard let old = r.context.event else { return true }
+        if old.id == next.id || CalendarRules.isSame(old, next) { return false }
+        return wall >= CalendarRules.end(of: current(old) ?? old).addingTimeInterval(-10 * 60)
+    }
+
+    /// Whether the call is over for sure when this app lets go of the microphone. A page may only be muted, and
+    /// what the owner started by hand is his to end.
+    private func endsWithItsApp(_ r: Recording, _ app: KnownApp) -> Bool {
+        guard !r.byHand, app.kind == .call || app.kind == .messenger else { return false }
+        if r.isJoined { return true }
+        // The recording was there before the call. The app may be guessed, or still be on its way into the call:
+        // the preview of the camera, the waiting room.
+        guard let event = r.context.event, EventMatcher.fit(app, event) == 3 else { return false }
+        return wall >= event.start.addingTimeInterval(5 * 60)
+    }
+
+    /// The meeting should be over, and nobody has said anything for a minute.
+    private func isPastEnd(_ r: Recording) -> Bool {
+        guard let event = r.context.event else { return false }
+        guard wall >= CalendarRules.end(of: current(event) ?? event).addingTimeInterval(settings.overrun) else { return false }
+        return r.quiet.map { $0 >= 60 } ?? (r.app.flatMap { holds[$0]?.isOn } != true)
+    }
+
+    private mutating func takeStop(_ stop: Bool, to id: QuestionID, _ out: inout [Action]) {
+        guard case .recording(var r) = phase, let question = r.question, question.id == id else { return }
+        r.question = nil
+        if stop { return endForOwner(r, at: r.freeSince.map(onWall) ?? wall, &out) }
+        switch question.cause {
+        case .microphoneFree: r.goOnWithoutMicrophone = true
+        case .silence:
+            r.goOnInSilence = true
+            r.goOnPastEnd = r.goOnPastEnd || isPastEnd(r)
+        case .eventOver: r.goOnPastEnd = true
+        }
+        phase = .recording(r)
+    }
+
+    /// The owner wants no more notes of whatever runs now.
+    private mutating func endForOwner(_ r: Recording, at time: Date, _ out: inout [Action]) {
+        for id in holds.keys { holds[id]?.standing = .refused }
+        if let event = r.context.event { remember(event, .refused) }
+        end(r, .owner, at: time, &out)
+    }
+
+    private mutating func end(_ r: Recording, _ reason: StopReason, at time: Date, _ out: inout [Action]) {
+        if let question = r.question { out.append(.withdraw(question.id)) }
+        out.append(.stop(r.id, reason, at: time))
+        phase = .idle
+    }
+
+    // MARK: - Sleep
+
+    /// Ends what runs. After waking, a call that is still there is asked about anew.
+    private mutating func fallAsleep(at time: Date, _ out: inout [Action]) {
+        cutOff = nil
+        switch phase {
+        case .idle: break
+        case .asking(let ask):
+            if let event = ask.event { forget(event) }
+            if let app = ask.app { holds[app]?.standing = .open }
+            out.append(.withdraw(ask.question.id))
+            phase = .idle
+        case .recording(let r):
+            if let event = r.context.event { forget(event); cutOff = event.id }
+            if let app = r.app { holds[app]?.standing = .open }
+            end(r, .sleep, at: time, &out)
+        }
+        asleepSince = time
+    }
+
+    private mutating func wakeUp() {
+        if let since = asleepSince { nap = since...max(since, wall) }
+        asleepSince = nil
+        // Whatever held the microphone before must hold it again for the full time.
+        for (id, hold) in holds where hold.standing == .open && hold.goneSince == nil {
+            holds[id]?.since = now
+            holds[id]?.isOlder = true
+            if hold.playingSince != nil { holds[id]?.playingSince = now }
+        }
+    }
+}
