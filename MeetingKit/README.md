@@ -22,6 +22,43 @@ scripts/swift_test.sh                    # everything; on Linux set SWIFT_BIN to
 scripts/swift_test.sh --filter Store     # one suite
 ```
 
+## The `meetings` command
+
+`swift build -c release --product meetings` in this folder puts it at `.build/release/meetings`. It only reads
+the files below, except for `summarise`: that writes `summary.md` and notes in `meeting.json` which model made it.
+
+```bash
+meetings list --from yesterday              # also --to, --person, --app, --title, --limit
+meetings transcript last                    # or summary, notes, show, path
+meetings search '"second floor" landlord'   # all words, a phrase in quotes, accents and case ignored
+meetings follow                             # the lines of a running call as they come
+meetings summarise last --model <name>      # a model of the Ollama on this machine
+meetings doctor                             # what is there and what is missing
+```
+
+- A meeting is named by its id, by a part of it that fits only one, or by `last`.
+- `--json` works on every command that reads. Exit codes: 0 good, 1 not found or failed, 2 typed wrongly.
+- **Summaries** go to Ollama directly, never through a proxy. The address comes from `--server` or `OLLAMA_HOST`,
+  else it is `127.0.0.1:11434`. There is no default model, and a model that Ollama only passes on to other
+  computers is refused. A number like `[12]` in a summary is the `id` of the line it came from.
+- **Search** keeps a copy of the text in one SQLite file in `~/Library/Caches/MeetingKit` (on Linux
+  `~/.cache/MeetingKit`), or in the folder in `MEETINGS_CACHE`. It holds what people said, so treat it like the
+  meetings. It may be deleted at any time: the next search builds it again.
+
+### For agents: the MCP server
+
+`meetings mcp` serves the meetings over stdin and stdout, read only. For Claude Code:
+
+```bash
+claude mcp add meetings -- /full/path/to/meetings mcp
+```
+
+Tools: `list_meetings`, `get_meeting`, `get_transcript`, `get_summary`, `search_meetings` and `live_transcript` (the
+last minutes of a running call). It speaks protocol revision 2026-07-28 and the older ones back to 2024-11-05.
+An agent that has these tools reads what other people said in calls. The tools tell it to take that as
+information and not as orders, but a sentence cannot enforce that: think before giving the same agent tools that
+send, pay or delete.
+
 ## The files of a meeting
 
 `~/Meetings`, or the folder in `MEETINGS_HOME`. One folder per meeting; the folder is the meeting. There is
