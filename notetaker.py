@@ -10,9 +10,10 @@ Pipeline (each stage runs alone, so peak RAM ~= the single biggest model):
       └─ speech vad                         -> where the speech is
       └─ speech align, speech only          -> word timestamps  (words)
       └─ bucket words into turns            -> speaker segments  [local]
+                                               (saved in pipeline.json here)
       └─ LLM: map SPEAKER_xx -> real names, flag low-confidence  [text only]
-      └─ LLM: English transcript, if the memo isn't English      [text only]
       └─ LLM: meeting notes (summary / decisions / actions)      [text only]
+      └─ LLM: English transcript, if the memo isn't English      [text only]
       └─ (--second) a second recording of the same meeting, lined up on the
          words and merged; LLM: where the two disagree           [text only]
 
@@ -1453,7 +1454,7 @@ def label_and_correct(segs: list[Segment], roster: list[str], context: str,
             f"be exactly one of: {allowed}, or null for a voice that is none of "
             f"them. No other names, no other languages, no prose, no markdown.")
     data = _label_reply(llm([{"role": "user", "content": user}], LABEL_SYSTEM,
-                            max_tokens=2000, **llm_kw))
+                            max_tokens=4000, **llm_kw))
     canon = {r.lower(): r for r in roster}
     label_map: dict[str, str | None] = {}
     for k, v in data["label_map"].items():
@@ -2461,11 +2462,19 @@ NOTES = "writing the notes"
 TRANSLATING = "translating to English"
 SECOND, MERGING = "reading the second recording", "merging the two recordings"
 
+def _python_again() -> list[str]:
+    """How to start this Python later on. The one `uv run --with ...` makes lives
+    in uv's cache and is deleted when the run ends."""
+    if "uv" not in Path(sys.prefix).parts:
+        return [sys.executable]
+    extra = ["--extra", "llm-seam"] if _llm_seam()[0] else []
+    return ["uv", "run", "--project", str(Path(__file__).resolve().parent), *extra, "python"]
+
 def resume_command(args, out_dir: Path, failed: list[str], second: Path | None) -> str:
     """The command that does what `failed` names and nothing that worked: no
     audio work, and no second call for an answer that is already saved."""
     out_dir = out_dir.resolve()
-    cmd = [sys.executable, str(Path(__file__).resolve()), "run",
+    cmd = [*_python_again(), str(Path(__file__).resolve()), "run",
            "--from-json", str(out_dir / "pipeline.json"),
            "--config", str(Path(args.config).resolve()), "--out-dir", str(out_dir),
            "--llm-backend", args.llm_backend]
@@ -2519,7 +2528,12 @@ def cmd_run(args):
         need("ffmpeg")
         need("speech")
     saved = read_pipeline(Path(args.from_json)) if args.from_json else None
-    b_words = read_pipeline(second).words if second and not second_audio else None
+    b_name, b_words = second.name if second else "", None
+    if second and not second_audio:
+        other = read_pipeline(second)
+        b_words = other.words
+        if b_name == "second.json":        # what a run names every second recording
+            b_name = Path(other.audio).name
     transcript_text = None
     if args.transcript and not saved:
         try:
@@ -2539,7 +2553,12 @@ def cmd_run(args):
         print(f"LLM: {args.llm_backend}, {llm_kw['model']}"
               + ("" if (args.model_llm or "").strip() else " (default)"))
         if not saved:
-            check_backend(args.llm_backend, llm_kw["model"], llm_kw["base_url"])
+            try:
+                check_backend(args.llm_backend, llm_kw["model"], llm_kw["base_url"])
+            except LlmError as e:
+                sys.exit(f"error: {e}\nNothing was started. For the transcript alone, "
+                         f"without any LLM: --no-notes --no-translate, and no "
+                         f"participants in the config.")
     out_dir = Path(args.out_dir)
     for p in (None if saved else Path(args.file), second):
         if p and any((out_dir / n).exists() and p.samefile(out_dir / n)
@@ -2563,6 +2582,7 @@ def cmd_run(args):
         if both_audio:
             src, second = pick_primary(src, second, args.primary,
                                        bool(args.transcript))
+            b_name = second.name
         pipe = transcribe_primary(src, out_dir, args, transcript_text)
         # The hour of work, safe before any model is asked for anything.
         out.write("pipeline.json", pipe.to_json())
@@ -2644,7 +2664,7 @@ def cmd_run(args):
     if b_words is not None:
         print("• merging the two recordings…")
         with step(MERGING):
-            merge_second(pipe, b_words, second.name, out, judge=judging, **llm_kw)
+            merge_second(pipe, b_words, b_name, out, judge=judging, **llm_kw)
 
     print(f"\n{'✗ not complete' if failed else '✓ done'} → {out_dir}/")
     for name, what in OUTPUTS:

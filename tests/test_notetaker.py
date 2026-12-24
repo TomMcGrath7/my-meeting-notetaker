@@ -25,6 +25,15 @@ guard the timestamp-collapse bug:
     drift, the shared windows cut at pauses, the LLM judge's id check, the
     ranking, and what `run --second` writes (docs/two-recordings.md).
 
+  - llm, any backend                            : a cut-off, refused or empty
+    answer is an error, a paid request is not sent twice, a call to this
+    machine meets no proxy, and the claude command gets no tools or settings.
+  - run                                         : with only the audio tools
+    faked: the words are saved before the first model call, a failed step stops
+    no other, the printed command does the rest, old files do not mix in.
+  - the default models                          : notetaker.py alone names them;
+    process.sh, the app and the README are read and held to that.
+
 The ollama-backend tests that drive llm-seam's real client are skipped when
 llm-seam is not installed (it is optional). Run both ways:
   uv run -q --with-requirements requirements.txt \
@@ -2228,6 +2237,13 @@ class TestUnknownSpeaker(unittest.TestCase):
         self.assertIn("SPEAKER_02", named[2].flag_reason)
         self.assertEqual(err, "")
 
+    def test_two_words_of_a_known_stranger_are_still_a_strangers(self):
+        # the model said "nobody", which is not the same as leaving a label out
+        named, _ = self._name(self._meeting(third_words=2, third_seconds=1.0),
+                              {"SPEAKER_00": "Tom", "SPEAKER_01": "Marina",
+                               "SPEAKER_02": None})
+        self.assertEqual(named[2].speaker, "Unknown speaker 1")
+
     def test_small_means_short_and_a_small_part_of_the_talk(self):
         for words, seconds in ((2, 40.0), (60, 20.0)):
             named, _ = self._name(self._meeting(words, seconds),
@@ -2628,7 +2644,8 @@ class TestStepFailure(_Run):
                     raise N.LlmError("the server went away")
                 return self.llm()(messages, system)
             ended = self.run_it("--llm-backend", "openai", "--base-url", s.url,
-                                "--model-llm", "m", llm=notes_fail)
+                                "--model-llm", "m", llm=notes_fail,
+                                _python_again=lambda: [sys.executable])
             before = self.read("transcript_en.md")
             command = ended.strip().splitlines()[-1].strip()
             done = subprocess.run(command, shell=True, capture_output=True, text=True)
@@ -2638,6 +2655,15 @@ class TestStepFailure(_Run):
         self.assertEqual(self.read("notes.md"), "## Summary\nmade later")
         self.assertEqual(self.read("transcript_en.md"), before)
         self.assertIn("Tom", self.read("transcript_named.md"))
+
+    def test_the_command_starts_a_python_that_is_still_there(self):
+        with mock.patch.object(N.sys, "prefix", str(REPO / ".venv")):
+            self.assertEqual(N._python_again(), [sys.executable])
+        with mock.patch.object(N.sys, "prefix", "/home/me/.cache/uv/builds-v0/.tmpX"):
+            for seam, extra in ((None, []), (object(), ["--extra", "llm-seam"])):
+                with mock.patch.object(N, "_llm_seam", lambda: (seam, "")):
+                    self.assertEqual(N._python_again(),
+                                     ["uv", "run", "--project", str(REPO), *extra, "python"])
 
     def test_a_broken_second_recording_costs_only_the_merge(self):
         (self.tmp / "other.m4a").write_bytes(b"")
@@ -2662,6 +2688,12 @@ class TestStepFailure(_Run):
         # the second recording's words are saved: no audio work next time
         self.assertIn(f"--second {self.out.resolve() / 'second.json'}", ended)
         self.assertIn("--no-notes", ended)
+        # and that run still calls the recording by its own name
+        self.assertIsNone(self.run_it(
+            "--from-json", str(self.out / "pipeline.json"), "--keep-speakers", "--no-notes",
+            "--no-translate", "--second", str(self.out / "second.json"),
+            llm=self.llm(), audio=False))
+        self.assertIn("B = other.m4a", self.read("transcript_merged.md"))
 
     def test_words_without_speakers_are_not_thrown_away(self):
         self.assertIsNone(self.run_it(llm=self.llm(), turns=[]))
@@ -2698,7 +2730,9 @@ class TestBackendCheck(_Run):
             os.environ.pop("ANTHROPIC_API_KEY", None)
             ended, began = self.start("--llm-backend", "anthropic")
         self.assertIn("ANTHROPIC_API_KEY", ended)
+        self.assertIn("--no-notes --no-translate", ended)     # how to do without
         self.assertFalse(began)
+        self.assertFalse(self.out.exists())
 
     SEAM = SimpleNamespace(__version__="0.13.0",
                            ClaudeCli=SimpleNamespace(ACCEPTS=("effort",)))
