@@ -2029,5 +2029,200 @@ class TestRunWithASecondRecording(unittest.TestCase):
             self.assertEqual(len(second.words), 120)
 
 
+# --------------------------------------------------------------------------- #
+# naming the speakers: what the reply may look like, and voices nobody knows
+# --------------------------------------------------------------------------- #
+
+def _seg(speaker, start, seconds, words):
+    return N.Segment(speaker, start, start + seconds,
+                     " ".join(f"w{i}" for i in range(words)))
+
+
+class TestLabelReply(unittest.TestCase):
+    """The reply used to be read as the first JSON-looking thing in it: a cut
+    reply lost every name without a word, and a stray `[12]` ended the run."""
+
+    SEGS = [_seg(f"SPEAKER_0{i % 2}", i * 10.0, 9.0, 20) for i in range(8)]
+
+    def _label(self, reply, roster=("Tom", "Marina")):
+        self.err = io.StringIO()
+        with mock.patch.object(N, "llm", return_value=reply) as self.llm, \
+                redirect_stderr(self.err):
+            return N.label_and_correct(self.SEGS, list(roster), "ctx", backend="x")
+
+    GOOD = '{"label_map": {"SPEAKER_00": "Tom", "SPEAKER_01": "marina "}, "flagged": []}'
+    MAP = {"SPEAKER_00": "Tom", "SPEAKER_01": "Marina"}
+
+    def test_what_may_stand_around_the_map(self):
+        for reply in (self.GOOD,
+                      f"```json\n{self.GOOD}\n```",
+                      f"Segment [12] is unclear, {{so}} here it is:\n{self.GOOD}\nDone {{}}",
+                      f'{{"answer": {self.GOOD}}}',
+                      # a thinking model's first idea, then its answer
+                      '<think>{"label_map": {"SPEAKER_00": "Marina", '
+                      f'"SPEAKER_01": "Tom"}}}}</think>{self.GOOD}'):
+            label_map, flagged = self._label(reply)
+            self.assertEqual((label_map, flagged), (self.MAP, []), reply)
+
+    def test_labels_written_another_way_are_the_same_labels(self):
+        got, _ = self._label('{"label_map": {"speaker 0": "Tom", "1": "Marina"}}')
+        self.assertEqual(got, self.MAP)
+
+    def test_no_map_is_an_error_not_a_run_without_names(self):
+        cut = '{"label_map": {"SPEAKER_00": "Tom"}, "flagged": [{"index": 3, "rea'
+        for reply in (cut, "I cannot tell who spoke.", "[1, 2]", '{"label_map": {}}',
+                      '{"label_map": ["Tom"]}', '{"label_map": {"Tom": "SPEAKER_00"}}'):
+            with self.assertRaises(N.LlmAnswerError, msg=reply):
+                self._label(reply)
+
+    def test_flagged_lines_in_every_shape_a_model_sends(self):
+        _, flagged = self._label(json.dumps({
+            "label_map": self.MAP,
+            "flagged": [3, "4", {"index": "5", "reason": "two voices",
+                                 "suggested_speaker": "tom"},
+                        {"index": 6, "suggested_speaker": "Jurr"},
+                        {"index": 99}, {"reason": "no index"}, True, None, "x"]}))
+        self.assertEqual({f["index"]: f["suggested_speaker"] for f in flagged},
+                         {3: None, 4: None, 5: "Tom", 6: None})
+        self.assertEqual(flagged[2]["reason"], "two voices")
+        self.assertIn("5 of the lines", self.err.getvalue())
+        for odd in (None, "none", {"index": 2}, 7):
+            self._label(json.dumps({"label_map": self.MAP, "flagged": odd}))
+
+
+class TestUnknownSpeaker(unittest.TestCase):
+    """Someone who is not on the list used to have the whole of what they said
+    put under a listed person's name."""
+
+    ROSTER = ["Tom", "Marina"]
+
+    def _name(self, segs, label_map, flagged=(), roster=None):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            out = N.name_speakers(segs, roster or self.ROSTER, label_map, list(flagged))
+        return out, err.getvalue()
+
+    def _meeting(self, third_words=300, third_seconds=600.0):
+        return [_seg("SPEAKER_00", 0, 300, 350), _seg("SPEAKER_01", 300, 300, 350),
+                _seg("SPEAKER_02", 600, third_seconds, third_words),
+                _seg("SPEAKER_00", 1300, 9, 20)]
+
+    def test_a_voice_that_matches_nobody_keeps_its_own_name(self):
+        for label_map in ({"SPEAKER_00": "Tom", "SPEAKER_01": "Marina", "SPEAKER_02": None},
+                          {"SPEAKER_00": "Tom", "SPEAKER_01": "Marina"}):
+            segs = self._meeting()
+            named, err = self._name(segs, label_map)
+            tidy = N.tidy_segments(named)
+            self.assertEqual([s.speaker for s in tidy],
+                             ["Tom", "Marina", "Unknown speaker 1", "Tom"])
+            self.assertEqual([s.flagged for s in tidy], [False, False, True, False])
+            self.assertIn("Unknown speaker 1", err)
+            self.assertIn("10 min", err)
+            # the raw segments are still the raw segments
+            self.assertEqual(segs[2].speaker, "SPEAKER_02")
+            self.assertFalse(segs[2].flagged)
+
+    def test_a_small_stray_still_joins_its_neighbour_and_is_flagged(self):
+        named, err = self._name(self._meeting(third_words=2, third_seconds=1.0),
+                                {"SPEAKER_00": "Tom", "SPEAKER_01": "Marina"})
+        self.assertEqual([s.speaker for s in named], ["Tom", "Marina", "Marina", "Tom"])
+        self.assertTrue(named[2].flagged)
+        self.assertIn("SPEAKER_02", named[2].flag_reason)
+        self.assertEqual(err, "")
+
+    def test_small_means_short_and_a_small_part_of_the_talk(self):
+        for words, seconds in ((2, 40.0), (60, 20.0)):
+            named, _ = self._name(self._meeting(words, seconds),
+                                  {"SPEAKER_00": "Tom", "SPEAKER_01": "Marina"})
+            self.assertEqual(named[2].speaker, "Unknown speaker 1", (words, seconds))
+
+    def test_unknown_speakers_are_numbered_as_they_first_speak(self):
+        segs = [_seg("SPEAKER_05", 0, 60, 90), _seg("SPEAKER_01", 60, 60, 90),
+                _seg("SPEAKER_00", 120, 60, 90), _seg("SPEAKER_05", 180, 60, 90)]
+        named, _ = self._name(segs, {"SPEAKER_00": None, "SPEAKER_01": "Tom",
+                                     "SPEAKER_05": None})
+        self.assertEqual([s.speaker for s in named],
+                         ["Unknown speaker 1", "Tom", "Unknown speaker 2",
+                          "Unknown speaker 1"])
+
+    def test_a_name_that_is_not_on_the_list_is_only_a_hint(self):
+        reply = ('{"label_map": {"SPEAKER_00": "Tom", "SPEAKER_01": "Marina", '
+                 '"SPEAKER_02": "Jurr"}}')
+        segs = self._meeting()
+        with mock.patch.object(N, "llm", return_value=reply):
+            label_map, _ = N.label_and_correct(segs, self.ROSTER, "")
+        named, err = self._name(segs, label_map)
+        self.assertEqual(named[2].speaker, "Unknown speaker 1")
+        self.assertIn("Jurr", err)
+        self.assertNotIn("Jurr", N.render_named(named))
+
+    def test_a_flagged_line_takes_the_suggested_name(self):
+        named, _ = self._name(self._meeting(), {"SPEAKER_00": "Tom", "SPEAKER_01": "Marina",
+                                                "SPEAKER_02": None},
+                              [{"index": 0, "reason": "sounds like Marina",
+                                "suggested_speaker": "Marina"},
+                               {"index": 1, "reason": "", "suggested_speaker": None}])
+        self.assertEqual((named[0].speaker, named[0].flagged, named[0].flag_reason),
+                         ("Marina", True, "sounds like Marina"))
+        self.assertEqual((named[1].speaker, named[1].flagged), ("Marina", True))
+
+    def test_the_prompt_offers_a_way_out(self):
+        with mock.patch.object(N, "llm", return_value='{"label_map": {"SPEAKER_00": null}}') \
+                as llm:
+            label_map, _ = N.label_and_correct([_seg("SPEAKER_00", 0, 9, 9)], ["Tom"], "")
+        self.assertEqual(label_map, {"SPEAKER_00": None})
+        self.assertIn("null", llm.call_args.args[0][0]["content"])
+        self.assertIn("null", llm.call_args.args[1])
+        self.assertIn("Unknown speaker", N.NOTES_SYSTEM)
+
+
+class TestParticipants(unittest.TestCase):
+    """A participants list YAML does not read as names used to end the run
+    after the audio work, or match nobody without a word."""
+
+    def _run(self, config, name="config.yaml"):
+        """`run` on an audio file: the exit text, and whether audio work began."""
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            (tmp / "memo.m4a").write_bytes(b"")
+            if config is not None:
+                (tmp / name).write_text(config, encoding="utf-8")
+            args = N.build_parser().parse_args([
+                "run", str(tmp / "memo.m4a"), "--config", str(tmp / name),
+                "--out-dir", str(tmp / "out")])
+            with mock.patch.object(N, "to_wav16k") as wav, \
+                    mock.patch.object(N, "need"), \
+                    self.assertRaises(SystemExit) as cm:
+                args.func(args)
+            wav.assert_not_called()
+            return str(cm.exception)
+
+    def test_entries_that_are_not_names_are_refused_before_the_audio(self):
+        for entry, named in (("Viswa: client", "Viswa"), ("No", "False"),
+                             ("2026-12-24", "2026-12-24"), ("[Tom, Ana]", "Tom")):
+            said = self._run(f"participants:\n  - Marina\n  - {entry}\n")
+            self.assertIn(named, said)
+            self.assertIn("quotes", said)
+
+    def test_a_list_that_is_no_list_is_refused(self):
+        for value in ("Tom, Marina", "{Tom: 1}", "true"):
+            self.assertIn("participants", self._run(f"participants: {value}\n"))
+
+    def test_a_config_that_cannot_be_read_says_so_in_one_line(self):
+        for config, word in ((None, "config.example.yaml"),
+                             ("context: Weekly: budget\n", "line 1"),
+                             ("- Tom\n- Marina\n", "participants:")):
+            said = self._run(config)
+            self.assertIn(word, said)
+            self.assertIn("config.yaml", said)
+        self.assertIn("config.json", self._run("{", name="config.json"))
+
+    def test_what_is_fine(self):
+        for given, names in ((None, []), ([], []), (["Tom", " Ana ", "", None, 7], ["Tom", "Ana", "7"]),
+                             (["José"], ["José"])):
+            self.assertEqual(N.read_roster({"participants": given}), names)
+        self.assertEqual(N.read_roster({}), [])
+
+
 if __name__ == "__main__":
     unittest.main()

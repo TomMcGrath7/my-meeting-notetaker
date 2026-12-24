@@ -69,15 +69,50 @@ def need(binary: str) -> None:
         sys.exit(f"error: required binary '{binary}' not found on PATH.")
 
 def load_config(path: Path) -> dict:
-    text = path.read_text()
-    if path.suffix in (".yaml", ".yml"):
-        try:
-            import yaml  # type: ignore
-            return yaml.safe_load(text) or {}
-        except ImportError:
-            sys.exit("config is YAML but PyYAML isn't installed (`pip install pyyaml`), "
-                     "or rename your config to .json.")
-    return json.loads(text)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        sys.exit(f"error: no config file at {path}. Copy config.example.yaml to "
+                 f"config.yaml and fill it in, or name yours with --config.")
+    try:
+        if path.suffix in (".yaml", ".yml"):
+            try:
+                import yaml  # type: ignore
+            except ImportError:
+                sys.exit("config is YAML but PyYAML isn't installed (`pip install "
+                         "pyyaml`), or rename your config to .json.")
+            try:
+                cfg = yaml.safe_load(text)
+            except yaml.YAMLError as e:
+                raise ValueError(e) from None
+        else:
+            cfg = json.loads(text)
+    except ValueError as e:
+        sys.exit(f"error: {path} cannot be read: {' '.join(str(e).split())}")
+    if cfg is not None and not isinstance(cfg, dict):
+        sys.exit(f"error: {path} must have lines like `participants:` and "
+                 f"`context:` at the top level, as in config.example.yaml.")
+    return cfg or {}
+
+def read_roster(cfg: dict) -> list[str]:
+    """The `participants` of the config as names. YAML reads `No` as false and
+    `Viswa: client` as a mapping; a name lost that way would match nobody."""
+    given = cfg.get("participants")
+    if given is None:
+        return []
+    if not isinstance(given, list):
+        sys.exit(f"error: participants in the config must be a list with one name "
+                 f"a line (`  - Name`), not {given!r}.")
+    names = []
+    for entry in given:
+        if isinstance(entry, bool) or not isinstance(entry, (str, int, float, type(None))):
+            sys.exit(f"error: participants in the config has an entry that is not "
+                     f"read as a name: {entry!s}. Put the name in quotes, like "
+                     f"`  - \"Name: company\"`.")
+        name = "" if entry is None else str(entry).strip()
+        if name:
+            names.append(name)
+    return names
 
 # --------------------------------------------------------------------------- #
 # data model — the canonical intermediate format
@@ -1264,20 +1299,67 @@ knowledge, self-introductions ("this is Tom") — to map each anonymous label to
 real participant.
 
 Rules:
-- Map every SPEAKER_xx label to exactly one participant name from the roster.
+- Map every SPEAKER_xx label to exactly one participant name from the roster, or to
+  null when the voice is nobody on the roster (a guest, a waiter, a video being played).
+- null is not for doubt between two participants: then take the likelier one.
 - Two labels MAY map to the same person (over-splitting is common). Merge them.
 - If you are under ~80% confident about a SPECIFIC segment, flag it instead of guessing.
 - Do NOT invent participants beyond the roster.
 
 Respond with ONLY a JSON object, no prose, no markdown fences:
 {
-  "label_map": { "SPEAKER_00": "Name", "SPEAKER_01": "Name" },
+  "label_map": { "SPEAKER_00": "Name", "SPEAKER_01": "Name", "SPEAKER_02": null },
   "flagged":   [ { "index": <segment index>, "reason": "...",
                    "suggested_speaker": "Name or null" } ]
 }"""
 
+def _label_reply(raw: str) -> dict:
+    """The object with a `label_map` in the model's reply. Prose, a `[12]`, a
+    code fence or a thinking model's first draft may stand around it, so every
+    object in the reply is looked at and the last one that fits is the answer.
+    (_extract_json is for `speech` output and takes the first JSON it finds,
+    which in a cut-off reply is a piece from the middle.)"""
+    found, at = None, raw.find("{")
+    while at >= 0:
+        end = at + 1
+        try:
+            obj, stop = json.JSONDecoder().raw_decode(raw, at)
+            if isinstance(obj, dict) and isinstance(obj.get("label_map"), dict):
+                found, end = obj, stop
+        except json.JSONDecodeError:
+            pass
+        at = raw.find("{", end)
+    if found is None:
+        raise LlmAnswerError("the reply has no complete speaker list in it")
+    return found
+
+def _flagged_lines(raw, count: int, canon: dict[str, str]) -> list[dict]:
+    """The segments the model is unsure about, as {index, reason,
+    suggested_speaker}. Models send an object, a bare number or "4"; what is
+    none of these, or is no segment of this transcript, is counted aloud."""
+    out, bad = [], 0
+    for entry in raw if isinstance(raw, list) else [raw] if raw else []:
+        entry = entry if isinstance(entry, dict) else {"index": entry}
+        try:
+            index = int(str(entry.get("index")))
+        except ValueError:
+            index = -1
+        if not 0 <= index < count:
+            bad += 1
+            continue
+        name = str(entry.get("suggested_speaker") or "").strip().lower()
+        out.append({"index": index, "reason": str(entry.get("reason") or ""),
+                    "suggested_speaker": canon.get(name)})
+    if bad:
+        print(f"warning: {bad} of the lines the model marked as uncertain are "
+              f"not lines of this transcript; they are left out.", file=sys.stderr)
+    return out
+
 def label_and_correct(segs: list[Segment], roster: list[str], context: str,
-                      **llm_kw) -> tuple[dict[str, str], list[dict]]:
+                      **llm_kw) -> tuple[dict[str, str | None], list[dict]]:
+    """Ask who the raw labels are. Returns the map from label to roster name
+    (None, or a name that is not on the roster, for a voice that is nobody on
+    it) and the lines the model is unsure about."""
     # Truncate each segment: attribution needs identity signal, not every word.
     # On a long meeting the full text buries the instruction and weaker local
     # models start summarising instead of emitting the label JSON.
@@ -1293,45 +1375,75 @@ def label_and_correct(segs: list[Segment], roster: list[str], context: str,
             f"TRANSCRIPT ({len(segs)} segments):\n" + "\n".join(lines) +
             f"\n\nNow output ONLY the JSON object. Every label in "
             f"[{', '.join(labels)}] must appear in label_map, and every value MUST "
-            f"be exactly one of: {allowed}. No other names, no other languages, "
-            f"no prose, no markdown.")
-    out = llm([{"role": "user", "content": user}], LABEL_SYSTEM,
-              max_tokens=2000, **llm_kw)
-    try:
-        data = _extract_json(out)            # tolerant: skips prose/fences
-    except json.JSONDecodeError:
-        print("warning: could not parse LLM label JSON; leaving raw labels.",
-              file=sys.stderr)
-        return {}, []
-    # Validate every mapped name against the roster (case-insensitive). Drop
-    # anything off-roster so a hallucinated/foreign name never reaches the
-    # transcript — that label just stays raw (visibly unattributed).
+            f"be exactly one of: {allowed}, or null for a voice that is none of "
+            f"them. No other names, no other languages, no prose, no markdown.")
+    data = _label_reply(llm([{"role": "user", "content": user}], LABEL_SYSTEM,
+                            max_tokens=2000, **llm_kw))
     canon = {r.lower(): r for r in roster}
-    label_map: dict[str, str] = {}
-    for k, v in (data.get("label_map") or {}).items():
-        if isinstance(v, str) and v.strip().lower() in canon:
-            label_map[k] = canon[v.strip().lower()]
-    flagged = data.get("flagged") or data.get("flagged_segments") or []
-    return label_map, flagged
-
-def fill_unmapped(segs: list[Segment], roster: list[str]) -> int:
-    """Safety net for diarizer over-splitting: any segment still bearing a raw
-    SPEAKER_xx label (the LLM skipped a tiny stray cluster) inherits the
-    nearest-in-time roster-named segment, flagged uncertain. Guarantees no raw
-    labels ever reach the transcript. Returns how many were filled."""
-    named = [i for i, s in enumerate(segs) if s.speaker in roster]
-    if not named:
-        return 0
-    filled = 0
-    for i, s in enumerate(segs):
-        if s.speaker in roster:
+    label_map: dict[str, str | None] = {}
+    for k, v in data["label_map"].items():
+        label = k if k in labels else _norm_label(k)
+        if label not in labels:
             continue
-        j = min(named, key=lambda k: abs(k - i))   # segments are time-ordered
-        raw, s.speaker = s.speaker, segs[j].speaker
-        s.flagged = True
-        s.flag_reason = s.flag_reason or f"over-split {raw} merged into nearest speaker"
-        filled += 1
-    return filled
+        name = v.strip() if isinstance(v, str) else ""
+        if name.lower() in ("", "null", "none", "unknown"):
+            label_map[label] = None
+        else:
+            label_map[label] = canon.get(name.lower(), name)
+    if not label_map:
+        raise LlmAnswerError("the reply names none of the speakers in the transcript")
+    return label_map, _flagged_lines(data.get("flagged") or data.get("flagged_segments"),
+                                     len(segs), canon)
+
+# A label the reply left out is a stray piece of someone the diarizer split in
+# two, as long as it is this small. Anything bigger may be a person.
+STRAY_SECONDS = 30.0
+STRAY_SHARE = 0.05       # of all words
+
+def name_speakers(segs: list[Segment], roster: list[str],
+                  label_map: dict[str, str | None],
+                  flagged: list[dict]) -> list[Segment]:
+    """The segments under the names the model gave them; copies, so the raw
+    ones survive. A voice that is nobody on the roster becomes "Unknown speaker
+    N" and is told about: under a listed name, that person would be on record
+    for everything the guest said. Only a small stray joins its neighbour."""
+    names = {label: label_map.get(label, label)
+             for label in dict.fromkeys(s.speaker for s in segs)}
+    total = sum(len(s.text.split()) for s in segs)
+    strays = set()
+    unknown = 0
+    for label, name in names.items():
+        if name in roster:
+            continue
+        own = [s for s in segs if s.speaker == label]
+        seconds = sum(s.end - s.start for s in own)
+        share = sum(len(s.text.split()) for s in own) / max(total, 1)
+        if (label not in label_map and seconds < STRAY_SECONDS and share < STRAY_SHARE
+                and any(n in roster for n in names.values())):
+            strays.add(label)
+            continue
+        unknown += 1
+        names[label] = f"Unknown speaker {unknown}"
+        guess = label_map.get(label)
+        print(f"warning: a voice that is nobody on the participant list spoke for "
+              + (f"{seconds / 60:.0f} min" if seconds >= 60 else f"{seconds:.0f} s")
+              + f" ({share:.0%} of the words). It is \"{names[label]}\" in the "
+              f"transcript" + (f"; the model guessed {guess}" if guess else "")
+              + ". If you know who it is, add the name to participants and name "
+              "the speakers again (--from-json).", file=sys.stderr)
+    out = [replace(s, speaker=names[s.speaker], flag_reason="",
+                   flagged=names[s.speaker] not in roster) for s in segs]
+    for f in flagged:
+        s = out[f["index"]]
+        s.flagged, s.flag_reason = True, f["reason"]
+        s.speaker = f["suggested_speaker"] or s.speaker
+    named = [i for i, s in enumerate(out) if s.speaker in roster]
+    for i, raw in enumerate(segs):
+        if raw.speaker in strays and out[i].speaker not in roster:
+            near = min(named, key=lambda k: abs(k - i))   # in order of time
+            out[i].speaker = out[near].speaker
+            out[i].flag_reason = f"stray {raw.speaker} merged into the nearest speaker"
+    return out
 
 NOTES_SYSTEM = """You write concise, accurate meeting notes from a speaker-attributed
 transcript. Use only what is in the transcript — never invent commitments. Output
@@ -1343,7 +1455,9 @@ clean Markdown with these sections, omitting any that have no content:
 ## Open Questions
 ## Notable Quotes      (only if genuinely useful; keep verbatim and short)
 
-If parts of the transcript are marked uncertain, do not over-rely on them."""
+If parts of the transcript are marked uncertain, do not over-rely on them.
+"Unknown speaker 1" and the like are people nobody could name: keep what they said and
+took on under that name, and never give it to somebody else."""
 
 def make_notes(segs: list[Segment], context: str, **llm_kw) -> str:
     body = []
@@ -1985,8 +2099,8 @@ def pick_primary(first: Path, second: Path, choice: str,
 
 def cmd_run(args):
     cfg = load_config(Path(args.config))
-    roster = cfg.get("participants", [])
-    context = cfg.get("context", "").strip()
+    roster = read_roster(cfg)
+    context = str(cfg.get("context") or "").strip()
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     llm_kw = dict(backend=args.llm_backend, model=args.model_llm,
@@ -2090,22 +2204,11 @@ def cmd_run(args):
 
     if roster:
         print("• attributing speakers via LLM…")
-        label_map, flagged = label_and_correct(pipe.segments, roster, context, **llm_kw)
-        pipe.label_map = label_map
-        canon = {r.lower(): r for r in roster}
-        flag_by_idx = {f["index"]: f for f in flagged if "index" in f}
-        for i, s in enumerate(pipe.segments):
-            s.speaker = label_map.get(s.speaker, s.speaker)
-            if i in flag_by_idx:
-                s.flagged = True
-                s.flag_reason = flag_by_idx[i].get("reason", "")
-                sug = flag_by_idx[i].get("suggested_speaker")
-                if isinstance(sug, str) and sug.strip().lower() in canon:
-                    s.speaker = canon[sug.strip().lower()]   # only roster names
-        n_filled = fill_unmapped(pipe.segments, roster)
-        named = len({s.speaker for s in pipe.segments if s.speaker in roster})
-        print(f"  {named} named speaker(s)"
-              + (f"; {n_filled} over-split segment(s) merged to nearest" if n_filled else ""))
+        pipe.label_map, flagged = label_and_correct(pipe.segments, roster,
+                                                    context, **llm_kw)
+        pipe.segments = name_speakers(pipe.segments, roster, pipe.label_map, flagged)
+        print(f"  {len({s.speaker for s in pipe.segments} & set(roster))} of "
+              f"{len(roster)} participants named")
     else:
         print("• no participants in config — skipping LLM attribution.")
 
