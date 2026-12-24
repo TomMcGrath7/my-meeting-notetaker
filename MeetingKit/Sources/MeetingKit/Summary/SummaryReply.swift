@@ -14,7 +14,7 @@ struct SummaryReply {
 
     func read(_ text: String) -> Summary {
         var out = Summary()
-        var section: Section?
+        var section: Section?, known = false, unknownHeading = ""
         var about: [String] = [], before: [String] = []
         var rows: [(Section, String)] = []
         for raw in text.split(whereSeparator: \.isNewline) {
@@ -22,10 +22,12 @@ struct SummaryReply {
             if line.isEmpty || line.hasPrefix("```") || (line.count > 2 && line.allSatisfy { "-*_= ".contains($0) }) { continue }
             if let (found, rest) = Self.heading(line) {
                 section = found
+                known = true
                 if rest.isEmpty { continue }
                 line = rest
             } else if line.hasPrefix("#") {
                 section = .other
+                unknownHeading = Self.withoutBars(line.trimmingCharacters(in: CharacterSet(charactersIn: "#*: ")))
                 continue
             }
             switch section {
@@ -37,11 +39,11 @@ struct SummaryReply {
                 } else if raw.first?.isWhitespace == true, !Self.isBullet(line), let last = rows.indices.last, rows[last].0 == kind {
                     rows[last].1 += " " + line
                 } else {
-                    rows.append((kind, line))
+                    rows.append((kind, kind == .other && !unknownHeading.isEmpty ? "\(unknownHeading): \(Self.withoutBullet(line))" : line))
                 }
             }
         }
-        guard section != nil else {
+        guard known else {
             let (kept, _, removed) = checked(text)
             out.plain = kept.trimmingCharacters(in: .whitespacesAndNewlines)
             out.removedPointers = removed
