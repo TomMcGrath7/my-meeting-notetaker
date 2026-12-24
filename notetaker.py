@@ -85,6 +85,45 @@ def write_text(path: Path, text: str) -> None:
         tmp.unlink(missing_ok=True)
         raise
 
+class OutDir:
+    """The folder a run writes into. What an earlier run left there goes into
+    previous-<time>/ before it could lie beside this run's files or be written
+    over: two meetings in one folder end in the wrong notes being sent."""
+
+    def __init__(self, path: Path, inputs: list[Path]):
+        self.path = path
+        self.inputs = inputs           # files this run still has to read
+        self.made: set[str] = set()    # what this run wrote
+        self._aside: Path | None = None
+
+    def move_aside(self, names) -> None:
+        there = [n for n in names if n not in self.made and (self.path / n).exists()]
+        if there and self._aside is None:
+            stamp, n = time.strftime("previous-%Y%m%d-%H%M%S"), 1
+            self._aside = self.path / stamp
+            while self._aside.exists():
+                n += 1
+                self._aside = self.path / f"{stamp}-{n}"
+            self._aside.mkdir()
+            print(f"• files of an earlier run are moved to {self._aside}/")
+        for name in there:
+            old = self.path / name
+            if any(old.samefile(p) for p in self.inputs):
+                shutil.copy2(old, self._aside / name)
+            else:
+                os.replace(old, self._aside / name)
+
+    def write(self, name: str, text: str) -> None:
+        old = self.path / name
+        try:
+            same = old.read_text(encoding="utf-8") == text
+        except (OSError, ValueError):
+            same = False
+        if not same:
+            self.move_aside([name])
+            write_text(old, text)
+        self.made.add(name)
+
 def load_config(path: Path) -> dict:
     try:
         text = path.read_text(encoding="utf-8")
@@ -1982,13 +2021,14 @@ def render_disagreements(windows: list[MergeWindow], sync: Sync,
         out.append("")
     return "\n".join(out)
 
-def second_recording_words(src: Path, out_dir: Path, args) -> list[Word]:
+def second_recording_words(src: Path, out: OutDir, args) -> list[Word]:
     """The second recording's words on its own clock, transcribed the way the
     first recording is (speech only, loops dropped). It is never diarized:
     speakers come from the primary."""
-    wav = to_wav16k(src, out_dir / "audio2.wav")
+    out.move_aside(("audio2.wav", "audio2.clean.wav"))
+    wav = to_wav16k(src, out.path / "audio2.wav")
     if args.denoise:
-        wav = denoise(wav, out_dir / "audio2.clean.wav")
+        wav = denoise(wav, out.path / "audio2.clean.wav")
     progress = lambda i, n, t: print(f"  chunk {i}/{n} … {t} words")
     words = None
     if not args.no_vad:
@@ -2001,12 +2041,11 @@ def second_recording_words(src: Path, out_dir: Path, args) -> list[Word]:
     words, dropped = drop_loops(words)
     if dropped:
         print(f"  dropped {dropped} words of decoder loop (marked {LOOP_MARK})")
-    write_text(out_dir / "second.json",
-               Pipeline(audio=str(src), words=words).to_json())
+    out.write("second.json", Pipeline(audio=str(src), words=words).to_json())
     return words
 
 def merge_second(pipe: Pipeline, b_words: list[Word], b_name: str,
-                 out_dir: Path, judge: bool, **llm_kw) -> bool:
+                 out: OutDir, judge: bool, **llm_kw) -> bool:
     """Align the second recording to the primary and write
     transcript_merged.md, disagreements.md and merge.json. False (and nothing
     written) when the two cannot be lined up. When the judge fails, the files
@@ -2032,11 +2071,11 @@ def merge_second(pipe: Pipeline, b_words: list[Word], b_name: str,
             judge_windows(windows, **llm_kw)
         except LlmError as e:
             failed = e
-    write_text(out_dir / "transcript_merged.md",
-               render_merged(windows, pipe.segments, a_name, b_name))
-    write_text(out_dir / "disagreements.md",
-               render_disagreements(windows, sync, a_name, b_name))
-    write_text(out_dir / "merge.json", json.dumps(
+    out.write("transcript_merged.md",
+              render_merged(windows, pipe.segments, a_name, b_name))
+    out.write("disagreements.md",
+              render_disagreements(windows, sync, a_name, b_name))
+    out.write("merge.json", json.dumps(
         {"primary": pipe.audio, "second": b_name, "sync": asdict(sync),
          "windows": [asdict(w) for w in windows]}, indent=2, ensure_ascii=False))
     if failed:
@@ -2325,6 +2364,10 @@ OUTPUTS = (("transcript_named.md", "speaker-attributed transcript"),
            ("disagreements.md", "where the two recordings disagree, ranked"),
            ("notes.md", "summary / decisions / action items"),
            ("pipeline.json", "all intermediates (reuse with --from-json)"))
+WORKING_AUDIO = ("audio.wav", "audio.clean.wav", "audio2.wav", "audio2.clean.wav")
+# Everything a run may write in its folder. What else lies there is not ours.
+RUN_FILES = (*(name for name, _ in OUTPUTS), "merge.json", "second.json",
+             *WORKING_AUDIO)
 
 # The steps after the audio work, as the end of a run names them.
 NAMING, SAVING = "naming the speakers", "saving the transcript"
@@ -2412,7 +2455,20 @@ def cmd_run(args):
         if not saved:
             check_backend(args.llm_backend, llm_kw["model"], llm_kw["base_url"])
     out_dir = Path(args.out_dir)
+    for p in (None if saved else Path(args.file), second):
+        if p and any((out_dir / n).exists() and p.samefile(out_dir / n)
+                     for n in (*WORKING_AUDIO, "pipeline.json")):
+            sys.exit(f"error: {p} is a file of an earlier run in the folder this "
+                     f"run writes to, and would be written over while it is needed. "
+                     f"Name another folder with --out-dir.")
     out_dir.mkdir(parents=True, exist_ok=True)
+    out = OutDir(out_dir, [p for p in map(Path, filter(None, (
+        args.from_json, None if saved else args.file, args.second, args.transcript)))
+        if p.exists()])
+    # Making part of a run again, in its own folder: the rest still belongs to it.
+    same_run = saved and Path(args.from_json).resolve().parent == out_dir.resolve()
+    if not same_run:
+        out.move_aside(RUN_FILES)
 
     if saved:
         pipe = saved
@@ -2423,7 +2479,7 @@ def cmd_run(args):
                                        bool(args.transcript))
         pipe = transcribe_primary(src, out_dir, args, transcript_text)
         # The hour of work, safe before any model is asked for anything.
-        write_text(out_dir / "pipeline.json", pipe.to_json())
+        out.write("pipeline.json", pipe.to_json())
     raw = merge(pipe.words, pipe.turns) if pipe.words and pipe.turns else pipe.segments
     if not pipe.segments:
         pipe.segments = raw or merge(pipe.words, pipe.turns)
@@ -2449,7 +2505,7 @@ def cmd_run(args):
         print(f"• second recording: {second.name}")
         with step(SECOND):
             if second_audio:
-                b_words = second_recording_words(second, out_dir, args)
+                b_words = second_recording_words(second, out, args)
             print(f"  {len(b_words)} words")
 
     if not naming:
@@ -2465,6 +2521,8 @@ def cmd_run(args):
             pipe.label_map = label_map
             print(f"  {len({s.speaker for s in pipe.segments} & set(roster))} of "
                   f"{len(roster)} participants named")
+            # The notes and the rest were made from the names there were before.
+            out.move_aside([name for name, _ in OUTPUTS] + ["merge.json"])
 
     before = len(pipe.segments)
     pipe.segments = tidy_segments(pipe.segments)
@@ -2472,15 +2530,15 @@ def cmd_run(args):
         print(f"• tidied segments: {before} → {len(pipe.segments)} "
               f"(merged same-speaker splits / absorbed stray words)")
     with step(SAVING):
-        write_text(out_dir / "transcript_named.md", render_named(pipe.segments))
-        write_text(out_dir / "pipeline.json", pipe.to_json())
+        out.write("transcript_named.md", render_named(pipe.segments))
+        out.write("pipeline.json", pipe.to_json())
 
     # Notes before the translation: one call against many, and the one most
     # people wait for.
     if not args.no_notes:
         print("• writing notes via LLM…")
         with step(NOTES):
-            write_text(out_dir / "notes.md", make_notes(pipe.segments, context, **llm_kw))
+            out.write("notes.md", make_notes(pipe.segments, context, **llm_kw))
 
     if translating:
         print("• translating the transcript to English via LLM…")
@@ -2491,8 +2549,7 @@ def cmd_run(args):
             except LlmError as e:
                 english, problem = e.partial, e
             if english is not None:
-                write_text(out_dir / "transcript_en.md",
-                           render_english(pipe.segments, english))
+                out.write("transcript_en.md", render_english(pipe.segments, english))
             elif problem is None:
                 print("  already English; no translation written")
             if problem is not None:
@@ -2501,13 +2558,13 @@ def cmd_run(args):
     if b_words is not None:
         print("• merging the two recordings…")
         with step(MERGING):
-            merge_second(pipe, b_words, second.name, out_dir,
-                         judge=judging, **llm_kw)
+            merge_second(pipe, b_words, second.name, out, judge=judging, **llm_kw)
 
     print(f"\n{'✗ not complete' if failed else '✓ done'} → {out_dir}/")
     for name, what in OUTPUTS:
         if (out_dir / name).exists():
-            print(f"  {name:<21} {what}")
+            print(f"  {name:<21} {what}"
+                  + ("" if name in out.made else " (from an earlier run)"))
     if failed:
         sys.exit("\nerror: this did not work:\n"
                  + "\n".join(f"  - {name}: {why}" for name, why in failed.items())

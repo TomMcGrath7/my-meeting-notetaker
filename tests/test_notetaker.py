@@ -2757,5 +2757,114 @@ class TestFromJson(_Run):
             self.assertNotIn("\n", ended)
 
 
+class TestStaleOutputs(_Run):
+    """--out-dir is ./out unless told otherwise, and yesterday's notes and
+    translation used to lie beside today's transcript."""
+
+    def old_meeting(self):
+        """What a Spanish call left in out/ yesterday, and a file of the user."""
+        self.out.mkdir()
+        for name in N.RUN_FILES + ("my own list.txt",):
+            (self.out / name).write_text("YESTERDAY")
+
+    def top(self):
+        """{name: whether it still holds yesterday's text}, without folders"""
+        return {p.name: "YESTERDAY" in p.read_text(encoding="utf-8")
+                for p in self.out.iterdir() if p.is_file()}
+
+    def aside(self):
+        return [p for p in self.out.iterdir() if p.is_dir()]
+
+    def test_nothing_of_another_meeting_stays_beside_the_new_one(self):
+        for llm in (self.llm(), self.llm(label=N.LlmError("down"), notes=N.LlmError("down"))):
+            self.old_meeting()
+            self.run_it("--language", "en", llm=llm)
+            self.assertEqual([n for n, old in self.top().items() if old], ["my own list.txt"])
+            folder, = self.aside()
+            self.assertEqual({p.name for p in folder.iterdir()}, set(N.RUN_FILES))
+            self.assertRegex(folder.name, r"^previous-\d{8}-\d{6}")
+            self.assertIn(str(folder), self.said)
+            N.shutil.rmtree(self.out)
+
+    def test_a_saved_run_from_elsewhere_does_not_mix_either(self):
+        self.old_meeting()
+        f = self.tmp / "elsewhere.json"
+        f.write_text(N.Pipeline("b.m4a", self.TURNS, _talk(60, prefix="palabra")).to_json())
+        self.assertIsNone(self.run_it("--from-json", str(f), "--no-notes",
+                                      llm=self.llm(), audio=False))
+        self.assertEqual([n for n, old in self.top().items() if old], ["my own list.txt"])
+        self.assertTrue(f.exists())
+
+    def test_new_names_take_the_old_notes_with_them(self):
+        self.assertIsNone(self.run_it(llm=self.llm(notes="old notes")))
+        (self.out / "audio.wav").write_text("sound")
+        again = ("--from-json", str(self.out / "pipeline.json"))
+        # the naming fails: nothing is made new, so nothing is moved
+        self.run_it(*again, "--no-notes", "--no-translate", audio=False,
+                    llm=self.llm(label=N.LlmError("down")))
+        self.assertEqual(self.read("notes.md"), "old notes")
+        self.assertEqual(self.aside(), [])
+        # it works, but the notes do not: the old ones have the old names
+        swapped = json.dumps({"label_map": {"SPEAKER_00": "Marina", "SPEAKER_01": "Tom"}})
+        self.run_it(*again, audio=False,
+                    llm=self.llm(label=swapped, notes=N.LlmError("down")))
+        self.assertFalse((self.out / "notes.md").exists())
+        folder, = self.aside()
+        self.assertEqual((folder / "notes.md").read_text(), "old notes")
+        self.assertIn("Tom", (folder / "pipeline.json").read_text())
+        self.assertEqual(self.read("audio.wav"), "sound")
+        self.assertEqual(self.saved().label_map["SPEAKER_00"], "Marina")
+
+    def test_keep_speakers_moves_only_what_it_makes_again(self):
+        self.assertIsNone(self.run_it(llm=self.llm(notes="old notes")))
+        again = ("--from-json", str(self.out / "pipeline.json"), "--keep-speakers")
+        self.assertIsNone(self.run_it(*again, "--no-notes", llm=self.llm(), audio=False))
+        self.assertEqual(self.aside(), [])
+        self.assertRegex(self.said, r"notes.md .*earlier run")
+        self.assertIsNone(self.run_it(*again, "--no-translate", audio=False,
+                                      llm=self.llm(notes="new notes")))
+        self.assertEqual(self.read("notes.md"), "new notes")
+        folder, = self.aside()
+        self.assertEqual([p.name for p in folder.iterdir()], ["notes.md"])
+
+    def test_a_file_this_run_reads_is_not_moved_away_from_it(self):
+        self.out.mkdir()
+        (self.out / "second.json").write_text(
+            N.Pipeline("b.m4a", [], _shift(_talk(120, prefix="palabra"), 5.0)).to_json())
+        self.assertIsNone(self.run_it("--second", str(self.out / "second.json"),
+                                      "--no-judge", llm=self.llm()))
+        self.assertTrue((self.out / "transcript_merged.md").exists())
+        self.assertTrue((self.out / "second.json").exists())
+
+    def test_a_file_this_run_writes_is_no_input_for_it(self):
+        self.out.mkdir()
+        (self.out / "audio.wav").write_bytes(b"sound")
+        (self.out / "pipeline.json").write_text(N.Pipeline("b.m4a").to_json())
+        for flags in ([str(self.out / "audio.wav")],
+                      [str(self.tmp / "memo.m4a"), "--second", str(self.out / "audio.wav")],
+                      [str(self.tmp / "memo.m4a"), "--second", str(self.out / "pipeline.json")]):
+            args = N.build_parser().parse_args([
+                "run", *flags, "--config", str(self.tmp / "c.json"), "--out-dir", str(self.out)])
+            with mock.patch.object(N, "need"), mock.patch.object(N, "to_wav16k") as wav, \
+                    mock.patch.object(N, "check_backend"), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    self.assertRaises(SystemExit) as cm:
+                args.func(args)
+            self.assertIn("--out-dir", str(cm.exception))
+            wav.assert_not_called()
+        self.assertEqual((self.out / "audio.wav").read_bytes(), b"sound")
+        self.assertEqual(self.aside(), [])
+
+    def test_two_runs_in_one_second_do_not_share_a_folder(self):
+        with mock.patch.object(N.time, "strftime", lambda *a: "previous-x"):
+            for text in ("first", "second"):
+                out = N.OutDir(self.tmp, [])
+                (self.tmp / "notes.md").write_text(text)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    out.write("notes.md", "new")
+        self.assertEqual(sorted(p.read_text() for p in self.tmp.glob("previous-x*/notes.md")),
+                         ["first", "second"])
+
+
 if __name__ == "__main__":
     unittest.main()
