@@ -33,6 +33,8 @@ llm-seam is not installed (it is optional). Run both ways:
   uv run -q --with-requirements requirements.txt python -m unittest discover -s tests
 """
 
+import contextlib
+import importlib
 import io
 import json
 import os
@@ -45,6 +47,8 @@ from unittest import mock
 import notetaker as N
 
 HAVE_SEAM = N._llm_seam()[0] is not None
+# Imported here, not where it is faked: some tests hide llm-seam while they run.
+SEAM_TRANSPORT = importlib.import_module("llm_seam._transport") if HAVE_SEAM else None
 NEEDS_SEAM = unittest.skipUnless(
     HAVE_SEAM, "llm-seam >= 0.8.0 is not installed "
                "(add --with-requirements requirements-llm-seam.txt)")
@@ -678,9 +682,22 @@ class TestPromptTruncation(unittest.TestCase):
 # llm(backend="ollama"): the window is sized to the prompt, through llm-seam
 # --------------------------------------------------------------------------- #
 
+@contextlib.contextmanager
+def _fake_http(fake):
+    """Both HTTP seams answered by `fake`: the /v1 path's own `urlopen`, and,
+    when llm-seam is installed, its `open_url` (a loopback call never reaches
+    `urlopen`, so faking only that would call a real Ollama)."""
+    with mock.patch.object(N.urllib.request, "urlopen", fake):
+        if SEAM_TRANSPORT is None:
+            yield
+            return
+        with mock.patch.object(SEAM_TRANSPORT, "open_url", fake):
+            yield
+
+
 class _OllamaHarness(unittest.TestCase):
-    """Fakes the one HTTP seam both paths share (`urllib.request.urlopen`), so
-    llm-seam's real client and payload builder run. No server, no model."""
+    """Fakes the HTTP seam of both paths (see `_fake_http`), so llm-seam's real
+    client and payload builder run. No server, no model."""
 
     KW = dict(backend="ollama", model="qwen3:8b",
               base_url="http://localhost:11434", max_tokens=4000)
@@ -711,7 +728,7 @@ class _OllamaHarness(unittest.TestCase):
                     body["usage"] = {"prompt_tokens": read}
             return _FakeResponse(body)
 
-        with mock.patch.object(N.urllib.request, "urlopen", fake_urlopen):
+        with _fake_http(fake_urlopen):
             return N.llm([{"role": "user", "content": transcript}], "system",
                          **dict(self.KW, **over))
 
@@ -822,7 +839,7 @@ class TestOllamaContextWindow(_OllamaHarness):
             return _FakeResponse({"message": {"content": "## Summ"},
                                   "done_reason": "length",
                                   "prompt_eval_count": 15000})
-        with mock.patch.object(N.urllib.request, "urlopen", fake_urlopen):
+        with _fake_http(fake_urlopen):
             with self.assertRaises(SystemExit) as cm:
                 N.llm([{"role": "user", "content": self.LONG}], "system", **self.KW)
         self.assertIn("max_tokens=4000", str(cm.exception))
@@ -836,7 +853,7 @@ class TestOllamaContextWindow(_OllamaHarness):
                 raise TimeoutError("timed out")
             return _FakeResponse({"message": {"content": "ok"},
                                   "prompt_eval_count": 5})
-        with mock.patch.object(N.urllib.request, "urlopen", fake_urlopen), \
+        with _fake_http(fake_urlopen), \
                 redirect_stderr(io.StringIO()):
             out = N.llm([{"role": "user", "content": "hi"}], "system", **self.KW)
         self.assertEqual(out, "ok")
