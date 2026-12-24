@@ -69,8 +69,10 @@ struct ICSReader {
     private var hiddenProblems = 0
 
     /// Steps of all repeating events together. A real calendar needs a few thousand.
-    private var budget = 3_000_000
+    private var budget = 1_000_000
     private static let mostEvents = 20_000
+    /// More than a daily meeting has in ten years. Longer lists come from events that last for centuries.
+    private static let mostOccurrences = 5_000
 
     init(from: Date, to: Date, timeZone: TimeZone, owner: Set<String>) {
         // Four thousand years are enough, and keep the numbers small enough to calculate with.
@@ -172,12 +174,12 @@ struct ICSReader {
                 let rule = try RecurrenceRule(property.value, startSecond: start.second)
                 let isOver = try end(of: rule, start)
                 // A share of the budget each, so that one endless event does not cost all the others.
-                var share = min(budget, 400_000)
+                var share = min(budget, 100_000)
                 let whole = share
                 let days = rule.days(start: start.day, window: window, budget: &share, isOver: isOver)
                 budget -= whole - max(0, share)
-                guard let days else {
-                    report("The calendar \(calendarName) repeats its events too often to read all of them: some are missing.")
+                guard let days, days.count <= Self.mostOccurrences else {
+                    report("\(title(event)) repeats too often to read every date. Only its first one is known.")
                     continue
                 }
                 for day in days where day != start.day {
