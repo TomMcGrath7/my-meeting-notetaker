@@ -1783,6 +1783,11 @@ class MergeWindow:
     overlap: float | None = None   # word-overlap ratio, when both have text
     verdict: str = ""              # same | differ | unclear, from the judge
     note: str = ""
+    words: list[Word] = field(default_factory=list)   # the primary's, for the speakers
+
+def window_json(w: MergeWindow) -> dict:
+    """A window for merge.json: without the words, whose text is `a`."""
+    return {k: v for k, v in asdict(w).items() if k != "words"}
 
 def _join_words(words: list[Word]) -> str:
     return re.sub(r"\s+([,.;:!?])", r"\1", " ".join(w.text for w in words)).strip()
@@ -1808,7 +1813,8 @@ def merge_windows(a: list[Word], b: list[Word]) -> list[MergeWindow]:
         wa, wb = sides
         w = MergeWindow(start=win_start, end=last_end,
                         a=_join_words(wa), b=_join_words(wb),
-                        a_at=(wa[0].start + wa[0].end) / 2.0 if wa else None)
+                        a_at=(wa[0].start + wa[0].end) / 2.0 if wa else None,
+                        words=wa)
         if w.a and w.b:
             w.overlap = _overlap(w.a, w.b)
         out.append(w)
@@ -1937,7 +1943,8 @@ def render_merged(windows: list[MergeWindow], segs: list[Segment],
     fills the stretches A has nothing for, marked as B's, and is shown as a
     small "B heard:" line only where the judge said the two differ: showing
     both wherever they are not identical floods the page."""
-    turns = [Turn(s.speaker, s.start, s.end) for s in segs]
+    # Turns that lead back to the segment: its speaker and its uncertain mark.
+    turns = [Turn(str(i), s.start, s.end) for i, s in enumerate(segs)]
     lo, hi = _primary_span(windows)
     head = (f"_Merged from two recordings of one conversation. A = {a_name} "
             f"(the default), B = {b_name}. Times are A's clock. Text is A's; "
@@ -1946,26 +1953,35 @@ def render_merged(windows: list[MergeWindow], segs: list[Segment],
     blocks: list[dict] = []
     for w in windows:
         if w.a:
-            key, text = _turn_for(w.a_at, turns) if turns else "A", w.a
             b_line = w.b if w.verdict == "differ" else ""
+            # A window is cut at pauses, not where the speaker changes.
+            said = merge(w.words or [Word(w.a, w.a_at, w.a_at)], turns) if turns else []
+            parts = [(segs[int(p.speaker)].speaker,
+                      "  ⚠️ uncertain" if segs[int(p.speaker)].flagged else "",
+                      p.start if n else w.start, p.text) for n, p in enumerate(said)]
+            parts = parts or [("A", "", w.start, w.a)]
         else:
             # B is the quieter recording, and a quiet recording invents fluent
             # text where it cannot hear, so B alone inside A's span is doubtful.
             inside = lo <= w.start <= hi
-            key = ("B only ⚠️ unconfirmed: A was recording and has nothing here"
-                   if inside else "B only")
-            text, b_line = w.b, ""
-        # Agreeing windows of one speaker run together. A window with a B line
-        # stands alone, so the line sits under exactly the text it answers.
-        if (blocks and blocks[-1]["key"] == key and not blocks[-1]["b"]
-                and not b_line):
-            blocks[-1]["text"] += " " + text
-            continue
-        why = f" ({w.note})" if w.note else ""
-        blocks.append({"key": key, "start": w.start, "text": text,
-                       "b": f"> B heard{why}: {b_line}\n" if b_line else ""})
+            parts = [("B only ⚠️ unconfirmed: A was recording and has nothing here"
+                      if inside else "B only", "", w.start, w.b)]
+            b_line = ""
+        for n, (key, mark, start, text) in enumerate(parts):
+            # Agreeing windows of one speaker run together. A window with a B
+            # line stands alone, so the line sits under the text it answers.
+            if (blocks and (blocks[-1]["key"], blocks[-1]["mark"]) == (key, mark)
+                    and not blocks[-1]["b"] and (n or not b_line)):
+                blocks[-1]["text"] += " " + text
+            else:
+                blocks.append({"key": key, "mark": mark, "start": start,
+                               "text": text, "b": ""})
+        if b_line:
+            since = f", from {signed_hhmmss(w.start)} on" if len(parts) > 1 else ""
+            why = f" ({w.note})" if w.note else ""
+            blocks[-1]["b"] = f"> B heard{since}{why}: {b_line}\n"
     return head + "\n".join(
-        f"**{k['key']}** ({signed_hhmmss(k['start'])})\n{k['text']}\n{k['b']}"
+        f"**{k['key']}** ({signed_hhmmss(k['start'])}){k['mark']}\n{k['text']}\n{k['b']}"
         for k in blocks)
 
 def render_disagreements(windows: list[MergeWindow], sync: Sync,
@@ -2077,7 +2093,7 @@ def merge_second(pipe: Pipeline, b_words: list[Word], b_name: str,
               render_disagreements(windows, sync, a_name, b_name))
     out.write("merge.json", json.dumps(
         {"primary": pipe.audio, "second": b_name, "sync": asdict(sync),
-         "windows": [asdict(w) for w in windows]}, indent=2, ensure_ascii=False))
+         "windows": [window_json(w) for w in windows]}, indent=2, ensure_ascii=False))
     if failed:
         raise failed
     return True

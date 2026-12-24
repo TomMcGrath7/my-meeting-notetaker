@@ -1850,6 +1850,30 @@ class TestRankAndRender(unittest.TestCase):
                       "**Tom** (0:10)\nhello there\n> B heard: hello there\n\n"
                       "**Tom** (0:20)\nmm the thing\n", md)
 
+    def test_a_window_with_two_speakers_gives_each_their_own_words(self):
+        """It used to put the whole window, up to 35 seconds, under whoever
+        spoke its first word."""
+        def say(text, start):
+            return [N.Word(t, start + i * 0.5, start + i * 0.5 + 0.4)
+                    for i, t in enumerate(text.split())]
+        words = (say("Shall we ship Monday ?", 0.0)
+                 + say("No , Friday , I promised the client .", 3.0))
+        segs = N.merge(words, [N.Turn("Tom", 0, 2.9), N.Turn("Ana", 3.0, 9)])
+        segs[1].flagged = True
+        ws = N.merge_windows(words, say("Shall we ship Sunday ?", 0.1))
+        self.assertEqual(len(ws), 1)
+        ana = "No, Friday, I promised the client."
+        md = N.render_merged(ws, segs, "a", "b")
+        self.assertTrue(md.endswith(f"**Tom** (0:00)\nShall we ship Monday?\n\n"
+                                    f"**Ana** (0:03)  ⚠️ uncertain\n{ana}\n"), md)
+        # what B heard answers the whole window, and says so when it is split
+        ws[0].verdict = "differ"
+        md = N.render_merged(ws, segs, "a", "b")
+        self.assertIn(f"{ana}\n> B heard, from 0:00 on: Shall we ship Sunday?\n", md)
+        self.assertEqual(md.count("B heard, from"), 1)
+        # the words are for this file only: merge.json has the text already
+        self.assertNotIn("words", N.asdict(ws[0]) and N.window_json(ws[0]))
+
     def test_disagreements_file_ranks_and_shows_phrases_and_both_clocks(self):
         ws = _windows()
         ws[0].verdict, ws[0].note = "differ", "Monday vs Sunday"
