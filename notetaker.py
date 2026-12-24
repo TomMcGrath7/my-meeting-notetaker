@@ -29,6 +29,7 @@ prints the raw tool output next to what we parsed so you can confirm in ~30s.
 from __future__ import annotations
 
 import argparse
+import http.client
 import ipaddress
 import json
 import math
@@ -37,6 +38,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import wave
 import urllib.request
 import urllib.error
@@ -814,6 +816,33 @@ def _llm_seam():
                       f"older than {LLM_SEAM_MIN_VERSION}")
     return llm_seam, None
 
+class LlmError(SystemExit):
+    """An LLM step failed; the text says why, in words for the person who
+    started the run. It is a SystemExit so that a call outside `run` ends with
+    that one line instead of a traceback."""
+
+class LlmAnswerError(LlmError):
+    """The model answered, but not with a whole answer: cut off, refused, empty
+    or unreadable. That is about this one question; the next may well work."""
+
+# Why a model stopped, where that means the answer is not the whole one.
+_STOPPED = {"max_tokens": "it was cut off at the length limit",
+            "length": "it was cut off at the length limit",
+            "model_context_window_exceeded": "the model's context window was full",
+            "refusal": "the model declined to answer",
+            "content_filter": "a content filter stopped it"}
+
+def _whole(text, stopped, model: str, fine: tuple) -> str:
+    """The answer, if the model finished it. A cut-off, refused or empty one is
+    an error: once saved, nobody could tell it from a finished one."""
+    if stopped not in fine:
+        raise LlmAnswerError(f"the answer from {model} is not complete: "
+                             f"{_STOPPED.get(stopped, 'it did not finish')} "
+                             f"(stop reason: {stopped})")
+    if not isinstance(text, str) or not text.strip():
+        raise LlmAnswerError(f"{model} gave an empty answer")
+    return text
+
 _noticed: set = set()
 
 def _notice_once(text: str) -> None:
@@ -857,9 +886,9 @@ def llm(messages: list[dict], system: str, *, backend: str, model: str,
     if backend == "claude-cli":
         seam, why = _llm_seam()
         if seam is None:
-            sys.exit(f"error: --llm-backend claude-cli needs llm-seam, and "
-                     f"{why}. {LLM_SEAM_INSTALL}, or use --llm-backend "
-                     f"anthropic / ollama.")
+            raise LlmError(f"--llm-backend claude-cli needs llm-seam, and "
+                           f"{why}. {LLM_SEAM_INSTALL}, or use --llm-backend "
+                           f"anthropic / ollama.")
         ClaudeCli, LlmSeamError = seam.ClaudeCli, seam.LlmSeamError
         user = "\n\n".join(m["content"] for m in messages if m.get("role") == "user")
         cli = ClaudeCli(
@@ -875,19 +904,22 @@ def llm(messages: list[dict], system: str, *, backend: str, model: str,
         try:
             return cli.run(user).text.strip()
         except LlmSeamError as e:
-            sys.exit(f"error: claude-cli backend failed: {e}")
+            raise LlmError(f"claude-cli backend failed: {e}")
     if backend == "anthropic":
         key = os.environ.get("ANTHROPIC_API_KEY")
         if not key:
-            sys.exit("error: ANTHROPIC_API_KEY not set (or use --llm-backend openai).")
+            raise LlmError("ANTHROPIC_API_KEY is not set (or use another "
+                           "--llm-backend).")
         url = base_url.rstrip("/") + "/v1/messages"
-        body = {"model": model, "max_tokens": max_tokens,
+        body = {"model": model, "max_tokens": max_tokens + THINKING_ROOM,
                 "system": system, "messages": messages}
         headers = {"content-type": "application/json",
                    "x-api-key": key, "anthropic-version": "2023-06-01"}
         data = _post(url, body, headers)
-        return "".join(b.get("text", "") for b in data.get("content", [])
+        text = "".join(b.get("text", "") for b in data.get("content") or []
                        if b.get("type") == "text")
+        return _whole(text, data.get("stop_reason"), model,
+                      ("end_turn", "stop_sequence"))
     else:
         # DEPRECATED for Ollama (2026-10-13), kept on purpose. Do not delete.
         #
@@ -921,7 +953,19 @@ def llm(messages: list[dict], system: str, *, backend: str, model: str,
         data = _post(url, body, headers)
         sent = len(system) + sum(len(m.get("content") or "") for m in messages)
         _check_prompt_arrived(sent, data, model)
-        return data["choices"][0]["message"]["content"]
+        try:
+            choice = data["choices"][0]
+            text = choice["message"]["content"]
+        except (KeyError, IndexError, TypeError):
+            raise LlmAnswerError(f"{model} gave no answer the notetaker can "
+                                 f"read: {json.dumps(data)[:300]}") from None
+        # Servers that say nothing, or name the stop token, did finish.
+        return _whole(text, choice.get("finish_reason"), model,
+                      ("stop", None, "", "eos_token", "stop_sequence", "end_turn"))
+
+# Current Claude models always think first, and that counts against max_tokens.
+# Without room for it a long transcript could use up the whole reply on thinking.
+THINKING_ROOM = 12000
 
 # A local server (Ollama above all) clips a prompt longer than the model's
 # loaded context window and answers from what is left. Nothing errors, so a
@@ -963,7 +1007,7 @@ def _refuse(msg: str) -> None:
     if os.environ.get(ALLOW_TRUNCATED_ENV) == "1":
         print(f"warning: {msg}", file=sys.stderr)
         return
-    sys.exit(f"error: {msg} (Set {ALLOW_TRUNCATED_ENV}=1 to continue anyway.)")
+    raise LlmError(f"{msg} (Set {ALLOW_TRUNCATED_ENV}=1 to continue anyway.)")
 
 def _suggest_ctx(sent_chars: int, reply_tokens: int = 4000) -> int:
     """A context size that holds the prompt plus the reply, as a power of two.
@@ -1096,8 +1140,10 @@ def _ollama_native(seam, messages: list[dict], system: str, *, model: str,
             if transient and attempt == 1:
                 print("  LLM timed out; retrying once…", file=sys.stderr)
                 continue
-            sys.exit(f"error: ollama backend failed ({model}, "
-                     f"num_ctx={num_ctx:,}): {e}")
+            # No cause: Ollama did answer, but the answer was cut or empty.
+            kind = LlmError if cause else LlmAnswerError
+            raise kind(f"ollama backend failed ({model}, "
+                       f"num_ctx={num_ctx:,}): {e}")
     _check_window_held(sent, result.usage.input_tokens, num_ctx, max_tokens,
                        model)
     return result.text
@@ -1125,23 +1171,82 @@ def _open_url(req: urllib.request.Request, timeout: float):
         return direct.open(req, timeout=timeout)
     return urllib.request.urlopen(req, timeout=timeout)
 
-def _post(url: str, body: dict, headers: dict, timeout: int = 600) -> dict:
-    # Local models (e.g. a 30B via Ollama) can cold-load for a minute+ before
-    # the first token, so the timeout is generous and a lone read-timeout (a
-    # transient, not a real failure) is retried once before giving up.
-    req = urllib.request.Request(url, data=json.dumps(body).encode(),
-                                 headers=headers, method="POST")
-    for attempt in (1, 2):
+# What passes by itself: a rate limit, or a server that is overloaded or
+# restarting. A gateway time out (504) is not here: the request behind it may
+# still be running, and is billed when it finishes.
+PASSING_STATUS = (429, 500, 502, 503, 529)
+RETRY_WAITS = (2.0, 8.0, 30.0)
+RETRY_AFTER_MAX = 120.0      # a server that asks for more has a used-up quota
+
+def _retry_wait(e: urllib.error.HTTPError, default: float) -> float | None:
+    """Seconds to wait before asking again, or None when the answer is final.
+    What the server says about it wins over the status code."""
+    headers = e.headers or {}
+    said = (headers.get("x-should-retry") or "").lower()
+    if said == "false" or (said != "true" and e.code not in PASSING_STATUS):
+        return None
+    try:
+        wait = float(headers.get("retry-after"))
+    except (TypeError, ValueError):      # not given, or given as a date
+        return default
+    return wait if 0 <= wait <= RETRY_AFTER_MAX else None
+
+def _error_text(e: urllib.error.HTTPError) -> str:
+    """The server's own words about an error, without the JSON around them."""
+    try:
+        raw = e.read().decode(errors="replace")
+    except (OSError, http.client.HTTPException):
+        raw = ""
+    try:
+        raw = str(json.loads(raw)["error"]["message"])
+    except (ValueError, KeyError, TypeError):
+        pass
+    return raw.strip()[:500] or str(e.reason)
+
+def _post(url: str, body: dict, headers: dict, timeout: float = 600) -> dict:
+    """POST `body` and return the JSON answer.
+
+    A server on this machine gets one more try, at once, when it does not
+    answer: a big local model can cold-load for a minute or more, and asking
+    twice costs nothing. Anywhere else the answer costs money, so a request
+    that went out is not sent again, since the first may still be worked on.
+    What surely was not (no connection, PASSING_STATUS) is, after a wait."""
+    local = _is_this_machine(url)
+    host = urllib.parse.urlsplit(url).netloc
+    waits = [0.0] if local else list(RETRY_WAITS)
+    while True:
+        req = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                     headers=headers, method="POST")
         try:
             with _open_url(req, timeout=timeout) as r:
-                return json.loads(r.read().decode())
+                raw = r.read()
+            break
         except urllib.error.HTTPError as e:
-            sys.exit(f"LLM HTTP {e.code}: {e.read().decode()[:500]}")
-        except (TimeoutError, OSError) as e:  # incl. socket.timeout (py3.9)
-            if attempt == 2:
-                reason = getattr(e, "reason", e)
-                sys.exit(f"LLM connection error after retry: {reason}")
-            print("  LLM timed out; retrying once…", file=sys.stderr)
+            reason = f"HTTP {e.code}: {_error_text(e)}"
+            wait = None if local or not waits else _retry_wait(e, waits[0])
+        except (OSError, http.client.HTTPException) as e:
+            # urllib raises URLError only when the request never got out whole
+            unsent = isinstance(e, urllib.error.URLError)
+            reason = str(getattr(e, "reason", e)) or type(e).__name__
+            if not (local or unsent):
+                reason += (". It was not asked again: the first request may "
+                           "still be worked on and billed")
+            wait = waits[0] if waits and (local or unsent) else None
+        if wait is None:
+            raise LlmError(f"no answer from {host}: {reason}")
+        waits.pop(0)
+        print(f"  no answer from {host}: {reason}; trying again"
+              + (f" in {wait:.0f} s…" if wait else "…"), file=sys.stderr)
+        if wait:
+            time.sleep(wait)
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        raise LlmAnswerError(f"the answer from {host} is not the JSON an LLM "
+                             f"server gives. It begins: {raw[:200]!r}")
+    return data
 
 def _strip_fences(s: str) -> str:
     s = s.strip()

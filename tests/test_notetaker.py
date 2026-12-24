@@ -796,6 +796,170 @@ class TestNoProxyForThisMachine(unittest.TestCase):
             self.assertIn(b"PRIVATE", at_model[0][3])
 
 
+@contextlib.contextmanager
+def _elsewhere():
+    """Treat the test server as one that is not on this machine: a paid API.
+    Yields the waits that were asked for, without waiting."""
+    waited = []
+    with mock.patch.object(N, "_is_this_machine", lambda url: False), \
+            mock.patch.dict(os.environ, {"no_proxy": "*"}), \
+            mock.patch.object(N.time, "sleep", waited.append), \
+            redirect_stderr(io.StringIO()):
+        yield waited
+
+
+class TestPostRetry(unittest.TestCase):
+    """What passes by itself is asked again after a wait. A request that may
+    already be worked on is never sent twice to a server that bills for it."""
+
+    def _post(self, answer, timeout=5):
+        with _Server(answer) as s:
+            try:
+                out = N._post(s.url + "/v1/messages", {"a": 1}, {}, timeout=timeout)
+            except N.LlmError as e:
+                out = e
+        return out, len(s.seen)
+
+    def test_an_overloaded_api_is_asked_again_after_a_wait(self):
+        with _elsewhere() as waited:
+            out, asked = self._post(lambda n, *a: (529, {}, {"error": "busy"}) if n < 2
+                                    else (200, {}, {"ok": 1}))
+        self.assertEqual((out, asked), ({"ok": 1}, 3))
+        self.assertEqual(len(waited), 2)
+        self.assertGreater(waited[1], waited[0])
+        self.assertGreater(waited[0], 0)
+
+    def test_it_gives_up_in_the_end_and_says_why(self):
+        body = {"type": "error", "error": {"type": "overloaded_error",
+                                           "message": "Overloaded, try later"}}
+        with _elsewhere() as waited:
+            out, asked = self._post(lambda *a: (529, {}, body))
+        self.assertIsInstance(out, N.LlmError)
+        self.assertEqual(asked, len(waited) + 1)
+        self.assertIn("529", str(out))
+        self.assertIn("Overloaded, try later", str(out))
+
+    def test_an_error_that_does_not_pass_is_final(self):
+        for status in (400, 401, 404, 504):
+            with _elsewhere():
+                out, asked = self._post(lambda *a: (status, {}, {"error": "no"}))
+            self.assertIn(str(status), str(out))
+            self.assertEqual(asked, 1, status)
+
+    def test_the_servers_own_word_on_retrying_wins(self):
+        with _elsewhere() as waited:
+            out, asked = self._post(
+                lambda n, *a: (429, {"retry-after": "17"}, {}) if n == 0 else (200, {}, {}))
+        self.assertEqual((out, asked, waited), ({}, 2, [17.0]))
+        for headers, status, want in (({"x-should-retry": "false"}, 529, 1),
+                                      ({"x-should-retry": "true"}, 504, 2),
+                                      ({"retry-after": "86400"}, 429, 1),
+                                      ({"retry-after": "Thu, 24 Dec 2026"}, 429, 2)):
+            with _elsewhere():
+                _, asked = self._post(lambda n, *a: (status, headers, {}) if n == 0
+                                      else (200, {}, {}))
+            self.assertEqual(asked, want, headers)
+
+    def _never_answers(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        return lambda *a: release.wait(5) and None
+
+    def test_a_paid_request_that_was_sent_is_not_sent_again(self):
+        for name, answer in (("time out", self._never_answers()),
+                             ("dropped", lambda *a: None)):
+            with _elsewhere():
+                out, asked = self._post(answer, timeout=0.2)
+            self.assertEqual(asked, 1, name)
+            self.assertIsInstance(out, N.LlmError)
+            self.assertIn("billed", str(out))
+
+    def test_no_connection_at_all_is_tried_again(self):
+        with _Server(lambda *a: None) as s:
+            url = s.url                 # closed again: nothing listens here
+        with _elsewhere() as waited, self.assertRaises(N.LlmError) as cm:
+            N._post(url, {}, {}, timeout=1)
+        self.assertEqual(len(waited), 3)
+        self.assertNotIn("billed", str(cm.exception))
+
+    def test_a_server_on_this_machine_gets_its_one_retry_at_once(self):
+        with mock.patch.object(N.time, "sleep", self.fail), \
+                redirect_stderr(io.StringIO()):
+            hang = self._never_answers()
+            out, asked = self._post(lambda n, *a: hang() if n == 0 else (200, {}, {"ok": 1}),
+                                    timeout=0.2)
+            self.assertEqual((out, asked), ({"ok": 1}, 2))
+            out, asked = self._post(hang, timeout=0.2)
+        self.assertEqual(asked, 2)
+        self.assertIsInstance(out, N.LlmError)
+
+    def test_an_answer_that_is_not_json_is_an_error_not_a_traceback(self):
+        for payload in (b"<html>Sign in to the Wi-Fi</html>", b"[1]", b"\xff\xfe"):
+            with _elsewhere():
+                out, asked = self._post(lambda *a: (200, {}, payload))
+            self.assertIsInstance(out, N.LlmAnswerError)
+            self.assertEqual(asked, 1)
+
+
+def _message(text, stop="end_turn", **more):
+    """A /v1/messages answer."""
+    return {"content": [{"type": "thinking", "thinking": ""},
+                        {"type": "text", "text": text}], "stop_reason": stop, **more}
+
+
+class TestIncompleteAnswer(unittest.TestCase):
+    """A cut-off, refused or empty answer used to be written to notes.md, and
+    the run said done."""
+
+    def _ask(self, backend, payload):
+        with _Server(lambda *a: (200, {}, payload)) as s, \
+                mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "k"}), \
+                redirect_stderr(io.StringIO()):
+            self.seen = s.seen
+            return N.llm([{"role": "user", "content": "hi"}], "system", backend=backend,
+                         model="m", base_url=s.url, max_tokens=4000)
+
+    def test_a_whole_answer_comes_back(self):
+        self.assertEqual(self._ask("anthropic", _message("## Summary")), "## Summary")
+        self.assertEqual(self._ask("anthropic", _message("x", "stop_sequence")), "x")
+        for finish in ("stop", None, "eos_token"):
+            self.assertEqual(self._ask("openai", _chat("notes", finish)), "notes")
+
+    def test_anything_else_is_an_error_that_names_the_reason(self):
+        cases = [("anthropic", _message("## Action Items\n- [ ] Tom", "max_tokens"), "max_tokens"),
+                 ("anthropic", _message("", "refusal"), "refusal"),
+                 ("anthropic", _message("half", "pause_turn"), "pause_turn"),
+                 ("anthropic", _message("half", None), "None"),
+                 ("anthropic", _message(" \n"), "empty"),
+                 ("anthropic", {"content": [], "stop_reason": "end_turn"}, "empty"),
+                 ("anthropic", {"unexpected": 1}, "None"),
+                 ("openai", _chat("half", "length"), "length"),
+                 ("openai", _chat("", "content_filter"), "content_filter"),
+                 ("openai", _chat(None), "empty"),
+                 ("openai", _chat("  "), "empty"),
+                 ("openai", {"error": "model crashed"}, "model crashed"),
+                 ("openai", {"choices": []}, "choices")]
+        for backend, payload, reason in cases:
+            with self.assertRaises(N.LlmAnswerError) as cm:
+                self._ask(backend, payload)
+            self.assertIn(reason, str(cm.exception), payload)
+            self.assertNotIn("Action Items", str(cm.exception))
+
+    def test_the_paid_cap_leaves_room_for_thinking(self):
+        # Current Claude models always think, and that counts against max_tokens.
+        self._ask("anthropic", _message("x"))
+        self.assertGreaterEqual(json.loads(self.seen[0][3])["max_tokens"], 4000 + 8000)
+        self._ask("openai", _chat("x"))
+        self.assertEqual(json.loads(self.seen[0][3])["max_tokens"], 4000)
+
+    @NEEDS_SEAM
+    def test_an_ollama_answer_that_was_cut_is_an_answer_error(self):
+        for payload in ({"message": {"content": "half"}, "done_reason": "length"},
+                        {"message": {"content": ""}, "done_reason": "stop"}):
+            with self.assertRaises(N.LlmAnswerError):
+                self._ask("ollama", payload)
+
+
 # --------------------------------------------------------------------------- #
 # llm(backend="ollama"): the window is sized to the prompt, through llm-seam
 # --------------------------------------------------------------------------- #
