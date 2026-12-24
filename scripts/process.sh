@@ -2,10 +2,9 @@
 #
 # process.sh — the one entry point for turning a recording into notes.
 #
-# This is the SINGLE SOURCE OF TRUTH that both the DropMemo macOS app and the
-# Voice Memos Shortcut call. It wraps `uv run` + notetaker.py with
-# Tom's defaults (Claude subscription backend, a fresh timestamped out-dir) so callers
-# only ever pass an audio path. Any extra flags are forwarded verbatim to
+# Both the DropMemo macOS app and the Voice Memos Shortcut call this. It wraps
+# `uv run` + notetaker.py with Tom's defaults (Claude subscription backend, a
+# fresh timestamped out-dir) so callers only ever pass an audio path. Any extra flags are forwarded verbatim to
 # notetaker.py, so `--denoise`, `--language nl`, `--diarize-engine sortformer`,
 # `--llm-backend anthropic`, etc. all still work through here.
 #
@@ -17,14 +16,17 @@
 #                  openai and ollama both mean local Ollama here. claude-cli
 #                  routes via the `claude` binary / your subscription: $0 on a
 #                  Pro/Max plan and, unlike Ollama, it costs this Mac no RAM)
-#   CLAUDE_MODEL   model for claude-cli    (default: sonnet)
-#   OLLAMA_MODEL   local model name        (default: qwen3:8b, ~5 GB resident)
+#   CLAUDE_MODEL   model for claude-cli
+#   OLLAMA_MODEL   local model name
 #   OLLAMA_URL     OpenAI-compatible URL   (default: http://localhost:11434)
 #   OUT_ROOT       where out-dirs are made (default: the repo root)
 #
+# Without a model, notetaker.py takes its own default for the backend
+# (`notetaker.py defaults` lists them). No default is written down here.
+#
 # On OLLAMA_MODEL: keep it small enough to fit beside whatever else is open.
-# qwen3-coder:latest is 18 GB and was the default until 2026-08-27, when it
-# wedged a 24 GB Mac hard enough to take WindowServer down with it.
+# An 18 GB model was the default until 2026-08-27, when it wedged a 24 GB Mac
+# hard enough to take WindowServer down with it.
 #
 # The LAST line printed is machine-readable for the caller:
 #   OUT_DIR=/abs/path/to/out-YYYYmmdd-HHMMSS
@@ -69,9 +71,7 @@ fi
 
 # --- defaults (overridable via env) ------------------------------------------
 LLM_BACKEND="${LLM_BACKEND:-claude-cli}"
-CLAUDE_MODEL="${CLAUDE_MODEL:-sonnet}"
 OLLAMA_URL="${OLLAMA_URL:-http://localhost:11434}"
-OLLAMA_MODEL="${OLLAMA_MODEL:-qwen3:8b}"
 OUT_ROOT="${OUT_ROOT:-$REPO}"
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
@@ -90,13 +90,16 @@ NOTETAKER_BACKEND="$LLM_BACKEND"
 # --- assemble the notetaker invocation ---------------------------------------
 ARGS=(run "$AUDIO" --out-dir "$OUT_DIR" --llm-backend "$NOTETAKER_BACKEND")
 
-# Only the OpenAI-compatible (Ollama) path needs base-url + local model name;
-# for --llm-backend anthropic the model id comes from the user's extra flags.
+# A model is passed on only when somebody picked one. For --llm-backend
+# anthropic it comes from the user's extra flags.
+MODEL=""
 if [[ "$LLM_BACKEND" == "openai" ]]; then
-  ARGS+=(--base-url "$OLLAMA_URL" --model-llm "$OLLAMA_MODEL")
+  ARGS+=(--base-url "$OLLAMA_URL")
+  MODEL="${OLLAMA_MODEL:-}"
 elif [[ "$LLM_BACKEND" == "claude-cli" ]]; then
-  ARGS+=(--model-llm "$CLAUDE_MODEL")
+  MODEL="${CLAUDE_MODEL:-}"
 fi
+[[ -n "$MODEL" ]] && ARGS+=(--model-llm "$MODEL")
 
 # Use config.yaml automatically if the user has filled one in (it's gitignored).
 if [[ -f "$REPO/config.yaml" ]]; then
@@ -110,9 +113,9 @@ ARGS+=("$@")
 echo "▶ DropMemo / process.sh"
 echo "  audio   : $AUDIO"
 if [[ "$LLM_BACKEND" == "openai" ]]; then
-  echo "  backend : openai ($OLLAMA_MODEL @ $OLLAMA_URL)"
+  echo "  backend : openai (Ollama @ $OLLAMA_URL)"
 elif [[ "$LLM_BACKEND" == "claude-cli" ]]; then
-  echo "  backend : claude-cli ($CLAUDE_MODEL, via your subscription)"
+  echo "  backend : claude-cli (via your subscription)"
 else
   echo "  backend : $LLM_BACKEND"
 fi

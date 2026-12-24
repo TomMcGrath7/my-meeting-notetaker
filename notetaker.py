@@ -71,10 +71,6 @@ def need(binary: str) -> None:
 def load_config(path: Path) -> dict:
     try:
         text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        sys.exit(f"error: no config file at {path}. Copy config.example.yaml to "
-                 f"config.yaml and fill it in, or name yours with --config.")
-    try:
         if path.suffix in (".yaml", ".yml"):
             try:
                 import yaml  # type: ignore
@@ -87,7 +83,10 @@ def load_config(path: Path) -> dict:
                 raise ValueError(e) from None
         else:
             cfg = json.loads(text)
-    except ValueError as e:
+    except FileNotFoundError:
+        sys.exit(f"error: no config file at {path}. Copy config.example.yaml to "
+                 f"config.yaml and fill it in, or name yours with --config.")
+    except (OSError, ValueError) as e:
         sys.exit(f"error: {path} cannot be read: {' '.join(str(e).split())}")
     if cfg is not None and not isinstance(cfg, dict):
         sys.exit(f"error: {path} must have lines like `participants:` and "
@@ -948,6 +947,10 @@ def llm(messages: list[dict], system: str, *, backend: str, model: str,
         url = base_url.rstrip("/") + "/v1/messages"
         body = {"model": model, "max_tokens": max_tokens + THINKING_ROOM,
                 "system": system, "messages": messages}
+        if model == DEFAULT_MODELS["anthropic"]:
+            # These are reading tasks that ran without thinking before. Only for
+            # our own default: an older model refuses a field it does not know.
+            body["output_config"] = {"effort": "low"}
         headers = {"content-type": "application/json",
                    "x-api-key": key, "anthropic-version": "2023-06-01"}
         data = _post(url, body, headers)
@@ -2053,11 +2056,48 @@ def cmd_check(args):
         print("\n*** A parser returned nothing. Adjust parse_diarize/parse_align "
               "to match the raw output above. ***")
 
+# The default models, and the only place that chooses them: process.sh and
+# DropMemo send a model when a person picked one and nothing otherwise, and
+# `notetaker.py defaults --json` tells any other program. The names are not
+# interchangeable: the API wants a full id, the `claude` binary also knows
+# "sonnet" for its newest Sonnet, and Ollama wants a tag that is pulled.
+DEFAULT_MODELS = {
+    "anthropic": "claude-sonnet-5-6",
+    "claude-cli": "sonnet",
+    "ollama": "qwen3:8b",       # ~5 GB resident: fits beside other apps
+    "openai": "qwen3:8b",       # for an Ollama; see resolve_model
+}
+DEFAULT_ASR_MODEL = "1.7B"
+OLLAMA_PORT = 11434
 DEFAULT_BASE_URLS = {
     "anthropic": "https://api.anthropic.com",
-    "ollama": "http://localhost:11434",
-    "openai": "http://localhost:11434",
+    "ollama": f"http://localhost:{OLLAMA_PORT}",
+    "openai": f"http://localhost:{OLLAMA_PORT}",
 }
+
+def resolve_model(picked: str | None, backend: str, base_url: str | None) -> str:
+    """The model to use: the one that was picked, else the backend's default.
+    A blank name counts as not picked. Any server can be behind `openai`, and
+    only an Ollama is known to have a default, so another one has to be told."""
+    if picked and picked.strip():
+        return picked.strip()
+    if (backend == "openai" and base_url
+            and urllib.parse.urlsplit(base_url).port != OLLAMA_PORT):
+        sys.exit(f"error: which model should {base_url} use? The openai backend has "
+                 f"no default for it: add --model-llm <name>.")
+    return DEFAULT_MODELS[backend]
+
+def cmd_defaults(args):
+    """The defaults, for a person or (--json) for another program."""
+    if args.json:
+        print(json.dumps({"version": 1, "models": DEFAULT_MODELS,
+                          "base_urls": DEFAULT_BASE_URLS,
+                          "asr_model": DEFAULT_ASR_MODEL}))
+        return
+    print("LLM, by --llm-backend (another one: --model-llm):")
+    for backend, model in DEFAULT_MODELS.items():
+        print(f"  {backend:<11} {model}")
+    print(f"speech recognition (--model): {DEFAULT_ASR_MODEL}")
 
 def resolve_num_ctx_max(flag, cfg: dict) -> int:
     """The cap on the Ollama context window: --num-ctx-max, else the
@@ -2103,7 +2143,8 @@ def cmd_run(args):
     context = str(cfg.get("context") or "").strip()
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    llm_kw = dict(backend=args.llm_backend, model=args.model_llm,
+    llm_kw = dict(backend=args.llm_backend,
+                  model=resolve_model(args.model_llm, args.llm_backend, args.base_url),
                   base_url=args.base_url or DEFAULT_BASE_URLS.get(args.llm_backend, ""),
                   num_ctx_max=resolve_num_ctx_max(args.num_ctx_max, cfg))
 
@@ -2274,7 +2315,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="diarizer clustering threshold (speech default 0.715; "
                              "LOWER = fewer speakers). Lower it if your known head "
                              "count is over-split into too many SPEAKER_xx labels.")
-    common.add_argument("--model", default="1.7B",
+    common.add_argument("--model", default=DEFAULT_ASR_MODEL,
                         help="ASR/align model variant (0.6B | 1.7B)")
     common.add_argument("--language", default=None, help="language hint, e.g. en")
 
@@ -2294,6 +2335,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the run's wav, for its length (default audio.wav beside "
                         "the json; else the last word's end)")
     a.set_defaults(func=cmd_align_report)
+
+    d = sub.add_parser("defaults",
+                       help="the models used when none is picked")
+    d.add_argument("--json", action="store_true", help="one line of JSON")
+    d.set_defaults(func=cmd_defaults)
 
     r = sub.add_parser("run", parents=[common], help="full pipeline")
     r.add_argument("file", nargs="?", help="audio file (m4a/wav/mp3/caf)")
@@ -2363,9 +2409,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "OpenAI-compatible server (LM Studio, ...; deprecated "
                         "for Ollama); claude-cli = local `claude` binary via "
                         "your subscription (needs llm-seam)")
-    r.add_argument("--model-llm", default="claude-sonnet-4-6",
-                   help="LLM model id (anthropic) or local model name "
-                        "(ollama / openai)")
+    r.add_argument("--model-llm", default=None,
+                   help="LLM model id (anthropic), alias or id (claude-cli) or "
+                        "local model name (ollama / openai). Not given: the "
+                        "backend's default, see `notetaker.py defaults`")
     r.add_argument("--base-url", default=None,
                    help="LLM base URL (default: api.anthropic.com for anthropic, "
                         "http://localhost:11434 for ollama / openai). A trailing "

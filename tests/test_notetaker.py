@@ -39,6 +39,8 @@ import importlib
 import io
 import json
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -911,13 +913,13 @@ class TestIncompleteAnswer(unittest.TestCase):
     """A cut-off, refused or empty answer used to be written to notes.md, and
     the run said done."""
 
-    def _ask(self, backend, payload):
+    def _ask(self, backend, payload, model="m"):
         with _Server(lambda *a: (200, {}, payload)) as s, \
                 mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "k"}), \
                 redirect_stderr(io.StringIO()):
             self.seen = s.seen
             return N.llm([{"role": "user", "content": "hi"}], "system", backend=backend,
-                         model="m", base_url=s.url, max_tokens=4000)
+                         model=model, base_url=s.url, max_tokens=4000)
 
     def test_a_whole_answer_comes_back(self):
         self.assertEqual(self._ask("anthropic", _message("## Summary")), "## Summary")
@@ -951,6 +953,12 @@ class TestIncompleteAnswer(unittest.TestCase):
         self.assertGreaterEqual(json.loads(self.seen[0][3])["max_tokens"], 4000 + 8000)
         self._ask("openai", _chat("x"))
         self.assertEqual(json.loads(self.seen[0][3])["max_tokens"], 4000)
+
+    def test_effort_is_set_for_our_own_default_only(self):
+        # A model somebody picked may be one that refuses the field.
+        for model, want in ((N.DEFAULT_MODELS["anthropic"], {"effort": "low"}), ("m", None)):
+            self._ask("anthropic", _message("x"), model=model)
+            self.assertEqual(json.loads(self.seen[0][3]).get("output_config"), want)
 
     @NEEDS_SEAM
     def test_an_ollama_answer_that_was_cut_is_an_answer_error(self):
@@ -2222,6 +2230,112 @@ class TestParticipants(unittest.TestCase):
                              (["José"], ["José"])):
             self.assertEqual(N.read_roster({"participants": given}), names)
         self.assertEqual(N.read_roster({}), [])
+
+
+# --------------------------------------------------------------------------- #
+# one owner of the default models
+# --------------------------------------------------------------------------- #
+
+REPO = Path(N.__file__).resolve().parent
+PROCESS_SH = REPO / "scripts" / "process.sh"
+APP = REPO / "DropMemo" / "DropMemoApp.swift"
+
+
+class TestDefaults(unittest.TestCase):
+    """notetaker.py alone chooses the default models. Three places used to, and
+    `--llm-backend ollama` without a model asked Ollama for a Claude model."""
+
+    def test_every_backend_has_its_own_default(self):
+        run = N.build_parser().parse_args(["run", "a.m4a"])
+        self.assertIsNone(run.model_llm)
+        self.assertEqual(set(N.DEFAULT_MODELS), {"anthropic", "claude-cli", "ollama", "openai"})
+        for backend, model in N.DEFAULT_MODELS.items():
+            for not_given in (None, "", "  "):
+                self.assertEqual(N.resolve_model(not_given, backend, None), model)
+            self.assertEqual(N.resolve_model(" my-model ", backend, None), "my-model")
+        # each name fits its backend: a full id for the API, a tag for Ollama
+        self.assertRegex(N.DEFAULT_MODELS["anthropic"], r"^claude-[a-z]+-\d")
+        self.assertIn(":", N.DEFAULT_MODELS["ollama"])
+
+    def test_another_server_has_to_be_told_which_model(self):
+        for url in ("http://localhost:1234", "http://localhost:1234/v1", "https://llm.example.com"):
+            with self.assertRaises(SystemExit) as cm:
+                N.resolve_model(None, "openai", url)
+            self.assertIn("--model-llm", str(cm.exception))
+            self.assertEqual(N.resolve_model("m", "openai", url), "m")
+        # an Ollama on another machine is still an Ollama
+        self.assertEqual(N.resolve_model(None, "openai", "http://10.0.0.2:11434/v1"),
+                         N.DEFAULT_MODELS["openai"])
+
+    def test_defaults_can_be_asked_for(self):
+        def ask(*flags):
+            # -S: no site-packages, so neither PyYAML nor llm-seam is there
+            return subprocess.run([sys.executable, "-S", N.__file__, "defaults", *flags],
+                                  capture_output=True, text=True, check=True).stdout
+        self.assertEqual(json.loads(ask("--json")),
+                         {"version": 1, "models": N.DEFAULT_MODELS,
+                          "base_urls": N.DEFAULT_BASE_URLS, "asr_model": N.DEFAULT_ASR_MODEL})
+        for model in N.DEFAULT_MODELS.values():
+            self.assertIn(model, ask())
+
+    def test_no_other_file_names_a_model(self):
+        name = re.compile(r"qwen|sonnet|opus|haiku|fable|mythos|gemma|mistral|\bgpt|\bllama\d"
+                          r"|claude-[a-z]+-\d|\w:\d+b\b", re.I)
+        self.assertTrue(name.search("sonnet") and name.search("claude-x-9") and
+                        name.search("new:4b"))
+        for f in (PROCESS_SH, APP):
+            for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+                self.assertIsNone(name.search(line), f"{f.name}:{n}: {line.strip()}")
+
+    def test_the_apps_speech_model_picker_starts_on_the_default(self):
+        # The picker has to start somewhere, and the voice note calls `speech`
+        # itself, whose own default is another size.
+        self.assertEqual(set(re.findall(r'(?:asrModel: String|var model) = "([^"]+)"',
+                                        APP.read_text(encoding="utf-8"))),
+                         {N.DEFAULT_ASR_MODEL})
+
+
+class TestProcessSh(unittest.TestCase):
+    """scripts/process.sh for real, with a `uv` that writes down what it gets."""
+
+    STUB = ('uv() { printf "%s\\n" "$@" > "$SEEN"; '
+            '[ -z "$WRITES" ] || { mkdir -p "$OUT_ROOT/made"; '
+            'for o in "$@"; do case "$o" in */out-*) mkdir -p "$o"; '
+            'echo "{}" > "$o/pipeline.json";; esac; done; }; return "${FAILS:-0}"; }; '
+            'export -f uv; exec bash "$0" "$@"')
+
+    def _run(self, *flags, **env):
+        """(the notetaker's arguments, the output lines, the exit code)"""
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            (tmp / "memo.m4a").write_bytes(b"")
+            clean = {k: v for k, v in os.environ.items()
+                     if k not in ("LLM_BACKEND", "CLAUDE_MODEL", "OLLAMA_MODEL", "OLLAMA_URL")}
+            done = subprocess.run(
+                ["bash", "-c", self.STUB, str(PROCESS_SH), str(tmp / "memo.m4a"), *flags],
+                env={**clean, "OUT_ROOT": d, "SEEN": str(tmp / "seen"), "WRITES": "",
+                     **env}, capture_output=True, text=True)
+            args = (tmp / "seen").read_text().splitlines()
+            return args[args.index("run", 1):], done.stdout.splitlines(), done.returncode
+
+    def test_a_model_is_sent_only_when_somebody_picked_one(self):
+        for env in ({}, {"LLM_BACKEND": "ollama"}, {"LLM_BACKEND": "openai"},
+                    {"LLM_BACKEND": "anthropic"}, {"CLAUDE_MODEL": ""},
+                    {"LLM_BACKEND": "ollama", "OLLAMA_MODEL": ""}):
+            args, _, code = self._run(**env)
+            self.assertEqual(code, 0)
+            self.assertNotIn("--model-llm", args, env)
+        for env in ({"CLAUDE_MODEL": "picked"},
+                    {"LLM_BACKEND": "ollama", "OLLAMA_MODEL": "picked"}):
+            args, _, _ = self._run(**env)
+            self.assertEqual(args[args.index("--model-llm") + 1], "picked")
+
+    def test_the_backend_and_extra_flags_still_arrive(self):
+        args, out, _ = self._run("--denoise", LLM_BACKEND="openai")
+        self.assertEqual(args[args.index("--llm-backend") + 1], "ollama")
+        self.assertIn("--base-url", args)
+        self.assertEqual(args[-1], "--denoise")
+        self.assertTrue(out[-1].startswith("OUT_DIR="), out)
 
 
 if __name__ == "__main__":
