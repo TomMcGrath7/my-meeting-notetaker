@@ -4,7 +4,7 @@ Record a meeting as a plain voice memo, then process it **after** the call.
 Diarization (who spoke when) and transcription run 100% locally via
 [`speech-swift`](https://github.com/soniqo/speech-swift) on the Neural Engine /
 MLX. Only **text** leaves the device, and only for the LLM steps (speaker
-attribution, notes, translation, and judging a second recording) — point those
+attribution, notes, translation, and judging a second recording): point those
 at a local model and it's fully offline.
 
 Why post-meeting instead of live: real-time tools keep the ASR model, the
@@ -392,8 +392,8 @@ already running local diarization and alignment. Override with `LLM_BACKEND=open
 python3 notetaker.py run meeting.m4a --llm-backend claude-cli
 ```
 
-> Note: the LLM backend only affects the *text* steps. It has **no** effect on speed of diarization/alignment — those are
-> local `speech` audio passes. To speed *those* up, use a smaller ASR model
+> Note: the LLM backend only affects the *text* steps. It has **no** effect on the
+> speed of diarization or alignment: those are local `speech` audio passes. To speed *those* up, use a smaller ASR model
 > (`--model 0.6B`); to speed up the text steps, use a smaller local model.
 
 > **Don't** point this at Apple's on-device Foundation Model: its hard
@@ -479,7 +479,7 @@ through. `--llm-backend claude-cli` has no such limit.
 - **Bad attribution?** The single biggest lever is the `context:` block — add
   roles and who-asks-vs-answers. The model is told to *flag* rather than guess
   when unsure, so trust the `⚠️` marks and skim those in the audio. The roster
-  in `participants:` is enforced — the LLM can only assign those names. After a
+  in `participants:` is enforced: the LLM can only assign those names. After a
   change, run `--from-json` again: it starts from the raw voices.
 - **"Unknown speaker 1"** is a voice that matches nobody in `participants:`. What
   they said is never put under a listed name. The run says how long they spoke;
@@ -496,7 +496,7 @@ through. `--llm-backend claude-cli` has no such limit.
 So you never deal with paths, three layers all call the **same**
 `scripts/process.sh` (Claude-subscription defaults + a timestamped out-dir):
 
-**`scripts/process.sh`** — pass an audio file plus any extra `notetaker.py`
+**`scripts/process.sh`**: pass an audio file plus any extra `notetaker.py`
 flags:
 
 ```bash
