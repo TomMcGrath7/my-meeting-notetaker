@@ -1549,6 +1549,69 @@ class TestTranslate(unittest.TestCase):
         self.assertTrue(all(n <= N.TRANSLATE_BATCH_WORDS * 1.2 for n in sent))
         self.assertEqual(got[0], long_turn.upper())
 
+    # A made-up meeting in the English people speak: names, short answers, a
+    # place with a foreign name.
+    ENGLISH = """Okay, so should we start? Marina is joining in a minute.
+        Yeah. Thanks, Tom. So the first thing is the budget for next quarter, and I
+        think we said we would keep it flat, but there is a question about travel.
+        Right. The trip to San José was more expensive than anybody expected.
+        Mhm. Did you talk to finance about that already? I did, on Tuesday.
+        They want a list by Friday. Fine. I can send them what we have, it's not
+        final, but it shows where the money went. Perfect. Anything else on this?
+        No. Let's move on to the hiring plan then. We have two people starting in
+        January, and one of them still needs a laptop. Who is taking care of it?
+        I'll do it. Great, thank you. Postgres?""".split("\n")
+
+    FOREIGN = {
+        "es": "Bueno, entonces lo vemos la semana que viene con el equipo de ventas.",
+        "nl": "Ik denk dat we het volgende week nog een keer moeten bespreken.",
+        "de": "Das machen wir dann in der nächsten Woche mit dem ganzen Team.",
+        "fr": "On va regarder ça la semaine prochaine avec toute l'équipe.",
+        "it": "Ne parliamo la prossima settimana con tutto il gruppo di lavoro.",
+        "pt": "A gente conversa sobre isso na semana que vem com o time todo.",
+        "pl": "Porozmawiamy o tym w przyszlym tygodniu z calym zespolem.",
+    }
+
+    def test_an_english_meeting_is_not_sent_at_all(self):
+        segs = [N.Segment("Tom", i, i + 1, " ".join(line.split()))
+                for i, line in enumerate(self.ENGLISH * 45)]
+        self.assertGreater(sum(len(s.text.split()) for s in segs), 5000)
+        with mock.patch.object(N, "llm") as llm, contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(N.translate_segments(segs, **self.KW))
+        llm.assert_not_called()
+
+    def test_one_foreign_turn_in_an_english_meeting_is_still_sent(self):
+        for lang, line in {**self.FOREIGN, "short": "Muy bien, gracias.",
+                           "mixed": "We can do that, pero no hasta que el cliente pague, "
+                                    "and then we send the invoice."}.items():
+            segs = [N.Segment("Tom", i, i + 1, " ".join(t.split()))
+                    for i, t in enumerate(self.ENGLISH * 40)]
+            segs.append(N.Segment("Ana", 9999, 10000, line))
+            sent = []
+
+            def fake(messages, system, **kw):
+                sent.append(messages[0]["content"])
+                return self._numbered(lambda t: "ENGLISH" if t == line else t)(
+                    messages, system)
+            with mock.patch.object(N, "llm", side_effect=fake), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                got = N.translate_segments(segs, **self.KW)
+            self.assertEqual(len(sent), 1, lang)          # one batch, not all
+            self.assertIn(line, sent[0])
+            self.assertEqual(got[-1], "ENGLISH")
+            self.assertEqual(got[0], segs[0].text)
+            self.assertIn("not sent", out.getvalue())
+
+    def test_a_failure_without_any_translation_writes_no_file(self):
+        segs = [N.Segment("Tom", i, i + 1, " ".join(t.split()))
+                for i, t in enumerate(self.ENGLISH * 40)]
+        segs.append(N.Segment("Ana", 9999, 10000, self.FOREIGN["nl"]))
+        with mock.patch.object(N, "llm", side_effect=N.LlmError("down")), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaises(N.LlmError) as cm:
+            N.translate_segments(segs, **self.KW)
+        self.assertIsNone(cm.exception.partial)
+
     def test_run_writes_transcript_en_unless_the_language_is_english(self):
         pipe = N.Pipeline(audio="a.m4a",
                           segments=[N.Segment("SPEAKER_00", 0, 1, "Hola.")])

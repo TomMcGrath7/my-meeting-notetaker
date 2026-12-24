@@ -1585,11 +1585,51 @@ def _split_turn(text: str, limit: int = TRANSLATE_PIECE_WORDS) -> list[str]:
         pieces.append(" ".join(cur))
     return pieces or [""]
 
+# Words that English speech is full of and its neighbours do not have; words
+# they share, which say nothing by themselves; and words only the others have.
+_ENGLISH = frozenset("""the and to you that it this for with have are be not they what
+    there but if can just like my from would about when your which then them how their our
+    been were because think know really going get got one some who where could should here
+    yeah yes it's that's don't i'm we're you're i i'll we'll i've we've let's very well now
+    than more did has see need make makes good right thanks thank please something anything
+    people work these those much any after before let look say said mean kind lot actually
+    maybe sure great she his her him its up out by at all us being went does didn't doesn't
+    can't isn't there's what's he's they're give take two other into only back first last
+    next new time things thing way still already""".split())
+_SHARED = frozenset("""a an in is was we so of he had no me on or as do also will want
+    over""".split())
+_NOT_ENGLISH = frozenset("""que el la los las una por para pero como muy porque hola gracias
+    bueno buenas claro entonces todo nada eso esto y es lo de het een niet dat maar wat ook
+    wel nee ja zijn voor nog je en ik ich und ist nicht das ein eine mit auf aber wir der dem
+    danke genau nein vous nous dans mais oui une avec pas merci che il sono anche ciao grazie
+    uma isso com na""".split())
+_LETTERS = re.compile(r"[^\W\d_]+(?:'[^\W\d_]+)*")
+
+def _plainly_english(text: str) -> bool | None:
+    """Whether a piece of transcript needs no translator: True or False, or
+    None when there is too little to say ("Mhm", a name). In doubt it says
+    False, which costs no more than asking the model."""
+    words = english = shared = foreign = 0
+    for sentence in re.split(r"[.!?]+", text.lower().replace("’", "'")):
+        said = _LETTERS.findall(sentence)
+        own = sum(w in _ENGLISH for w in said)
+        both = sum(w in _SHARED or w.endswith("ing") for w in said)
+        if len(said) > 5 and not own and both <= len(said) / 2:
+            return False                 # a whole sentence without one of ours
+        words, english, shared = words + len(said), english + own, shared + both
+        foreign += sum(w in _NOT_ENGLISH or not w.isascii() for w in said)
+    if foreign > (1 if words > 8 else 0):      # one may be a name: San José
+        return False
+    if not english and (words <= 2 or shared > words / 2):
+        return None
+    return english > 0 and english + shared >= 0.35 * words
+
 def translate_segments(segs: list[Segment], **llm_kw) -> list[str] | None:
     """English text for each segment, or None when the transcript is already
     English. Each batch is asked on its own: a memo that opens in English and
     turns to Spanish must still be translated, so one English batch keeps its
     own lines as they are and only an all-English answer skips the file.
+    A batch that is plainly English is not sent to the model at all.
 
     When a batch fails, the error carries the text so far as `partial`, with
     the missing lines marked. After one bad answer the next batch is still
@@ -1607,8 +1647,15 @@ def translate_segments(segs: list[Segment], **llm_kw) -> list[str] | None:
         count += n
     english: dict[int, str] = {}
     english_batches = 0
+    answered = skipped = 0
     failed: LlmError | None = None
     for batch in batches:
+        guesses = [_plainly_english(pieces[k][1]) for k in batch]
+        if False not in guesses and True in guesses:
+            skipped += 1
+            english_batches += 1
+            english.update((k, pieces[k][1]) for k in batch)
+            continue
         user = "\n".join(f"[{k}] {pieces[k][1]}" for k in batch)
         try:
             out = llm([{"role": "user", "content": user}], TRANSLATE_SYSTEM,
@@ -1618,6 +1665,7 @@ def translate_segments(segs: list[Segment], **llm_kw) -> list[str] | None:
             if isinstance(e, LlmAnswerError):
                 continue
             break
+        answered += 1
         if out.strip().strip("`*.\"' ").upper() == ALREADY_ENGLISH:
             english_batches += 1
             english.update((k, pieces[k][1]) for k in batch)
@@ -1635,7 +1683,9 @@ def translate_segments(segs: list[Segment], **llm_kw) -> list[str] | None:
                 english[last] += " " + line.strip()   # a wrapped line
     if english_batches == len(batches):
         return None
-    if failed and not english:
+    if skipped:
+        print(f"  {skipped} of {len(batches)} parts are plainly English and were not sent")
+    if failed and not answered:
         raise failed
     missing = [k for k in range(len(pieces)) if k not in english]
     if missing:
