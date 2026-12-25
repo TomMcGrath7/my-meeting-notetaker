@@ -57,11 +57,12 @@ public actor SearchIndex {
 
     /// Catches up with the folder of meetings.
     @discardableResult
-    public func update() async throws -> Update { try await use { try $1 ?? self.standing($0) } }
+    public func update() async throws -> Update { try await use { db, update in try update ?? self.standing(db) } }
 
     public func search(_ query: SearchQuery) async throws -> SearchResults {
         try await use { db, update in
-            var out = try self.find(query, db)
+            var out = SearchResults()
+            if let db { out = try self.find(query, db) }
             let now = try update ?? self.standing(db)
             out.problems = now.problems
             if update == nil {
@@ -76,8 +77,8 @@ public actor SearchIndex {
 
     /// Opens the index, brings it up to date and calls `work`. Only one program at a time does this: the
     /// second waits for the first and then finds most of the work done. After `patience` it goes on with
-    /// what is there, and `work` gets no update.
-    private func use<T: Sendable>(_ work: (SQLite, Update?) throws -> T) async throws -> T {
+    /// what is there, and `work` gets no update, and no index either when there is none to read yet.
+    private func use<T: Sendable>(_ work: (SQLite?, Update?) throws -> T) async throws -> T {
         do {
             let lock = try Self.reaching {
                 try SafeFile.makeFolder(file.deletingLastPathComponent())
@@ -85,7 +86,10 @@ public actor SearchIndex {
             }
             var waited = 0.0
             while !lock.tryLock() {
-                if waited >= patience { return try work(try opened(), nil) }
+                if waited >= patience {
+                    // The other program may be making the index anew right now: what cannot be read is not there yet.
+                    do { return try work(readable(), nil) } catch is SQLiteError { return try work(nil, nil) }
+                }
                 try await Task.sleep(for: .milliseconds(20))
                 waited += 0.02
             }
@@ -116,6 +120,14 @@ public actor SearchIndex {
     /// table that is missing, a file cut short. A full disk or a file that may not be written is not that.
     private static func isDamage(_ e: SQLiteError) -> Bool {
         [SQLITE_ERROR, SQLITE_CORRUPT, SQLITE_NOTADB, SQLITE_IOERR].contains(e.code)
+    }
+
+    /// The index for somebody who does not have the lock: nothing is made, changed or repaired. Nil when it is
+    /// not one of this version, or not finished.
+    private func readable() throws -> SQLite? {
+        if let open, open.inode == Self.inode(file) { return open.db }
+        let db = try SQLite(file, readOnly: true)
+        return try db.rows("PRAGMA user_version") { $0.int(0) }.first == Self.version ? db : nil
     }
 
     private func opened() throws -> SQLite {
@@ -201,8 +213,9 @@ public actor SearchIndex {
         return out
     }
 
-    private func standing(_ db: SQLite) throws -> Update {
+    private func standing(_ db: SQLite?) throws -> Update {
         var out = Update()
+        guard let db else { return out }
         out.meetings = try db.rows("SELECT count(*) FROM meeting") { $0.int(0) }.first ?? 0
         out.problems = try db.rows("SELECT problem FROM meeting WHERE problem != '' ORDER BY id DESC") { $0.text(0) }
         return out

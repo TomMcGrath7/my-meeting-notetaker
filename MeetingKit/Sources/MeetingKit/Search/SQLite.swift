@@ -15,8 +15,9 @@ final class SQLite {
     private var db: OpaquePointer?
     private var ready: [String: OpaquePointer] = [:]
 
-    init(_ file: URL) throws {
-        let code = sqlite3_open_v2(file.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil)
+    init(_ file: URL, readOnly: Bool = false) throws {
+        let way = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+        let code = sqlite3_open_v2(file.path, &db, way | SQLITE_OPEN_FULLMUTEX, nil)
         guard code == SQLITE_OK else {
             let error = failure(code)
             sqlite3_close_v2(db)
