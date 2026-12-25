@@ -2,7 +2,8 @@
 //
 // MeetingKit: the live side of the note taker. The core (MeetingKit, MeetingTools, the `meetings`
 // command) builds and is tested on Linux and macOS. MeetingMac and MeetingApp hold everything that
-// needs a Mac; on Linux they compile to a stub, so `swift build` and `swift test` stay green there.
+// needs a Mac; on Linux only the rules of MeetingMac are built, and MeetingApp is a stub, so `swift build` and
+// `swift test` stay green there.
 
 import PackageDescription
 
@@ -28,11 +29,13 @@ let package = Package(
         .target(name: "MeetingTools", dependencies: ["MeetingKit"]),
         .executableTarget(name: "meetings", dependencies: ["MeetingTools"]),
         // Swift 5 mode: Core Audio and AppKit callbacks predate strict concurrency.
-        .target(name: "MeetingMac", dependencies: ["MeetingKit"],
+        .target(name: "MeetingMac", dependencies: ["MeetingKit"], exclude: ["Signing.md"],
                 swiftSettings: [.swiftLanguageMode(.v5)]),
         .executableTarget(name: "MeetingApp", dependencies: ["MeetingKit", "MeetingMac", "MeetingTools"],
                           swiftSettings: [.swiftLanguageMode(.v5)]),
         .testTarget(name: "MeetingKitTests", dependencies: ["MeetingKit"]),
         .testTarget(name: "MeetingToolsTests", dependencies: ["MeetingTools", "MeetingKit"]),
+        .testTarget(name: "MeetingMacTests", dependencies: ["MeetingMac", "MeetingKit"],
+                    swiftSettings: [.swiftLanguageMode(.v5)]),
     ]
 )
