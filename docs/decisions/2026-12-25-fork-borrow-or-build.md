@@ -18,7 +18,7 @@ it, borrow parts of it, or build on what is here?
 
 1. A fork would be a full-time job. It is 853,780 lines of Rust in 1,822 files. In the last five weeks
    between 610 and 4,196 files changed per week (a renamed folder may be part of the highest number). One
-   person wrote 1,077 of the 1,227 commits since 1 October.
+   person wrote 1,090 of the 1,257 commits since 1 October.
 2. It would not remove what this repo depends on. The on-device speech recognition Anarlog uses on every
    macOS version is speech-swift, the same Swift library this repo already uses. (Beside it, it offers
    Apple's own recogniser on macOS 26 and later, and Whisper after the call.)
@@ -44,7 +44,8 @@ has one main author is no argument either way: so does Anarlog, and so does this
 **Try before trusting this page.** Both apps are free, and a week of real calls says more than their code:
 
 - amanu as a recorder in front of this repo's pipeline: analytics off (`amanu analytics off`), automatic
-  recording off, `transcription.enabled: false`, and its `on_stop` hook calling `scripts/process.sh`.
+  recording off, `transcription.enabled: false`. Its `on_stop` hook hands over the folder of the recording,
+  and `scripts/process.sh` wants the file, so the hook is `f() { /path/to/scripts/process.sh "$1/audio.m4a"; }; f`.
 - Anarlog's official app, with usage and crash reports switched off (Settings, Privacy and data).
 
 What annoys you there tells what to build first here.
@@ -63,7 +64,7 @@ releases. **None of these apps was built or run**, and nothing here has run on a
 |---|---|
 | Licence | MIT for everything except `enterprise/`, which needs a commercial agreement. MIT only since April 2026; before that AGPL-3.0, then GPL-3.0 |
 | Size | 853,780 lines of Rust, 17,197 of Swift |
-| People | one main author: 88% of the commits since 1 October |
+| People | one main author: 87% of the commits since 1 October |
 | Speed of change | 21 versions from 26 November to 23 December |
 | Download | 189 MB; needs macOS 15 |
 | Telemetry | on by default in the official build; a self-built copy sends none (read in the code, not observed on the network) |
