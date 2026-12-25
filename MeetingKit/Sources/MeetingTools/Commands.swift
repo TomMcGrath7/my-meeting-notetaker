@@ -5,7 +5,7 @@ import MeetingKit
 struct Command {
     let typed: Typed
     let library: Library
-    let console: Console
+    var console: Console
     let environment: [String: String]
     let settings: MeetingSettings
     /// Nil where there is no Mac.
@@ -24,7 +24,13 @@ struct Command {
         case "follow": try await follow()
         case "path": try path()
         case "summarise": try await summarise()
-        case "record": return try await record()
+        case "record":
+            // Neither the recording nor its end may wait for whoever reads the lines.
+            let (console, finish) = self.console.inBackground()
+            defer { finish() }
+            var command = self
+            command.console = console
+            return try await command.record()
         case "watch": try await watch()
         case "import": return try importOldRuns()
         case "doctor":

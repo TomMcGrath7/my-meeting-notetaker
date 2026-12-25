@@ -272,6 +272,7 @@ public struct MeetingStore: Sendable {
             let isMoved = try SafeFile.alone(in: year) { () -> Bool in
                 if FileManager.default.fileExists(atPath: to.path) { return false }
                 let (done, code) = SafeFile.call(from, to) { rename($0, $1) }
+                if done != 0, code == EEXIST || code == ENOTEMPTY { return false }
                 guard done == 0 else { throw FileProblem("cannot move the meeting to", to, errno: code) }
                 return true
             }

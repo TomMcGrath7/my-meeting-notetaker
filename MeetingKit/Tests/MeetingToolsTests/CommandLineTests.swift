@@ -247,12 +247,36 @@ import MeetingKit
         #expect(Set(checks.map { $0["text"]! }).count == checks.count, "\(checks)")
     }
 
-    /// As behind `| less` when nobody turns the page: the pipe is full, and nobody closes it.
-    @Test func aReaderWhoStopsReadingIsGivenUp() {
-        let pipe = Pipe(), end = pipe.fileHandleForWriting.fileDescriptor
-        #expect(Console.put("one line\n", end, patience: 200))
-        #expect(!Console.put(String(repeating: "x", count: 1 << 20), end, patience: 200))
-        #expect(pipe.fileHandleForReading.availableData.starts(with: Data("one line\n".utf8)))
+    /// Writing waits here until somebody turns the page.
+    private final class Page: @unchecked Sendable {  // `isTurned` is only touched under the lock.
+        private let change = NSCondition()
+        private var isTurned = false
+        func wait() {
+            change.lock(); defer { change.unlock() }
+            while !isTurned { change.wait() }
+        }
+        func turn() {
+            change.lock(); defer { change.unlock() }
+            isTurned = true
+            change.broadcast()
+        }
+    }
+
+    /// As behind `| less`: a full pipe, and nobody closes it.
+    @Test func aReaderWhoStopsReadingHoldsUpNothing() {
+        let page = Page(), read = Kept()
+        var stuck = Console(out: { _ in }, err: { page.wait(); read.add($0) })
+        stuck.tryOut = { _ in page.wait(); return true }
+        let (console, finish) = stuck.inBackground()
+        console.err("Ending.\n")
+        var taken = 0
+        while taken < 10_000, console.tryOut("a line\n") { taken += 1 }
+        #expect(taken == 1000)
+        #expect(read.text == "")
+        page.turn()
+        finish()
+        #expect(read.text == "Ending.\n")
+        #expect(!console.tryOut("a line\n"))
     }
 
     @Test func theDoctorLooksForOllamaWhereTheSettingsSay() async throws {
