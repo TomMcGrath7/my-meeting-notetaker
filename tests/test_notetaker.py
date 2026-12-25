@@ -1614,6 +1614,10 @@ class TestTranslate(unittest.TestCase):
         "What about Änderung am Freitag?",
         "We should check onze planning, betaling, rekening, opleiding.",
         "Should we ship on Thursday? Vrijdag.",
+        "What about Änderung, Überweisung, Kündigung?",
+        "What about L'équipe?",
+        "We should check deze planning, betaling, rekening, opleiding.",
+        "We should check café's and collega's.",
     )
 
     def test_a_neighbouring_language_is_not_taken_for_english(self):
@@ -1621,6 +1625,7 @@ class TestTranslate(unittest.TestCase):
             self.assertIs(N._plainly_english(line), False, line)
         for line, want in (("The trip to San José was more expensive than expected.", True),
                            ("They moved the office from Los Angeles to La Paz.", True),
+                           ("I met José and Mr O'Brien about the thing.", True),
                            ("Marina is joining in a minute. That's fine.", True),
                            ("Mhm.", None), ("Marina.", None), ("", None)):
             self.assertIs(N._plainly_english(line), want, line)
@@ -1908,7 +1913,9 @@ class TestJudgeWindows(unittest.TestCase):
         self.assertIn("3 of 4 windows", err.getvalue())
 
     def test_an_answer_without_a_verdict_is_an_error_and_leaves_everything_unjudged(self):
-        for answer in ("They mostly agree.", "[]", '[{"id": 99, "verdict": "same"}]'):
+        cut = '[{"id": 0, "verdict": "same"}, {"id": 1, "verdict": "differ"}, {"id": 2, "ver'
+        # Cut off in the middle, its last whole verdict was taken for the answer.
+        for answer in ("They mostly agree.", "[]", '[{"id": 99, "verdict": "same"}]', cut):
             ws = _windows()
             with mock.patch.object(N, "llm", return_value=answer), \
                     self.assertRaises(N.LlmAnswerError) as cm:
@@ -2043,6 +2050,21 @@ class TestRankAndRender(unittest.TestCase):
                                             words=words)], segs, "a", "b")
         self.assertIn("**Tom** (0:04)\nhello\n\n**Ana** (0:05)\nno way sorry\n\n"
                       "**Tom** (0:06)\nwhat\n", md)
+
+    def test_words_stay_with_their_speaker_where_times_cannot_tell(self):
+        for words, turns in (
+            # two at one moment, the first without a length
+            ([N.Word("hello", 5.0, 5.0), N.Word("no", 5.0, 5.4)],
+             [N.Turn("Tom", 0, 5.0), N.Turn("Ana", 5.01, 10)]),
+            ([N.Word("wait", 4.5, 5.0), N.Word("no", 5.0, 5.0), N.Word("yes", 5.0, 5.4)],
+             [N.Turn("Tom", 0, 5.0), N.Turn("Ana", 5.01, 10)]),
+            # one that begins after the next
+            ([N.Word("hi", 1.0, 2.0), N.Word("sorry", 6.1, 6.2), N.Word("what", 6.0, 6.5)],
+             [N.Turn("Tom", 0, 4.9), N.Turn("Ana", 5.0, 6.18), N.Turn("Tom", 6.2, 9)])):
+            segs = N.merge(words, turns)
+            md = N.render_merged(N.merge_windows(words, []), segs, "a", "b", words)
+            found = re.findall(r"\*\*(\w+)\*\* \([\d:]+\)\n(.*)\n", md)
+            self.assertEqual(found, [(s.speaker, s.text) for s in segs])
 
     def test_disagreements_file_ranks_and_shows_phrases_and_both_clocks(self):
         ws = _windows()
@@ -3240,11 +3262,17 @@ class TestStaleOutputs(_Run):
     def test_a_second_run_in_the_same_folder_waits_its_turn(self):
         self.old_meeting()
         with N.alone_in(self.out):                 # the first one, still at work
-            ended = self.run_it(llm=self.llm())
+            ended = self.run_it(llm=self.llm(), check_backend=mock.Mock(
+                side_effect=AssertionError("it asked the model before it looked")))
         self.assertIn("another run is writing into", ended)
         self.assertEqual(self.asked, [])
         self.assertEqual((self.aside(), self.read("notes.md")), ([], "YESTERDAY"))
         self.assertIsNone(self.run_it(llm=self.llm()))
+
+    def test_a_drive_without_locks_is_told_about(self):
+        with mock.patch("fcntl.flock", side_effect=OSError(95, "Operation not supported")):
+            self.assertIsNone(self.run_it(llm=self.llm()))
+        self.assertIn("knows no locks (Operation not supported)", self.err)
 
     def test_new_names_take_the_old_notes_with_them(self):
         self.assertIsNone(self.run_it(llm=self.llm(notes="# old notes")))

@@ -30,9 +30,11 @@ prints the raw tool output next to what we parsed so you can confirm in ~30s.
 from __future__ import annotations
 
 import argparse
+import bisect
 import contextlib
 import http.client
 import ipaddress
+import itertools
 import json
 import math
 import os
@@ -99,8 +101,9 @@ def alone_in(folder: Path):
         except BlockingIOError:
             sys.exit(f"error: another run is writing into {folder}/ right now. Wait "
                      f"until it is done, or name another folder with --out-dir.")
-        except OSError:
-            pass                       # a drive that knows no locks
+        except OSError as e:
+            print(f"warning: the drive of {folder}/ knows no locks ({e.strerror}): do not "
+                  f"start a second run into this folder.", file=sys.stderr)
         yield
     finally:
         os.close(held)
@@ -1409,16 +1412,18 @@ Respond with ONLY a JSON object, no prose, no markdown fences:
                    "suggested_speaker": "Name or null" } ]
 }"""
 
+_JSON_OPEN = re.compile(r"[{\[]")
+
 def _last_json(raw: str, fits):
     """The last JSON object or list in a model's reply that `fits`, or None.
     Prose, a `[12]`, a code fence or a thinking model's first draft may stand
     around the answer, so everything in the reply is looked at. (_extract_json
     is for `speech` output and takes the first JSON it finds.)"""
-    found, at = None, 0
-    while start := re.compile(r"[{\[]").search(raw, at):
+    found, at, decoder = None, 0, json.JSONDecoder()
+    while start := _JSON_OPEN.search(raw, at):
         at = start.start() + 1
         try:
-            value, stop = json.JSONDecoder().raw_decode(raw, start.start())
+            value, stop = decoder.raw_decode(raw, start.start())
         except (ValueError, RecursionError):
             continue
         if fits(value):
@@ -1649,7 +1654,11 @@ _NOT_ENGLISH = frozenset("""que el la los las una por para pero como muy porque 
     ons onze jouw jullie ihr ihre ihren ihrem sie mein meine meinen unser unsere
     maandag dinsdag woensdag donderdag vrijdag zaterdag zondag montag dienstag
     mittwoch donnerstag freitag samstag sonntag lunes martes jueves viernes lundi
-    mardi mercredi jeudi vendredi samedi""".split())
+    mardi mercredi jeudi vendredi samedi
+    deze dit alle geen moet moeten kunnen gaan heeft hebben wordt worden alleen omdat
+    diese dieser dieses alles kein keine muss haben wird werden kann sind wurde etwa
+    este esta estos estas todo todos hacer tiene cette ces tous tout sont fait questo
+    questa sono della delle essa esse""".split())
 # With a capital these are parts of names: Los Angeles, Van Dijk, La Paz.
 _IN_NAMES = frozenset("el la los las de den der die van le les des".split())
 _WORD = re.compile(r"[^\W\d_]+(?:['-][^\W\d_]+)*")
@@ -1659,25 +1668,28 @@ def _english_sentence(sentence: str) -> bool | None:
     """True when a word that proves English is in it and at least half of the
     words are known; None when nothing speaks for or against it; else False."""
     said = _WORD.findall(sentence)
-    ours = shared = other = names = 0
+    ours = shared = other = names = accents = 0
     for i, word in enumerate(said):
         low = word.lower()
         if low in _ENGLISH or _CONTRACTED.fullmatch(low):
             ours += 1
-        elif low in _SHARED or low.endswith(("ing", "'s")):
+        elif low in _SHARED or low.isascii() and low.endswith(("ing", "'s")):
             shared += 1
         elif low in _NOT_ENGLISH and not (i and word[0].isupper() and low in _IN_NAMES):
             return False                       # Freitag as well: a capital is no excuse
+        elif not low.isascii() and "'" in low:
+            return False                       # L'équipe
         elif i and word[0].isupper():
             names += 1                         # which say nothing: San José
+            accents += not low.isascii()
         elif not low.isascii() or "'" in low:
             return False
         elif word[0].isupper() and len(said) > 2:
             names += 1                         # the first word may be one too
         else:
             other += 1
-    if ours:
-        return other <= ours + shared
+    if ours:                                   # one José, but Änderung and Kündigung
+        return other <= ours + shared and accents < 2
     # More capitals than words we know is German, not a list of names.
     return None if len(said) < 2 or not other and names <= shared else False
 
@@ -2003,9 +2015,12 @@ Respond with ONLY a JSON array, one object per id, no prose, no markdown fences:
 _VERDICTS = ("same", "differ", "unclear")
 
 def _verdicts(data, batch: list[int]) -> dict[int, list[str]]:
-    """{window: [verdict, note]} from the judge's reply, for the windows of `batch`."""
+    """{window: [verdict, note]} from the judge's reply, for the windows of `batch`.
+    One verdict without a list answers a batch of one. For more it is a piece of a
+    list that was cut off, and the rest of that would be lost without a word."""
     if isinstance(data, dict):
-        data = _first(data, "results", "verdicts", "windows", default=[data])
+        data = _first(data, "results", "verdicts", "windows",
+                      default=[data] if len(batch) == 1 else [])
     out = {}
     for item in data if isinstance(data, list) else []:
         if not isinstance(item, dict):
@@ -2098,17 +2113,32 @@ def _primary_span(windows: list[MergeWindow]) -> tuple[float, float]:
     has = [w for w in windows if w.a]
     return (has[0].start, has[-1].end) if has else (0.0, 0.0)
 
+def _owners(words: list[Word], segs: list[Segment]) -> dict[int, int]:
+    """{id(word): number of its segment}. Segments are made of the words in their
+    order, so their letters say it. Times cannot: many words have no length, and some
+    begin before the one in front of them. {} when the segments hold another text."""
+    letters = lambda text: "".join(text.split())
+    if letters("".join(w.text for w in words)) != letters("".join(s.text for s in segs)):
+        return {}
+    ends = list(itertools.accumulate(len(letters(s.text)) for s in segs))
+    starts = itertools.accumulate((len(letters(w.text)) for w in words), initial=0)
+    return {id(w): min(bisect.bisect_right(ends, at), len(segs) - 1)
+            for w, at in zip(words, starts)}
+
 def render_merged(windows: list[MergeWindow], segs: list[Segment],
-                  a_name: str, b_name: str) -> str:
+                  a_name: str, b_name: str, words: list[Word] | None = None) -> str:
     """One transcript from both recordings. The primary (A) is the text. B
     fills the stretches A has nothing for, marked as B's, and is shown as a
     small "B heard:" line only where the judge said the two differ: showing
-    both wherever they are not identical floods the page."""
-    # Turns that lead back to the segment: its speaker and its uncertain mark. A segment
-    # lasts from its first word to the first word of the next. Latest first, because a word
-    # right on that border (many have no length) begins the later one.
-    ends = [s.start for s in segs[1:]] + [math.inf]
+    both wherever they are not identical floods the page. `words` are A's, in the
+    order the segments were made of."""
+    owners = _owners([x for w in windows for x in w.words] if words is None else words, segs)
+    # For a text that is not in the segments: a segment lasts to the start of the next.
+    ends = [max(s.start, after.start) for s, after in zip(segs, segs[1:])] + [math.inf]
     turns = [Turn(str(i), s.start, end) for i, (s, end) in enumerate(zip(segs, ends))][::-1]
+
+    def segment_of(x: Word) -> int:
+        return owners[id(x)] if id(x) in owners else int(_turn_for(x.start, turns))
     lo, hi = _primary_span(windows)
     head = (f"_Merged from two recordings of one conversation. A = {a_name} "
             f"(the default), B = {b_name}. Times are A's clock. Text is A's; "
@@ -2119,12 +2149,12 @@ def render_merged(windows: list[MergeWindow], segs: list[Segment],
         if w.a:
             b_line = w.b if w.verdict == "differ" else ""
             # A window is cut at pauses, not where the speaker changes.
-            starts = [Word(x.text, x.start, x.start)
-                      for x in w.words or [Word(w.a, w.a_at, w.a_at)]]
-            said = merge(starts, turns) if turns else []
-            parts = [(segs[int(p.speaker)].speaker,
-                      "  ⚠️ uncertain" if segs[int(p.speaker)].flagged else "",
-                      p.start if n else w.start, p.text) for n, p in enumerate(said)]
+            said = sorted(w.words or [Word(w.a, w.a_at, w.a_at)], key=segment_of) if segs else []
+            parts = []
+            for i, own in itertools.groupby(said, key=segment_of):
+                own = list(own)
+                parts.append((segs[i].speaker, "  ⚠️ uncertain" if segs[i].flagged else "",
+                              own[0].start if parts else w.start, _join_words(own)))
             parts = parts or [("A", "", w.start, w.a)]
         else:
             # B is the quieter recording, and a quiet recording invents fluent
@@ -2254,7 +2284,7 @@ def merge_second(pipe: Pipeline, b_words: list[Word], b_name: str, out: OutDir,
         except LlmError as e:
             failed = e
     out.write("transcript_merged.md",
-              render_merged(windows, pipe.segments, a_name, b_name))
+              render_merged(windows, pipe.segments, a_name, b_name, pipe.words))
     out.write("disagreements.md",
               render_disagreements(windows, sync, a_name, b_name))
     out.write("merge.json", json.dumps(
@@ -2659,6 +2689,11 @@ def _run(args, until_done: contextlib.ExitStack):
     if not args.from_json and not Path(args.file).is_file():
         sys.exit(f"error: audio file not found: {args.file}")
 
+    out_dir = Path(args.out_dir)
+    known_dir = out_dir.is_dir()
+    if known_dir:                      # before this run reads or asks anything
+        until_done.enter_context(alone_in(out_dir))
+
     # What can be wrong is looked at now, not after an hour of audio work.
     if not args.from_json or second_audio:
         need("ffmpeg")
@@ -2697,15 +2732,15 @@ def _run(args, until_done: contextlib.ExitStack):
                          + (" --no-judge" if second else "")
                          + (" --keep-speakers." if saved else
                             ", and no participants in the config."))
-    out_dir = Path(args.out_dir)
     for p in (None if saved else Path(args.file), second):
         if p and any((out_dir / n).exists() and p.samefile(out_dir / n)
                      for n in (*WORKING_AUDIO, "pipeline.json")):
             sys.exit(f"error: {p} is a file of an earlier run in the folder this "
                      f"run writes to, and would be written over while it is needed. "
                      f"Name another folder with --out-dir.")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    until_done.enter_context(alone_in(out_dir))
+    if not known_dir:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        until_done.enter_context(alone_in(out_dir))
     out = OutDir(out_dir, [p for p in map(Path, filter(None, (
         args.from_json, None if saved else args.file, args.second, args.transcript)))
         if p.exists()])
