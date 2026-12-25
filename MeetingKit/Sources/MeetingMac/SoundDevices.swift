@@ -154,7 +154,8 @@ private func openTap(withThisApp: Bool, io: DispatchQueue, hear: @escaping (Soun
         }
         var watches = [
             PropertyWatch(HAL.system, kAudioHardwarePropertyDefaultOutputDevice, on: control) {
-                if loudspeaker() != output { changed(.another) }
+                // The tap takes the rate of the loudspeaker, and this may be told before the new rate is.
+                if !isAsItWas() { changed(.newRate) } else if loudspeaker() != output { changed(.another) }
             },
             PropertyWatch(HAL.system, kAudioHardwarePropertyServiceRestarted, on: control) { changed(.another) },
             PropertyWatch(HAL.system, kAudioHardwarePropertyProcessObjectList, on: control) { leaveThisAppOut() },
