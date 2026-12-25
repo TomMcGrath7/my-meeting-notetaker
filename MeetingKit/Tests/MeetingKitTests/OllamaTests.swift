@@ -180,20 +180,20 @@ func sentence(_ call: () async throws -> Any) async -> String {
     @Test(arguments: [
         ("localhost", "http://localhost:11434"), ("0.0.0.0:1234", "http://0.0.0.0:1234"), ("http://mac.local:11434/", "http://mac.local:11434"),
         ("http://127.0.0.1:11434/v1", "http://127.0.0.1:11434"), ("[::1]:11434", "http://[::1]:11434"), (" http://box ", "http://box:80"),
-        (":1234", "http://127.0.0.1:1234"),
+        (":1234", "http://127.0.0.1:1234"), ("::1", "http://[::1]:11434"), ("::", "http://[::]:11434"), ("fe80::1", "http://[fe80::1]:11434"),
     ])
     func addressesAreTakenAsPeopleWriteThem(text: String, address: String) throws {
         #expect(try OllamaServer(text).address == address)
     }
 
     /// What leaves this machine is said, so a name must not pass for this machine by looking like it.
-    @Test(arguments: [("localhost", true), (":1234", true), ("127.0.0.1", true), ("127.0.1.1:80", true), ("[::1]:11434", true), ("0.0.0.0", true), ("http://mac.local:11434", false),
+    @Test(arguments: [("localhost", true), (":1234", true), ("127.0.0.1", true), ("127.0.1.1:80", true), ("[::1]:11434", true), ("::1", true), ("fe80::1", false), ("0.0.0.0", true), ("http://mac.local:11434", false),
                       ("192.168.1.5", false), ("127.example.com", false), ("localhost.example.com", false)])
     func anotherComputerIsKnownAsOne(text: String, isHere: Bool) throws {
         #expect(try OllamaServer(text).isThisMachine == isHere)
     }
 
-    @Test(arguments: ["", "https://ollama.com", "http://tom:secret@127.0.0.1", "ftp://x", "http://"])
+    @Test(arguments: ["", "https://ollama.com", "http://tom:secret@127.0.0.1", "tom:secret@127.0.0.1:11434", "ftp://x", "http://", "http://evil%1b%5b2J.invalid:11434", "http://a%0d%0aX-Y.invalid"])
     func otherAddressesAreRefused(text: String) {
         #expect { try OllamaServer(text) } throws: { !"\($0)".contains("secret") }
     }
@@ -207,7 +207,7 @@ func sentence(_ call: () async throws -> Any) async -> String {
         }
         #expect(reply == HTTPReply(status: 200, body: Data("ab\r\nc!d".utf8)))
         for bad in ["HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
-                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7fffffffffffffff\r\n"] {
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7fffffffffffffff\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcdXX0\r\n\r\n"] {
             #expect(throws: HTTPFailure.self) { var r = HTTPReplyReader(); _ = try r.add(Array(bad.utf8)) }
         }
     }

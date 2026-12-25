@@ -69,13 +69,18 @@ public struct OllamaServer: Sendable, Equatable {
     private let http: PlainHTTP
     private let path: String
 
-    /// Takes what people write: `localhost`, `:11434`, `127.0.0.1:11434`, `http://mac.local:11434/`, also with `/v1`.
+    /// Takes what people write: `localhost`, `:11434`, `127.0.0.1:11434`, `::1`, `http://mac.local:11434/`, also with `/v1`.
     public init(_ text: String = "127.0.0.1:11434") throws {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasScheme = text.contains("://")
         // Ollama itself takes an address that is only a port.
         let isPort = text.hasPrefix(":") && !text.hasPrefix("::")
-        guard let parts = URLComponents(string: hasScheme ? text : "http://\(isPort ? "127.0.0.1" : "")\(text)"), let host = parts.host, !host.isEmpty else {
+        // An address like ::1 needs brackets in a URL. Nothing else has two colons and only these characters.
+        let isIPv6 = text.filter { $0 == ":" }.count > 1 && text.allSatisfy { $0.isHexDigit || ":.".contains($0) }
+        let url = hasScheme ? text : isPort ? "http://127.0.0.1\(text)" : isIPv6 ? "http://[\(text)]" : "http://\(text)"
+        // A URL can hide control characters as %1b, and this name goes into the request and onto the screen.
+        guard let parts = URLComponents(string: url), let host = parts.host, !host.isEmpty,
+              !host.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else {
             throw OllamaError.badAddress("\"\(text)\" is not an address of an Ollama server. It should look like http://127.0.0.1:11434.")
         }
         // Said without repeating the address: it may hold a password.

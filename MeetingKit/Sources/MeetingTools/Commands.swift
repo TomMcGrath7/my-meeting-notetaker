@@ -212,7 +212,7 @@ struct Command {
         }
         let window = try typed.number("window", 2048...1_048_576) ?? 32_768
         let server = try typed.values["server"].map { try OllamaServer($0) } ?? OllamaServer.fromEnvironment(environment)
-        if !server.isThisMachine { console.err("The transcript goes to \(server.address), over a connection that is not encrypted.\n") }
+        if !server.isThisMachine { console.err("The transcript goes to \(SafeText.line(server.address)), over a connection that is not encrypted.\n") }
         let model = try await OllamaModel.open(name, on: server, contextLimit: window)
         let console = console
         let text = try await Summariser(model: model, language: typed.values["language"]).summarise(m.id, in: store) { console.err(SafeText.line($0) + "\n") }

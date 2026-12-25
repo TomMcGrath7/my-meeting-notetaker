@@ -70,6 +70,11 @@ final class FakeServer: @unchecked Sendable {  // Everything that changes is tou
     }
 
     private func serve(_ fd: Int32) {
+        #if canImport(Darwin)
+        // Linux has a flag for this in `send`. Without it, a client that hangs up ends the whole test run.
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        #endif
         var all = Data(), buffer = [UInt8](repeating: 0, count: 65_536), request: Request?
         while request == nil {
             let n = recv(fd, &buffer, buffer.count, 0)
