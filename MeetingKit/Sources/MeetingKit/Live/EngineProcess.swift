@@ -141,6 +141,9 @@ public actor EngineProcess: LiveTranscriber {
         if !finishing {
             finishing = true
             if child == nil { close(); return }
+            // The call was over before the model was there: nobody waits for that. An engine that comes back
+            // after a crash gets its time: sound is waiting for it.
+            if loaded != nil { child?.kill() }
             pump()
             timers.append(Task { [weak self, time, limits] in
                 if (try? await time.sleep(limits.finish)) != nil { await self?.outOfTime() }

@@ -39,6 +39,8 @@ public actor RecordingSession {
     private var liveIn: AsyncStream<AudioBlock>.Continuation?
     private var livePump: Task<Void, Never>?
     private var liveEvents: Task<Void, Never>?
+    /// The recording ended while the model was still being loaded.
+    private var endedUnready = false
     /// Seconds of sound per channel that were given to the engine and that it has not accepted yet.
     private var waiting: [AudioChannel: Double] = [:]
     private var tooFarBehind: Set<AudioChannel> = []
@@ -257,17 +259,20 @@ public actor RecordingSession {
         liveEvents = Task {
             for await event in engine.events { heard(event) }
             // The end of the events is also what a stop looks like.
-            if stopAsked, state.live == .listening { return }
+            guard !stopAsked else { return }
             let why = "The speech engine stopped."
             liveFailed(why)
             // An engine that only falls silent cannot say any more what it has missed.
-            if !stopAsked { unheard.takeMissed(why).forEach(add) }
+            unheard.takeMissed(why).forEach(add)
         }
         livePump = Task {
-            do { try await engine.prepare() } catch {
-                let why = Self.sentence(error.localizedDescription)
-                liveFailed(why)
-                for await block in blocks { miss(block, why) }
+            var problem: String?
+            do { try await engine.prepare() } catch { problem = Self.sentence(error.localizedDescription) }
+            guard !endedUnready else { return }
+            if let problem {
+                liveFailed(problem)
+                // All that waited in `blocks` is one hole, and it is noted before any newer sound is.
+                unheard.takeMissed(problem).forEach(add)
                 return
             }
             liveReady(engine.name)
@@ -519,11 +524,17 @@ public actor RecordingSession {
         guard let engine = transcriber, let livePump, let liveEvents else { return }
         liveIn?.finish()
         let done = await time.finishes(within: options.engineLimit) {
-            await livePump.value
+            if isReady { await livePump.value }
             await engine.finish()
             if let why = await engine.failure { await self.liveFailed(why) }
             await liveEvents.value
         }
+        if state.live == .loading {
+            // The sound is safe, and nobody waits for a model whose call is over.
+            endedUnready = true
+            unheard.takeMissed("the speech engine was not ready when the call ended").forEach(add)
+        }
+        let isReady = !endedUnready
         guard !done else { return }
         livePump.cancel()
         liveEvents.cancel()

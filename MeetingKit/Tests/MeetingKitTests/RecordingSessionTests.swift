@@ -130,12 +130,35 @@ import Glibc
         r.engine.prepareError = EngineProblem("The model is not downloaded: run this.")
         let m = try await r.session.start()
         try await r.play(0..<30)
-        #expect(await r.session.state.live == .failed("The model is not downloaded: run this."))
+        try await eventually("a window that says so") { await r.session.state.live == .failed("The model is not downloaded: run this.") }
         let done = try #require(await r.session.stop())
         #expect(try r.seconds(m.id, .me) == 30)
         #expect(done.problems.contains { $0.contains("There is no live transcript") && $0.contains("run this.") && !$0.contains("..") })
         #expect(done.madeBy["live"] == nil)
         #expect(try r.store.transcript(m.id).map(\.end) == [30, 30])
+    }
+
+    /// What waited for the model is one hole, together with what is said afterwards, and nothing is told twice.
+    @Test func anEngineThatFailsToLoadAfterAWhileLeavesOneHole() async throws {
+        let r = Rig()
+        let (loading, loaded) = AsyncStream<Void>.makeStream()
+        r.engine.loading = loading
+        r.engine.prepareError = EngineProblem("The model is damaged.")
+        r.engine.hangsInFinish = true
+        let m = try await r.session.start()
+        try await r.play(0..<5)
+        #expect(await r.session.state.live == .loading)
+        // The failure comes while sound goes on, so it may meet the new sound in any order.
+        loaded.finish()
+        try await r.play(5..<30)
+        try await eventually("the failure") { await r.session.state.live == .failed("The model is damaged.") }
+        let stop = Task { await r.session.stop() }
+        try await eventually("the end of the sound") { try WAVReader(r.store.files(m.id).audio(.them)).samples == 30 * rate }
+        try await eventually("the end of patience") { r.clock.advance(5); return await r.session.state.phase == .stopped }
+        _ = await stop.value
+        let holes = try r.store.transcript(m.id)
+        #expect(holes.map(\.start) == [0, 0] && holes.map(\.end) == [30, 30])
+        #expect(holes.allSatisfy { $0.missing == "The model is damaged." })
     }
 
     /// An engine that is gone without a word: what it was given is a hole, and what comes after as well.
@@ -153,6 +176,23 @@ import Glibc
             #expect(holes.allSatisfy { $0.missing != nil })
             #expect(holes.reduce(0) { $0 + $1.end - $1.start } == 8)
         }
+    }
+
+    /// No time passes on the clock here: whoever waits for the model waits for ever.
+    @Test func aStopDoesNotWaitForAModelThatIsStillLoading() async throws {
+        let r = Rig()
+        r.engine.loadGate = (r.clock, 10_000)
+        let m = try await r.session.start()
+        try await r.play(0..<5)
+        let stop = Task { await r.session.stop() }
+        try await eventually("the end", within: 20) { await r.session.state.phase == .stopped }
+        let done = try #require(await stop.value)
+        let holes = try r.store.transcript(m.id)
+        #expect(holes.map(\.start) == [0, 0] && holes.map(\.end) == [5, 5])
+        #expect(holes.allSatisfy { $0.missing == "the speech engine was not ready when the call ended" })
+        // Nothing broke: the call was only shorter than the loading.
+        #expect(done.state == .recorded && done.problems.count == 1)
+        #expect(done.problems.first?.contains("has holes") == true)
     }
 
     @Test func aModelThatIsReadyAfterTheCallChangesNothing() async throws {
