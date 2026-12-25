@@ -1589,6 +1589,34 @@ class TestTranslate(unittest.TestCase):
         "pl": "Porozmawiamy o tym w przyszlym tygodniu z calym zespolem.",
     }
 
+    # Full of words that English has too ("over", "her", "for", "at", "has"). Most
+    # of these once passed for English and stayed untranslated without a word.
+    LOOKS_ENGLISH = (
+        "We gaan volgende week met hem praten over Berlin.",
+        "Dus we starten in mei met de pilot over Azure.",
+        "We zien elkaar over een maand weer in Utrecht.",
+        "Has hablado con Marina?",
+        "Was hat er her gebracht?",
+        "Haben Sie Zeit, Herr Schmidt?",
+        "Kan vi tale om det for at have en plan?",
+        "Vi har to uger over for Marina.",
+        "So the client said the deadline is Friday. Hij komt morgen terug. "
+        "And then we can start on the next thing.",
+        "Yeah I think so, let me check. Vamos a ver. We should do that by Friday.",
+        "Yeah I think so and hij komt morgen terug and then we can start on the thing.",
+        "Tiene mucho know-how.",
+        "Thank you, tot morgen.",
+        "Puedo mandar the informe temprano",
+    )
+
+    def test_a_neighbouring_language_is_not_taken_for_english(self):
+        for line in (*self.FOREIGN.values(), *self.LOOKS_ENGLISH):
+            self.assertIs(N._plainly_english(line), False, line)
+        for line, want in (("The trip to San José was more expensive than expected.", True),
+                           ("Marina is joining in a minute. That's fine.", True),
+                           ("Mhm.", None), ("Marina.", None), ("", None)):
+            self.assertIs(N._plainly_english(line), want, line)
+
     def test_an_english_meeting_is_not_sent_at_all(self):
         segs = [N.Segment("Tom", i, i + 1, " ".join(line.split()))
                 for i, line in enumerate(self.ENGLISH * 45)]
@@ -1600,7 +1628,8 @@ class TestTranslate(unittest.TestCase):
     def test_one_foreign_turn_in_an_english_meeting_is_still_sent(self):
         for lang, line in {**self.FOREIGN, "short": "Muy bien, gracias.",
                            "mixed": "We can do that, pero no hasta que el cliente pague, "
-                                    "and then we send the invoice."}.items():
+                                    "and then we send the invoice.",
+                           **dict(enumerate(self.LOOKS_ENGLISH))}.items():
             segs = [N.Segment("Tom", i, i + 1, " ".join(t.split()))
                     for i, t in enumerate(self.ENGLISH * 40)]
             segs.append(N.Segment("Ana", 9999, 10000, line))
@@ -1618,6 +1647,30 @@ class TestTranslate(unittest.TestCase):
             self.assertEqual(got[-1], "ENGLISH")
             self.assertEqual(got[0], segs[0].text)
             self.assertIn("not sent", out.getvalue())
+            self.assertNotIn("budget", sent[0])           # and only what is not English
+
+    def test_a_word_that_says_nothing_goes_with_its_neighbours(self):
+        segs = [N.Segment("Tom", 0, 1, "What did they say about the budget?"),
+                N.Segment("Ana", 1, 2, "Mhm."),
+                N.Segment("Tom", 2, 3, "Muy bien, lo hablamos el lunes."),
+                N.Segment("Ana", 3, 4, "Vale.")]
+        with mock.patch.object(N, "llm", side_effect=self._numbered(str.upper)) as llm, \
+                contextlib.redirect_stdout(io.StringIO()):
+            got = N.translate_segments(segs, **self.KW)
+        self.assertEqual(got, [segs[0].text, "Mhm.", segs[2].text.upper(), "VALE."])
+        self.assertEqual(llm.call_count, 1)
+
+    def test_lines_the_model_copies_were_english_already(self):
+        # The prompt asks for that, and a doubtful line may well be English.
+        with mock.patch.object(N, "llm", side_effect=self._numbered(lambda t: t)):
+            self.assertIsNone(N.translate_segments(
+                [N.Segment("Tom", 0, 1, "Fingers crossed.")], **self.KW))
+
+    def test_a_line_that_comes_back_empty_is_missing(self):
+        with mock.patch.object(N, "llm", return_value="[0] Hi, how are you?\n[1]"), \
+                redirect_stderr(io.StringIO()):
+            got = N.translate_segments(self.SEGS, **self.KW)
+        self.assertEqual(got[1], "[untranslated] Bien. Me voy a Sydney.")
 
     def test_a_failure_without_any_translation_writes_no_file(self):
         segs = [N.Segment("Tom", i, i + 1, " ".join(t.split()))

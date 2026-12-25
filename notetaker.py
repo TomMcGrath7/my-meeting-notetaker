@@ -1589,117 +1589,158 @@ def _split_turn(text: str, limit: int = TRANSLATE_PIECE_WORDS) -> list[str]:
         pieces.append(" ".join(cur))
     return pieces or [""]
 
-# Words that English speech is full of and its neighbours do not have; words
-# they share, which say nothing by themselves; and words only the others have.
-_ENGLISH = frozenset("""the and to you that it this for with have are be not they what
-    there but if can just like my from would about when your which then them how their our
-    been were because think know really going get got one some who where could should here
-    yeah yes it's that's don't i'm we're you're i i'll we'll i've we've let's very well now
-    than more did has see need make makes good right thanks thank please something anything
-    people work these those much any after before let look say said mean kind lot actually
-    maybe sure great she his her him its up out by at all us being went does didn't doesn't
-    can't isn't there's what's he's they're give take two other into only back first last
-    next new time things thing way still already every each nothing everything never always
-    again around under until while both through down over there yet same such""".split())
-_SHARED = frozenset("""a an in is was we so of he had no me on or as do also will want
-    over""".split())
-_NOT_ENGLISH = frozenset("""que el la los las una por para pero como muy porque hola gracias
-    bueno buenas claro entonces todo nada eso esto y es lo de het een niet dat maar wat ook
-    wel nee ja zijn voor nog je en ik ich und ist nicht das ein eine mit auf aber wir der dem
-    danke genau nein vous nous dans mais oui une avec pas merci che il sono anche ciao grazie
-    uma isso com na""".split())
-_LETTERS = re.compile(r"[^\W\d_]+(?:'[^\W\d_]+)*")
+# Words that prove English, words that prove nothing, and words that prove another
+# language. The first list is only for what is never said in Dutch, German, Danish,
+# Spanish and the like: "over", "her", "have", "for" and "has" are words there too,
+# and "team" and "meeting" are borrowed everywhere.
+_ENGLISH = frozenset("""the and that this with they what there if from would about when your
+    which then them their our were because think really get got who where should could it's
+    that's what's here's there's let's o'clock than did these those much any before said say mean
+    actually maybe she him his its us being went does makes two other into things thing
+    already every each nothing everything something anything never always again around until
+    both through yet you are why might must without own enough few many though too yours wrong
+    everybody everyone somebody someone nobody anybody seems looks tell told ask asked""".split())
+_SHARED = frozenset("""a all also am an as at back be been but by can do down first for go good
+    great had has have he her here hi how i in is it just kind know last like look lot make me
+    more men my need needs new next no not now of off on one only or out over people please put
+    right same see so some still such sure take thank thanks time to under up very want was way
+    we well will work yeah yes okay ok oh uh hmm mhm yep give keep find most since while
+    able bit budget call client cost customer day days deal email end feature fine friday half
+    hour idea issue little long meeting minute minutes monday money month months morning nice
+    number old open part per perfect plan point price problem project question quick quite ready
+    real report send start started stuff system talk team test three four five six ten hundred
+    thousand thursday today tomorrow tuesday wait wednesday week weeks year years yesterday
+    exactly absolutely agreed better best bad big small change check hear help hello hope job
+    left love move pay run screen sense show side sorry stay stop thought try used use
+    course""".split())
+_NOT_ENGLISH = frozenset("""que el la los las una por para pero como muy porque gracias bien
+    bueno claro nada eso esto y es lo se hay vamos con hasta luego de het een niet dat maar wat
+    ook wel nee ja zijn voor nog je en ik van naar bij hij zij wij goed dus klopt tot morgen
+    ich und ist nicht das ein eine mit auf aber wir der dem den die danke genau nein noch wenn
+    zu gut bis vous nous dans mais oui les des est avec pas merci le che il sono anche grazie
+    non di uma isso com na jeg og det ikke er som til af jag och att vi""".split())
+_WORD = re.compile(r"[^\W\d_]+(?:['-][^\W\d_]+)*")
+_CONTRACTED = re.compile(r"[a-z]+'(?:t|m|re|ve|ll|d)")
+
+def _english_sentence(sentence: str) -> bool | None:
+    """True when a word that proves English is in it and at least half of the
+    words are known; None when nothing speaks for or against it; else False."""
+    said = _WORD.findall(sentence)
+    ours = shared = other = names = 0
+    for i, word in enumerate(said):
+        low = word.lower()
+        if low in _ENGLISH or _CONTRACTED.fullmatch(low):
+            ours += 1
+        elif low in _SHARED or low.endswith(("ing", "'s")):
+            shared += 1
+        elif i and word[0].isupper():
+            names += 1                         # which say nothing: San José
+        elif low in _NOT_ENGLISH or not low.isascii() or "'" in low:
+            return False
+        elif word[0].isupper() and len(said) > 2:
+            names += 1                         # the first word may be one too
+        else:
+            other += 1
+    if ours:
+        return other <= ours + shared
+    # More capitals than words we know is German, not a list of names.
+    return None if len(said) < 2 or not other and names <= shared else False
 
 def _plainly_english(text: str) -> bool | None:
     """Whether a piece of transcript needs no translator: True or False, or
-    None when there is too little to say ("Mhm", a name). In doubt it says
-    False, which costs no more than asking the model."""
-    words = english = shared = foreign = 0
-    for sentence in re.split(r"[.!?]+", text.lower().replace("’", "'")):
-        said = _LETTERS.findall(sentence)
-        own = sum(w in _ENGLISH for w in said)
-        both = sum(w in _SHARED or w.endswith("ing") for w in said)
-        if len(said) > 5 and not own and both <= len(said) / 2:
-            return False                 # a whole sentence without one of ours
-        words, english, shared = words + len(said), english + own, shared + both
-        foreign += sum(w in _NOT_ENGLISH or not w.isascii() for w in said)
-    if foreign > (1 if words > 8 else 0):      # one may be a name: San José
-        return False
-    if not english and (words <= 2 or shared > words / 2):
-        return None
-    return english > 0 and english + shared >= 0.25 * words
+    None when there is too little to say ("Mhm", a name). Every sentence is
+    looked at by itself, so one Dutch sentence among English ones is not lost
+    in them. In doubt it says False, which only means that the model is asked."""
+    found = {_english_sentence(s)
+             for s in re.split(r"[.!?]+", text.replace("’", "'"))}
+    return False if False in found else True if True in found else None
 
-def translate_segments(segs: list[Segment], **llm_kw) -> list[str] | None:
+def _numbered_lines(answer: str, batch: list[int]) -> dict[int, str]:
+    """The "[n] text" lines of a translator's answer, for the n that were asked."""
+    got: dict[int, str] = {}
+    last = None
+    for line in answer.splitlines():
+        m = _NUMBERED.match(line)
+        if m:
+            # a number that is not in this batch is the model's invention,
+            # not a wrapped line of the one before it
+            last = int(m.group(1)) if int(m.group(1)) in batch else None
+            if last is not None:
+                got[last] = m.group(2).strip()
+        elif last is not None and line.strip():
+            got[last] = f"{got[last]} {line.strip()}".strip()     # a wrapped line
+    return {k: text for k, text in got.items() if text}
+
+def translate_segments(segs: list[Segment], done: dict[str, str] | None = None,
+                       **llm_kw) -> list[str] | None:
     """English text for each segment, or None when the transcript is already
-    English. Each batch is asked on its own: a memo that opens in English and
-    turns to Spanish must still be translated, so one English batch keeps its
-    own lines as they are and only an all-English answer skips the file.
-    A batch that is plainly English is not sent to the model at all.
+    English. What is plainly English is not sent to the model. The rest goes in
+    batches, each asked on its own: a memo that opens in English and turns to
+    Spanish must still be translated, so one English batch keeps its own lines
+    as they are and only an all-English answer skips the file.
+
+    `done` maps a piece of the transcript to its English. What a run before this
+    one left in it is not asked again, and every answer is added to it.
 
     When a batch fails, the error carries the text so far as `partial`, with
     the missing lines marked. After one bad answer the next batch is still
     asked for; when the backend itself fails, no more are."""
+    done = {} if done is None else done
     pieces: list[tuple[int, str]] = [(i, p) for i, s in enumerate(segs)
                                      for p in _split_turn(s.text)]
-    batches: list[list[int]] = [[]]
+    guesses = [_plainly_english(text) for _, text in pieces]
+    near = next((g for g in guesses if g is not None), None)
+    asked: list[int] = []
+    batches: list[list[int]] = []
     count = 0
     for k, (_, text) in enumerate(pieces):
+        near = near if guesses[k] is None else guesses[k]    # "Mhm" goes with its neighbour
+        if near or not text:
+            continue
+        asked.append(k)
+        if text in done:
+            continue
         n = len(text.split())
-        if batches[-1] and count + n > TRANSLATE_BATCH_WORDS:
+        if not batches or count + n > TRANSLATE_BATCH_WORDS:
             batches.append([])
             count = 0
         batches[-1].append(k)
         count += n
-    english: dict[int, str] = {}
-    english_batches = 0
-    answered = skipped = 0
+    if batches and len(asked) < len(pieces):
+        print(f"  {len(pieces) - len(asked)} of {len(pieces)} lines are plainly English "
+              f"and are not sent")
     failed: LlmError | None = None
     for batch in batches:
-        guesses = [_plainly_english(pieces[k][1]) for k in batch]
-        if False not in guesses and True in guesses:
-            skipped += 1
-            english_batches += 1
-            english.update((k, pieces[k][1]) for k in batch)
-            continue
         user = "\n".join(f"[{k}] {pieces[k][1]}" for k in batch)
         try:
             out = llm([{"role": "user", "content": user}], TRANSLATE_SYSTEM,
                       max_tokens=8000, **llm_kw)
+            if out.strip().strip("`*.\"' ").upper() == ALREADY_ENGLISH:
+                got = {k: pieces[k][1] for k in batch}
+            else:
+                got = _numbered_lines(out, batch)
+            if not got:
+                raise LlmAnswerError(f"the answer has no translated line in it. It "
+                                     f"begins: {out.strip()[:200]!r}")
         except LlmError as e:
             failed = e
             if isinstance(e, LlmAnswerError):
                 continue
             break
-        answered += 1
-        if out.strip().strip("`*.\"' ").upper() == ALREADY_ENGLISH:
-            english_batches += 1
-            english.update((k, pieces[k][1]) for k in batch)
-            continue
-        last = None
-        for line in out.splitlines():
-            m = _NUMBERED.match(line)
-            if m:
-                # a number that is not in this batch is the model's invention,
-                # not a wrapped line of the one before it
-                last = int(m.group(1)) if int(m.group(1)) in batch else None
-                if last is not None:
-                    english[last] = m.group(2).strip()
-            elif last is not None and line.strip():
-                english[last] += " " + line.strip()   # a wrapped line
-    if english_batches == len(batches):
-        return None
-    if skipped:
-        print(f"  {skipped} of {len(batches)} parts are plainly English and were not sent")
-    if failed and not answered:
+        done.update((pieces[k][1], text) for k, text in got.items())
+    english = {k: done[pieces[k][1]] for k in asked if pieces[k][1] in done}
+    if failed and not english:
         raise failed
-    missing = [k for k in range(len(pieces)) if k not in english]
+    if not failed and all(english.get(k) == pieces[k][1] for k in asked):
+        return None                      # a line that is English is copied unchanged
+    missing = set(asked) - set(english)
     if missing:
         print(f"warning: {len(missing)} of {len(pieces)} transcript lines came back "
               f"untranslated; they are shown in the original language.",
               file=sys.stderr)
     out_texts = [""] * len(segs)
     for k, (i, text) in enumerate(pieces):
-        part = english.get(k, f"{UNTRANSLATED} {text}")
+        part = f"{UNTRANSLATED} {text}" if k in missing else english.get(k, text)
         out_texts[i] = f"{out_texts[i]} {part}".strip()
     if failed:
         failed.partial = out_texts
