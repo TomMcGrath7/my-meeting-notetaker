@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 import MeetingKit
 #if canImport(Glibc)
@@ -12,7 +13,7 @@ public struct Console: Sendable {
     public var err: @Sendable (String) -> Void
     /// Whether `out` is a terminal, so that matches may be shown in bold.
     public var isTerminal: Bool
-    /// Like `out`, but false when it could not be written or nobody takes it, and the program goes on.
+    /// Like `out`, but false when it could not be written, and the program goes on.
     var tryOut: @Sendable (String) -> Bool
     public init(out: @escaping @Sendable (String) -> Void, err: @escaping @Sendable (String) -> Void, isTerminal: Bool = false) {
         self.out = out
@@ -29,26 +30,26 @@ public struct Console: Sendable {
                 _ = put("meetings: the output could not be written: \(String(cString: strerror(errno))).\n", 2)
                 exit(1)
             }
-        }, err: { _ = put($0, 2, patience: 5000) }, isTerminal: isatty(1) == 1)
-        console.tryOut = { put($0, 1, patience: 5000) }
+        }, err: { _ = put($0, 2) }, isTerminal: isatty(1) == 1)
+        console.tryOut = { put($0, 1) }
         return console
     }
 
-    /// With `patience`, in milliseconds, it gives up on a reader who has stopped reading (`| less`, and nobody turns
-    /// the page). Without, it waits.
-    static func put(_ text: String, _ file: Int32, patience: Int32? = nil) -> Bool {
+    /// The same for a command that must not wait: a reader who has stopped reading (`| less`, and nobody turns the
+    /// page) holds up nothing then. `finish` gives what is still on its way a moment.
+    func inBackground() -> (console: Console, finish: @Sendable () -> Void) {
+        let write = tryOut, tell = err
+        let lines = Backlog(write), said = Backlog { tell($0); return true }
+        var console = self
+        console.tryOut = { lines.add($0) }
+        console.err = { _ = said.add($0) }
+        return (console, { lines.finish(); said.finish() })
+    }
+
+    private static func put(_ text: String, _ file: Int32) -> Bool {
         var rest = Array(text.utf8)[...]
         while !rest.isEmpty {
-            var piece = rest
-            if let patience {
-                var p = pollfd(fd: file, events: Int16(POLLOUT), revents: 0)
-                let ready = poll(&p, 1, patience)
-                if ready == 0 { return false }
-                if ready < 0, errno == EINTR { continue }
-                // A pipe that is ready takes this much at once, on every system.
-                piece = rest.prefix(512)
-            }
-            let n = piece.withUnsafeBytes { write(file, $0.baseAddress, $0.count) }
+            let n = rest.withUnsafeBytes { write(file, $0.baseAddress, $0.count) }
             if n >= 0 { rest = rest.dropFirst(n); continue }
             if errno == EAGAIN {
                 // The other end made the pipe non-blocking and is slow.
@@ -57,6 +58,42 @@ public struct Console: Sendable {
             } else if errno != EINTR { return false }
         }
         return true
+    }
+}
+
+/// Texts that are written one after the other on a thread of their own.
+///
+/// `@unchecked Sendable`: `waiting` and `works` are only touched under the lock of `change`.
+final class Backlog: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "meetings.output")
+    private let change = NSCondition()
+    private let write: @Sendable (String) -> Bool
+    private var waiting = 0
+    private var works = true
+
+    init(_ write: @escaping @Sendable (String) -> Bool) { self.write = write }
+
+    /// False from the moment that a text could not be written, or that a thousand of them wait for a reader.
+    func add(_ text: String) -> Bool {
+        change.lock(); defer { change.unlock() }
+        works = works && waiting < 1000
+        guard works else { return false }
+        waiting += 1
+        queue.async { [self] in
+            let isWritten = write(text)
+            change.lock(); defer { change.unlock() }
+            waiting -= 1
+            if !isWritten { works = false }
+            change.broadcast()
+        }
+        return true
+    }
+
+    /// Returns when everything is written, and after two seconds at the latest.
+    func finish() {
+        let until = Date() + 2
+        change.lock(); defer { change.unlock() }
+        while waiting > 0, change.wait(until: until) {}
     }
 }
 
