@@ -71,6 +71,12 @@ struct Clockwork: Sendable {
         return "\(pad(c.year, 4))-\(pad(c.month))-\(pad(c.day)) \(pad(c.hour)):\(pad(c.minute))"
     }
 
+    /// `14:00:07`
+    func second(_ date: Date) -> String {
+        let c = calendar.dateComponents([.hour, .minute, .second], from: date)
+        return [c.hour, c.minute, c.second].map { ($0 ?? 0) < 10 ? "0\($0 ?? 0)" : "\($0 ?? 0)" }.joined(separator: ":")
+    }
+
     /// `today`, `yesterday`, `2026-12-24`, `2026-12-24 14:00` or a full ISO time. A day on its own means its
     /// beginning, and as the end of a period the whole day.
     func moment(_ text: String, isEnd: Bool = false) throws -> Date {

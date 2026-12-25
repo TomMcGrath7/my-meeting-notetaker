@@ -369,7 +369,8 @@ public actor Director {
         job = (id, Task {
             do {
                 let failures = try await after.run(id) { step, says in Task { await self.progressed(id, step, says) } }
-                done(id, failures, await after.deleteOldSound(now: now))
+                let notDeleted = await after.deleteOldSound(now: now)
+                done(id, failures, notDeleted)
             } catch {
                 // Broken off for a call, or for the end of the program: its turn comes again.
                 done(id, nil, [])

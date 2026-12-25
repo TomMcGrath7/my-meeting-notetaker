@@ -7,8 +7,11 @@ struct Command {
     let library: Library
     let console: Console
     let environment: [String: String]
+    let settings: MeetingSettings
+    /// Nil where there is no Mac.
+    let devices: Devices?
 
-    private var store: MeetingStore { library.store }
+    var store: MeetingStore { library.store }
 
     func run(_ spec: CommandSpec) async throws -> Int32 {
         switch spec.name {
@@ -21,6 +24,8 @@ struct Command {
         case "follow": try await follow()
         case "path": try path()
         case "summarise": try await summarise()
+        case "record": return try await record()
+        case "watch": try await watch()
         case "doctor": return try await Doctor(library: library, environment: environment).report(typed.json, console)
         case "mcp":
             try nothingMore(0)
@@ -44,7 +49,7 @@ struct Command {
         return (try? e.encode(value)).map { String(decoding: $0, as: UTF8.self) } ?? "null"
     }
 
-    private func nothingMore(_ n: Int) throws {
+    func nothingMore(_ n: Int) throws {
         if typed.words.count > n { throw UsageProblem("\"\(typed.words[n])\" is one word too many. Put quotes around a name with spaces.") }
     }
 
@@ -58,7 +63,7 @@ struct Command {
         do { return try typed.values[name].map { try library.clock.moment($0, isEnd: isEnd) } } catch { throw UsageProblem("\(error)") }
     }
 
-    private func warn(_ problems: [String]) { for p in problems { console.err("note: \(SafeText.line(p))\n") } }
+    func warn(_ problems: [String]) { for p in problems { console.err("note: \(SafeText.line(p))\n") } }
 
     // MARK: reading
 
@@ -207,15 +212,16 @@ struct Command {
     private func summarise() async throws {
         let m = try meeting()
         try nothingMore(1)
-        guard let name = typed.values["model"] else {
+        guard let name = typed.values["model"] ?? settings.summaryModel else {
             throw UsageProblem("Name a model with --model. `ollama list` shows the ones you have.")
         }
         let window = try typed.number("window", 2048...1_048_576) ?? 32_768
-        let server = try typed.values["server"].map { try OllamaServer($0) } ?? OllamaServer.fromEnvironment(environment)
+        let server = try (typed.values["server"] ?? settings.summaryServer).map { try OllamaServer($0) } ?? OllamaServer.fromEnvironment(environment)
         if !server.isThisMachine { console.err("The transcript goes to \(server.address), over a connection that is not encrypted.\n") }
         let model = try await OllamaModel.open(name, on: server, contextLimit: window)
         let console = console
-        let text = try await Summariser(model: model, language: typed.values["language"]).summarise(m.id, in: store) { console.err(SafeText.line($0) + "\n") }
+        let text = try await Summariser(model: model, language: typed.values["language"] ?? settings.summaryLanguage).summarise(m.id, in: store) { console.err(SafeText.line($0) + "\n") }
+        AfterCall.summaryWasMade(m.id, in: store)
         let file = try store.files(m.id).summary.path
         if typed.json { return print(["id": m.id.rawValue, "madeBy": model.name, "path": file, "summary": text]) }
         console.out(SafeText.text(text))

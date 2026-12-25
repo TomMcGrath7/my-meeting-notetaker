@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Built into the program itself on a Mac (see Package.swift). Without these sentences macOS never asks. -->
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>io.github.my-meeting-notetaker.meetings</string>
+    <key>CFBundleName</key>
+    <string>meetings</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Your side of a call is recorded and written down on this Mac.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>The other side of a call is recorded and written down on this Mac.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>You are asked about taking notes when a call in your calendar begins.</string>
+</dict>
+</plist>

@@ -90,10 +90,21 @@ struct CommandSpec: Sendable {
         CommandSpec(name: "follow", words: "[meeting]", about: "Print the lines of a running call as they come, until it ends"),
         CommandSpec(name: "path", words: "<meeting> [transcript|summary|notes|facts|audio]", about: "Where the files are"),
         CommandSpec(name: "summarise", words: "<meeting>", about: "Write the summary with a model of Ollama", options: [
-            ("model", "name", "Which model (`ollama list` shows the ones you have). There is no default"),
+            ("model", "name", "Which model, if not the one in settings.json (`ollama list` shows the ones you have)"),
             ("server", "address", "Where Ollama listens (OLLAMA_HOST, or 127.0.0.1:11434)"),
             ("language", "name", "Write in this language instead of that of the meeting"),
             ("window", "tokens", "Largest window to ask for (32768). More needs more memory, less means more parts"),
+        ]),
+        CommandSpec(name: "record", words: "", about: "Record a call or a meeting in a room, until Ctrl-C (needs a Mac)", options: [
+            ("title", "text", "What to call the meeting"),
+            ("minutes", "n", "End by itself after so many minutes"),
+            ("from", "me.wav,them.wav", "Play these files as if they were a call. Works without a Mac"),
+        ], details: """
+            The lines go to the output as they are finished, everything else to the error output. The live engine and the
+            model for the summary come from settings.json in the folder of the meetings.
+            """),
+        CommandSpec(name: "watch", words: "", about: "Tell what the app would see and ask right now, without recording (needs a Mac)", options: [
+            ("calendar", "file.ics", "Take the meetings from this file instead of the Mac's calendar"),
         ]),
         CommandSpec(name: "doctor", words: "", about: "Check what is there and what is missing"),
         CommandSpec(name: "mcp", words: "", about: "Serve the meetings to an agent: Model Context Protocol on stdin and stdout, read only"),
@@ -109,7 +120,7 @@ struct CommandSpec: Sendable {
     var help: String {
         var out = "\(about).\n\nUsage: meetings \(name)\(words.isEmpty ? "" : " \(words)")\((options.isEmpty ? "" : " [options]"))\n\nOptions:\n"
         for o in options + Self.everywhere { out += Self.row("--\(o.name) <\(o.value)>", o.about) }
-        if name != "mcp" { out += Self.row("--json", "Answer as JSON") }
+        if name != "mcp", name != "watch" { out += Self.row("--json", "Answer as JSON") }
         if words.contains("meeting") { out += "\n<meeting> is an id, a part of one that fits a single meeting, or \"last\".\n" }
         return out + (details.isEmpty ? "" : "\n\(details)\n")
     }
@@ -162,7 +173,7 @@ extension MeetingTools {
     /// The `meetings` command. Returns the exit code: 0 good, 1 not found or failed, 2 typed wrongly.
     public static func run(_ arguments: [String], environment: [String: String] = ProcessInfo.processInfo.environment,
                            console: Console = .standard, timeZone: TimeZone = .current,
-                           now: @escaping @Sendable () -> Date = { Date() }) async -> Int32 {
+                           now: @escaping @Sendable () -> Date = { Date() }, devices: Devices? = nil) async -> Int32 {
         do {
             let place = commandPlace(arguments)
             guard let place, let spec = CommandSpec.named(arguments[place]) else {
@@ -180,12 +191,16 @@ extension MeetingTools {
             }
             let typed = try Typed(Array(arguments[..<place] + arguments[(place + 1)...]), spec)
             if typed.help { console.out(spec.help); return 0 }
-            let root = typed.values["root"].map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true) }
-                ?? MeetingStore.defaultRoot(environment)
+            let named = typed.values["root"].map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true) }
+            let file = named.map { SettingsFile(in: $0) } ?? SettingsFile(environment)
+            let (settings, damage) = file.load()
+            if let damage { console.err("note: \(SafeText.line(damage))\n") }
+            let root = named ?? file.library(settings)
             let store = MeetingStore(root: root, timeZone: timeZone)
             let library = Library(store: store, index: SearchIndex(store: store, file: SearchIndex.defaultFile(for: store.root, environment)),
                                   clock: Clockwork(timeZone: timeZone, now: now))
-            return try await Command(typed: typed, library: library, console: console, environment: environment).run(spec)
+            return try await Command(typed: typed, library: library, console: console, environment: environment, settings: settings,
+                                     devices: devices).run(spec)
         } catch let problem as UsageProblem {
             console.err("meetings: \(SafeText.line(problem.description)) See `meetings help`.\n")
             return 2

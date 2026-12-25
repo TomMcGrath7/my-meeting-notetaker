@@ -23,6 +23,12 @@ public struct AfterCall: Sendable {
         self.model = model
     }
 
+    /// Takes back what an earlier attempt left in the meeting's `problems`, after somebody else has made the summary.
+    public static func summaryWasMade(_ id: MeetingID, in store: MeetingStore) {
+        guard (try? store.load(id))?.problems.contains(where: { $0.hasPrefix(noSummary) }) == true else { return }
+        _ = try? store.update(id) { meeting in meeting.problems.removeAll { $0.hasPrefix(noSummary) } }
+    }
+
     /// Returns what did not work, as sentences. Throws only when it was cancelled; the meeting is then as if the step
     /// that was cut off had never begun.
     public func run(_ id: MeetingID, progress: @escaping @Sendable (Step, String) -> Void = { _, _ in }) async throws -> [String] {

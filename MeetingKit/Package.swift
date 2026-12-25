@@ -15,6 +15,10 @@ let sqliteLink: [LinkerSetting] = [.unsafeFlags(["-l:libsqlite3.so.0"])]
 let sqliteLink: [LinkerSetting] = [.linkedLibrary("sqlite3")]
 #endif
 
+// A program without a bundle keeps its Info.plist inside itself. macOS reads the reasons for its permissions there.
+let plist = LinkerSetting.unsafeFlags(["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist",
+                                       "-Xlinker", "\(Context.packageDirectory)/Sources/meetings/Info.plist"], .when(platforms: [.macOS]))
+
 let package = Package(
     name: "MeetingKit",
     platforms: [.macOS("14.4")],
@@ -27,7 +31,8 @@ let package = Package(
         .target(name: "CSQLite", linkerSettings: sqliteLink),
         .target(name: "MeetingKit", dependencies: ["CSQLite"]),
         .target(name: "MeetingTools", dependencies: ["MeetingKit"]),
-        .executableTarget(name: "meetings", dependencies: ["MeetingTools"]),
+        .executableTarget(name: "meetings", dependencies: ["MeetingTools", "MeetingKit", "MeetingMac"], exclude: ["Info.plist"],
+                          linkerSettings: [plist]),
         // Swift 5 mode: Core Audio and AppKit callbacks predate strict concurrency.
         .target(name: "MeetingMac", dependencies: ["MeetingKit"], exclude: ["Signing.md"],
                 swiftSettings: [.swiftLanguageMode(.v5)]),
