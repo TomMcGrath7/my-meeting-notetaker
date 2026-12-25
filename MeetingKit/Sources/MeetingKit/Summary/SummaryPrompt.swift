@@ -111,14 +111,15 @@ struct SummaryPrompt {
         guard estimatedTokens(text) > tokens else { return [text] }
         var out: [String] = [], rest = text[...]
         while estimatedTokens(String(rest)) > tokens {
-            var bytes = 0, end = rest.startIndex, space: String.Index?, stop: String.Index?
+            // Counted as `estimatedTokens` does: a digit is a token, any other byte a third of one.
+            var thirds = 0, end = rest.startIndex, space: String.Index?, stop: String.Index?
             while end < rest.endIndex {
                 let ch = rest[end]
-                bytes += ch.utf8.count
-                if bytes > tokens * 3, end > rest.startIndex { break }
+                for byte in ch.utf8 { thirds += byte >= 48 && byte <= 57 ? 3 : 1 }
+                if thirds > tokens * 3, end > rest.startIndex { break }
                 let after = rest.index(after: end)
                 if ch.isWhitespace { space = after }
-                if ".?!…。？！".contains(ch), bytes > tokens * 3 / 2 { stop = after }
+                if ".?!…。？！".contains(ch), thirds > tokens * 3 / 2 { stop = after }
                 end = after
             }
             let at = stop ?? space ?? end

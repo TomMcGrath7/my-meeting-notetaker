@@ -163,7 +163,7 @@ public struct OllamaModel: TextModel {
     public var name: String { server.isThisMachine ? "ollama \(model)" : "ollama \(model) at \(server.address)" }
     /// What a prompt and its answer may take together. Room for thinking that cannot be switched off is
     /// already taken off.
-    public var contextTokens: Int { window - thinking.room }
+    public var contextTokens: Int { max(0, window - thinking.room) }
 
     private let window: Int
     private let thinking: Thinking

@@ -91,6 +91,7 @@ func sentence(_ call: () async throws -> Any) async -> String {
         #expect((sent["think"] as? String ?? (sent["think"] as? Bool).map { "\($0)" } ?? "nothing") == think)
         #expect((sent["options"] as! [String: Any])["num_predict"] as? Int == 100 + room)
         #expect(model.contextTokens == 32_768 - room)
+        #expect(try await open(fake, contextLimit: 2048).contextTokens == max(0, 2048 - room))
     }
 
     @Test func thinkingThatAteTheAnswerIsNoticed() async throws {

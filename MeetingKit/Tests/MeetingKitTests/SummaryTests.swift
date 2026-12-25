@@ -380,6 +380,19 @@ private let goodAnswer = """
         #expect(model.calls[0].user.contains("[5] 00:30 Bob"))
     }
 
+    /// An invoice pasted into the notes: every digit is a token.
+    @Test func aTextFullOfNumbersIsCutToItsSizeToo() async throws {
+        let numbers = String(repeating: "4711 ", count: 1500)
+        let pieces = SummaryPrompt.cut(numbers, tokens: 500)
+        #expect(pieces.allSatisfy { estimatedTokens($0) <= 500 })
+        #expect(pieces.joined(separator: " ") == numbers.trimmingCharacters(in: .whitespaces))
+        let model = ScriptedModel(contextTokens: 8192) { _, _ in ModelReply(text: goodAnswer) }
+        #expect(try await Summariser(model: model).summarise(facts(), talk, notes: numbers).decisions.count == 1)
+        // A window that thinking has used up: no room for notes of any length.
+        let none = ScriptedModel(contextTokens: 0) { _, _ in ModelReply(text: goodAnswer) }
+        #expect(await sentence { try await Summariser(model: none).summarise(self.facts(), talk, notes: numbers) }.contains("too small for this meeting: 0 tokens"))
+    }
+
     // MARK: sloppy models
 
     @Test func theFormIsForgiven() {
@@ -441,6 +454,13 @@ private let goodAnswer = """
         let text = s.markdown(facts(), talk, .en)
         #expect(text.contains("lines that do not exist (4 times)") && text.contains("nor on the guest list: Charlotte"))
         #expect(text.contains("> Note: 1 item marked [?] names no line") && text.contains("- Rent nothing [?]\n"))
+    }
+
+    @Test func aLineTheModelWasNotShownIsNoSource() async throws {
+        var lines = talk
+        lines[3].text = " "
+        let summary = try await Summariser(model: ScriptedModel { _, _ in ModelReply(text: goodAnswer) }).summarise(facts(), lines)
+        #expect(summary.actions.map(\.lines) == [[]] && summary.removedPointers == 1)
     }
 
     /// Small models put in all kinds of things for "nothing". One of these once ended the whole program.

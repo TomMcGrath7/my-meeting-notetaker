@@ -104,6 +104,8 @@ private struct Attempt {
     private var answer: Int { min(2000, room / 8) }
 
     func run() async throws -> Summary {
+        // Not even the rules fit into less, and there would be nothing to cut the owner's notes to.
+        guard room >= 1000 else { throw SummaryError.windowTooSmall(model.name, room) }
         var notices: [String] = []
         // The owner's notes go in front of every part, so they may take a quarter of the room and no more.
         var ownNotes = notes
@@ -127,7 +129,8 @@ private struct Attempt {
         var summary: Summary
         if pieces.reduce(0, { $0 + $1.tokens }) <= budget {
             progress("Writing the summary.")
-            summary = try await ask(prompt.whole(text(pieces.indices)), reader(Set(spoken.map(\.id))))
+            // Not all lines: one without a word was not shown to the model.
+            summary = try await ask(prompt.whole(text(pieces.indices)), reader(Set(pieces.compactMap(\.line))))
         } else {
             let parts = SummaryPrompt.parts(pieces, budget: budget)
             var found: [Notes] = []
