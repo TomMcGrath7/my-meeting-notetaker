@@ -72,7 +72,7 @@ public struct CallContext: Hashable, Codable, Sendable {
     /// What to call the meeting: the calendar's title, else the app and the word call.
     public var suggestedTitle: String {
         if let title = event?.title.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty { return title }
-        if let app { return "\(app) call" }
+        if let app = app?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty { return "\(app) call" }
         return "Meeting"
     }
 }
