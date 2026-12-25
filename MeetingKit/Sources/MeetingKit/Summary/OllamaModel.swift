@@ -255,7 +255,7 @@ public struct OllamaModel: TextModel {
         /// again soon after the last.
         var keep_alive = "30s"
         /// Refuse a prompt that does not fit instead of quietly dropping its beginning. Servers from
-        /// before these two existed ignore them; `check` catches those.
+        /// before these two existed ignore them; `doubt` is for those.
         var truncate = false
         var shift = false
         var options: Options
@@ -297,21 +297,30 @@ public struct OllamaModel: TextModel {
             if piece.done == true { last = piece }
         }
         guard let last else { throw OllamaError.failed(model, detail: "the answer stopped half way") }
-        try check(sent: system.unicodeScalars.count + user.unicodeScalars.count, read: last.prompt_eval_count, window: size)
+        let unsure = try doubt(sent: need - answer, read: last.prompt_eval_count, window: size)
         let whole = Self.withoutThoughts(text)
         if whole.isEmpty, !thoughts.isEmpty || !text.isEmpty { throw OllamaError.onlyThought(model) }
-        return ModelReply(text: whole, promptTokens: last.prompt_eval_count, cutOff: last.done_reason == "length")
+        return ModelReply(text: whole, promptTokens: last.prompt_eval_count, cutOff: last.done_reason == "length", doubt: unsure)
     }
 
     /// A server that gives a smaller window than asked for drops the beginning of a prompt and answers
-    /// from the rest as if nothing had happened. The number of tokens it read gives it away: no language
-    /// runs at more than 6 characters a token over a long text.
-    private func check(sent: Int, read: Int?, window: Int) throws {
-        guard let read, read > 0 else { return }
-        if read >= window || (sent >= 8000 && Double(sent) / Double(read) > 6) {
-            throw PromptTooLong("\(model) read only \(read) tokens of a text of \(sent) characters, so part of it was cut away. "
-                + "Its window may be smaller than the \(window) tokens asked for.")
+    /// from the rest as if nothing had happened. Only the number of tokens it read can give it away.
+    ///
+    /// Proof is a prompt that filled the whole window: there was more of it. That is thrown, and the
+    /// summariser takes smaller parts. All else is said to the reader and is no error: old versions of
+    /// Ollama count only what was not in their cache, so a good answer can come with a low number.
+    private func doubt(sent: Int, read: Int?, window: Int) throws -> String? {
+        guard let read, read > 0 else {
+            return "Ollama did not say how much of the text \(model) read, so a part of the meeting may be missing in this summary."
         }
+        if read >= window {
+            throw PromptTooLong("The text filled the whole window of \(model) (\(read) tokens), so a part of it was cut away.")
+        }
+        // `sent` is estimated on the high side, for plain English up to 1.7 times too high. And what is left of
+        // a prompt that was cut is as long as the server's window, a multiple of 1024. By chance that is one in a thousand.
+        guard Double(sent) > 1.8 * Double(read) || read.isMultiple(of: 1024) else { return nil }
+        return "Ollama counted only \(read) tokens in a text that should have more, so \(model) may have read only a part of the meeting. "
+            + "Make the summary again with a smaller window to be sure."
     }
 
     /// Some models write their thinking into the answer, and some of those only close it.

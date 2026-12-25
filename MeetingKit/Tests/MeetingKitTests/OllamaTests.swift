@@ -50,14 +50,26 @@ func sentence(_ call: () async throws -> Any) async -> String {
         #expect(!fake.requests.contains { $0.path == "/api/chat" })
     }
 
-    /// 30,000 characters cannot be 2,000 tokens: an old server cut the prompt to its own window.
-    @Test func aClippedPromptIsNoticed() async throws {
-        let fake = FakeOllama.server { r, n in FakeOllama.stream(.init(text: "ok", read: n == 0 ? 2000 : 9000), to: r) }
+    /// 20,000 characters, 4,000 tokens for most models. A server with a window of 4096 drops the beginning and says 4096;
+    /// one that has read the text before may say 700. The answer stays, and the reader is told.
+    @Test(arguments: [(4000, nil), (4096, "counted only 4096 tokens"), (700, "counted only 700 tokens"), (0, "did not say how much"), (nil, "did not say how much")] as [(Int?, String?)])
+    func aCountThatDoesNotFitIsADoubtAndNoError(read: Int?, doubt: String?) async throws {
+        let fake = FakeOllama.server { r, _ in
+            guard let read else { return FakeServer.reply(#"{"message":{"content":"ok"},"done":true}"# + "\n") }
+            return FakeOllama.stream(.init(text: "ok", read: read), to: r)
+        }
+        let reply = try await open(fake).complete(system: "", user: String(repeating: "word ", count: 4000), maxTokens: 100)
+        #expect(reply.text == "ok" && reply.promptTokens == read)
+        if let doubt { #expect(reply.doubt?.contains(doubt) == true, "\(reply)") } else { #expect(reply.doubt == nil) }
+    }
+
+    /// Nothing is left for the answer then, so the prompt was longer: that is certain.
+    @Test func aPromptThatFillsTheWindowWasCut() async throws {
+        let fake = FakeOllama.server { r, _ in
+            FakeOllama.stream(.init(text: "ok", read: (r.json["options"] as? [String: Any])?["num_ctx"] as? Int), to: r)
+        }
         let model = try await open(fake)
-        let long = String(repeating: "word ", count: 6000)
-        await #expect(throws: PromptTooLong.self) { try await model.complete(system: "", user: long, maxTokens: 100) }
-        // The same call with an honest count passes.
-        #expect(try await model.complete(system: "", user: long, maxTokens: 100).promptTokens == 9000)
+        await #expect(throws: PromptTooLong.self) { try await model.complete(system: "", user: "u", maxTokens: 100) }
     }
 
     @Test func aCutOffAnswerIsMarked() async throws {

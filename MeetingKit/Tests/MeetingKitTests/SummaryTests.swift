@@ -233,6 +233,19 @@ private let goodAnswer = """
         #expect(try t.store.text(at: t.store.files(m.id).summary) == nil)
     }
 
+    /// This server has a window of 4096, whatever is asked for, and does not say when it drops text.
+    @Test func aMeetingThatWasPerhapsNotReadWholeSaysSoAtTheTop() async throws {
+        let fake = FakeOllama.server { r, _ in FakeOllama.stream(.init(text: goodAnswer, read: min(4096, (FakeOllama.prompt(r).count / 4) | 1)), to: r) }
+        let model = try await OllamaModel.open("small:4b", on: OllamaServer(fake.address))
+        let long = try await Summariser(model: model).summarise(facts(), longTalk).markdown(facts(), longTalk, .en)
+        // Every part has the same doubt. It is said once, before the first heading.
+        let top = long.components(separatedBy: "\n## ")[0].components(separatedBy: "\n").filter { $0.hasPrefix("> Note: ") }
+        #expect(top.filter { $0.contains("counted only 4096 tokens") }.count == 1, "\(top)")
+        #expect(try await Summariser(model: model).summarise(facts(), talk).doubts.isEmpty)
+        let unsure = ScriptedModel { _, _ in ModelReply(text: goodAnswer, doubt: "Perhaps not all of it.") }
+        #expect(try await Summariser(model: unsure).summarise(facts(), talk).markdown(facts(), talk, .en).hasPrefix("# New office\n\n> Note: Perhaps not all of it.\n\nThe team"))
+    }
+
     // MARK: long meetings
 
     /// 1,200 lines of 12 words. Every hundredth line holds a promise.

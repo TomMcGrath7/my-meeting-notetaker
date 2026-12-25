@@ -127,7 +127,7 @@ private struct Attempt {
         var summary: Summary
         if pieces.reduce(0, { $0 + $1.tokens }) <= budget {
             progress("Writing the summary.")
-            summary = reader(Set(spoken.map(\.id))).read(try await ask(prompt.whole(text(pieces.indices))))
+            summary = try await ask(prompt.whole(text(pieces.indices)), reader(Set(spoken.map(\.id))))
         } else {
             let parts = SummaryPrompt.parts(pieces, budget: budget)
             var found: [Notes] = []
@@ -135,7 +135,7 @@ private struct Attempt {
                 progress("Reading part \(i + 1) of \(parts.count).")
                 let (from, to) = (pieces[part.lowerBound].start, pieces[part].map(\.end).max() ?? 0)
                 // A model that points outside of the part it was given has made the number up.
-                let read = reader(Set(pieces[part].compactMap(\.line))).read(try await ask(prompt.part(text(part), i + 1, of: parts.count)))
+                let read = try await ask(prompt.part(text(part), i + 1, of: parts.count), reader(Set(pieces[part].compactMap(\.line))))
                 found.append(Notes(title: "NOTES ON PART \(i + 1) (\(clock(from)) to \(clock(to)))", summary: read))
             }
             progress("Writing the summary from the notes on \(parts.count) parts.")
@@ -187,11 +187,12 @@ private struct Attempt {
     /// first, until the rest fits.
     private func merge(_ parts: [Notes], _ prompt: SummaryPrompt, _ budget: Int, _ reader: (Set<Int>) -> SummaryReply) async throws -> Summary {
         func join(_ notes: [Notes]) async throws -> Summary {
-            var out = reader(notes.reduce(into: Set()) { $0.formUnion($1.ids) }).read(try await ask(prompt.merge(notes.map(\.text).joined())))
+            var out = try await ask(prompt.merge(notes.map(\.text).joined()), reader(notes.reduce(into: Set()) { $0.formUnion($1.ids) }))
             // Counted over all steps: a doubtful part makes a doubtful whole.
             for one in notes {
                 out.removedPointers += one.summary.removedPointers
                 out.removedNames += one.summary.removedNames.filter { !out.removedNames.contains($0) }
+                out.doubts += one.summary.doubts.filter { !out.doubts.contains($0) }
             }
             return out
         }
@@ -226,7 +227,7 @@ private struct Attempt {
         return out
     }
 
-    private func ask(_ user: String) async throws -> String {
+    private func ask(_ user: String, _ reader: SummaryReply) async throws -> Summary {
         try Task.checkCancellation()
         var reply = try await model.complete(system: SummaryPrompt.system, user: user, maxTokens: answer)
         if reply.cutOff {
@@ -236,7 +237,9 @@ private struct Attempt {
         }
         let text = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { throw SummaryError.empty(model.name) }
-        return text
+        var out = reader.read(text)
+        if let doubt = reply.doubt { out.doubts = [doubt] }
+        return out
     }
 }
 

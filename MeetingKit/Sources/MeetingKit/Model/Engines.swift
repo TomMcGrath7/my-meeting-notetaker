@@ -59,10 +59,13 @@ public struct ModelReply: Sendable, Equatable {
     public var promptTokens: Int?
     /// True when the answer ends because the token limit was reached: it is not whole.
     public var cutOff: Bool
-    public init(text: String, promptTokens: Int? = nil, cutOff: Bool = false) {
+    /// A sentence for the reader when it is not certain that the model read the whole prompt.
+    public var doubt: String?
+    public init(text: String, promptTokens: Int? = nil, cutOff: Bool = false, doubt: String? = nil) {
         self.text = text
         self.promptTokens = promptTokens
         self.cutOff = cutOff
+        self.doubt = doubt
     }
 }
 
