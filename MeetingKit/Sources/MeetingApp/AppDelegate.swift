@@ -9,13 +9,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let model = AppModel()
     private var menu: StatusMenu?
+    private var question: QuestionPanel?
     private var isQuitting = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.mainMenu = Self.mainMenu()
         menu = StatusMenu(model: model)
-        model.changed = { [weak self] _ in self?.menu?.update() }
+        question = QuestionPanel(model: model)
+        model.changed = { [weak self] _ in self?.changed() }
         model.start()
+    }
+
+    private func changed() {
+        menu?.update()
+        question?.update()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
