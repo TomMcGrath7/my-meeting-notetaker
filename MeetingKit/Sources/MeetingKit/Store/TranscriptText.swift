@@ -48,8 +48,11 @@ public enum TranscriptText {
         return out
     }
 
-    /// Text from outside must not be able to add headings or lines of its own to a file.
+    /// Text from outside (a guest wrote the title of the invitation) must not be able to add headings or
+    /// lines of its own to a file, nor make a viewer fetch a picture from the internet when it is opened.
     static func oneLine(_ s: String) -> String {
         s.split(whereSeparator: \.isNewline).joined(separator: " ").trimmingCharacters(in: .whitespaces)
+            .replacingOccurrences(of: "![", with: "! [")
+            .replacingOccurrences(of: "<(?=[A-Za-z/!?])", with: "< ", options: .regularExpression)
     }
 }

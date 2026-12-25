@@ -125,7 +125,8 @@ public struct MeetingStore: Sendable {
         // Whole seconds: that is what the file keeps.
         let start = Date(timeIntervalSince1970: start.timeIntervalSince1970.rounded(.down))
         let base = Self.name(for: title, start: start, timeZone: timeZone)
-        try SafeFile.makeFolder(root.appendingPathComponent(String(base.prefix(4)), isDirectory: true))
+        let year = root.appendingPathComponent(String(base.prefix(4)), isDirectory: true)
+        try SafeFile.makeFolder(year)
         for n in 1...999 {
             let id = MeetingID(n == 1 ? base : "\(base) \(n)")
             let files = try files(id)
@@ -143,6 +144,9 @@ public struct MeetingStore: Sendable {
                 try? FileManager.default.removeItem(at: files.folder)
                 throw error
             }
+            // The names of new folders have to survive a power cut as well.
+            SafeFile.syncFolder(year)
+            SafeFile.syncFolder(root)
             return meeting
         }
         throw FileProblem(sentence: "There are already 999 meetings called \"\(base)\".")
@@ -156,10 +160,7 @@ public struct MeetingStore: Sendable {
         do {
             var m = try Self.decoder.decode(Meeting.self, from: Data(contentsOf: files.facts))
             // The folder's name is the id, also after somebody copied or renamed the folder.
-            if m.id != id {
-                let year = files.folder.deletingLastPathComponent().path
-                m.id = Self.nameOnDisk(id, among: (try? FileManager.default.contentsOfDirectory(atPath: year)) ?? [])
-            }
+            m.id = Self.nameOnDisk(id, files.folder)
             return m
         } catch {
             try checkFormat(id)
@@ -168,16 +169,27 @@ public struct MeetingStore: Sendable {
     }
 
     /// A Mac finds "weekly sync" also when the folder is called "Weekly sync". The name on the disk counts.
-    static func nameOnDisk(_ id: MeetingID, among names: [String]) -> MeetingID {
-        if names.contains(id.rawValue) { return id }
-        return names.first { $0.caseInsensitiveCompare(id.rawValue) == .orderedSame }.map { MeetingID($0) } ?? id
+    static func nameOnDisk(_ id: MeetingID, _ folder: URL) -> MeetingID {
+        #if canImport(Darwin)
+        let real = try? folder.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath
+        return spelled(id, as: real.map { ($0 as NSString).lastPathComponent })
+        #else
+        return id
+        #endif
+    }
+
+    /// `real` when it is the same name in capitals or small letters. Another name is the target of a link.
+    static func spelled(_ id: MeetingID, as real: String?) -> MeetingID {
+        guard let real, real.caseInsensitiveCompare(id.rawValue) == .orderedSame else { return id }
+        return MeetingID(real)
     }
 
     /// Writes `meeting.json` as given. To change something, use `update`: it cannot undo what somebody
     /// else wrote in the meantime. Keys this version does not know, written by a newer one or by hand, stay.
     public func save(_ meeting: Meeting) throws { try alone(meeting.id) { try write(meeting) } }
 
-    /// Reads, changes and writes the facts, while nobody else does.
+    /// Reads, changes and writes the facts, while nobody else does. `change` must not change a meeting
+    /// through the store itself: that would wait for its own end, and is refused.
     @discardableResult
     public func update(_ id: MeetingID, _ change: (inout Meeting) -> Void) throws -> Meeting {
         try alone(id) { try changed(id, change) }
@@ -202,9 +214,13 @@ public struct MeetingStore: Sendable {
             try checkFormat(meeting.id)
             for (key, value) in old where new[key] == nil && !Self.knownKeys.contains(key) { new[key] = value }
             let rows = old["people"] as? [[String: Any]] ?? []
+            let addresses = Set(meeting.people.compactMap(\.email))
             new["people"] = meeting.people.map { person -> [String: Any] in
+                // By name only when the address there is nobody else's: two people can be called Alex.
                 var row = rows.first { person.email != nil && $0["email"] as? String == person.email }
-                    ?? rows.first { $0["name"] as? String == person.name } ?? [:]
+                    ?? rows.first {
+                        $0["name"] as? String == person.name && !addresses.contains($0["email"] as? String ?? "")
+                    } ?? [:]
                 row["name"] = person.name
                 row["email"] = person.email
                 return row
@@ -237,11 +253,15 @@ public struct MeetingStore: Sendable {
     /// the folder of the year, for a moment only; the folder of a meeting is locked while it is recorded.
     private func alone<T>(_ id: MeetingID, _ work: () throws -> T) throws -> T {
         let year = try files(id).folder.deletingLastPathComponent()
-        let (fd, _) = SafeFile.call(year) { open($0, O_RDONLY | O_CLOEXEC) }
+        let (fd, code) = SafeFile.call(year) { open($0, O_RDONLY | O_CLOEXEC) }
         // Without a year folder there is no meeting, and `work` says so itself.
-        guard fd >= 0 else { return try work() }
+        if fd < 0, code == ENOENT { return try work() }
+        guard fd >= 0 else { throw FileProblem("cannot open", year, errno: code) }
         defer { _ = close(fd) }
-        while flock(fd, LOCK_EX) != 0, errno == EINTR {}
+        let key = try FileKey(fd, year)
+        _ = try Held.files.take(key, wait: true)
+        defer { Held.files.give(key) }
+        _ = try SafeFile.lock(fd, year, wait: true)
         return try work()
     }
 
@@ -339,7 +359,8 @@ public struct MeetingStore: Sendable {
     }
 
     /// Puts a better transcript in place of the live one, which is kept as `transcript.live.jsonl`, and
-    /// writes the readable version. Lines are numbered anew from 1 in order of start.
+    /// writes the readable version. Lines are numbered anew from 1 in order of start. `madeBy` is written
+    /// last: as long as `meeting.json` does not name it, this was not finished and can be done again.
     @discardableResult
     public func replaceTranscript(_ id: MeetingID, with lines: [TranscriptLine], madeBy: String) throws -> [TranscriptLine] {
         let files = try files(id), fm = FileManager.default
@@ -348,21 +369,23 @@ public struct MeetingStore: Sendable {
         var data = Data()
         for line in numbered { data += try TranscriptWriter.encode(line) }
         return try alone(id) {
-            _ = try load(id)
+            let meeting = try load(id)
             try checkFormat(id)
             if fm.fileExists(atPath: files.transcript.path) {
                 // Refused while a recording still adds lines: they would go to the file that is replaced here.
                 let old = try AppendFile(files.transcript, onlyWriter: true)
-                defer { try? old.syncAndClose() }
-                if !fm.fileExists(atPath: files.liveTranscript.path) {
-                    try SafeFile.write(Data(contentsOf: files.transcript), to: files.liveTranscript)
+                defer { old.letGo() }
+                let before = try Data(contentsOf: files.transcript)
+                // The same lines: a first try that was cut off after this step. They were never the live ones.
+                if before != data, !fm.fileExists(atPath: files.liveTranscript.path) {
+                    try SafeFile.write(before, to: files.liveTranscript)
                 }
                 try SafeFile.write(data, to: files.transcript)
             } else {
                 try SafeFile.write(data, to: files.transcript)
             }
-            let meeting = try changed(id) { $0.madeBy["transcript"] = madeBy }
             try SafeFile.write(TranscriptText.markdown(meeting, numbered), to: files.transcriptText)
+            _ = try changed(id) { $0.madeBy["transcript"] = madeBy }
             return numbered
         }
     }

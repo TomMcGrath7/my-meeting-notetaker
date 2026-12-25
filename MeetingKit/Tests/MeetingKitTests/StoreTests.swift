@@ -85,14 +85,18 @@ func line(_ id: Int, _ speaker: String, _ start: Double, _ text: String, channel
         try fm.createDirectory(atPath: "\(root)/2026/Pictures", withIntermediateDirectories: false)
         let (meetings, broken) = try t.store.list()
         #expect(meetings.map(\.id) == [good.id])
-        #expect(broken.map(\.description).sorted().map { $0.contains("My best meeting") || $0.contains("2025/") } == [true, true])
+        #expect(broken.count == 2)
+        for name in ["2026/My best meeting", "2025/\(moved.id)"] {
+            #expect(broken.filter { $0.description.contains(name) }.count == 1)
+        }
         #expect(try t.store.ids() == [good.id])
     }
 
     @Test func theNameOnTheDiskCounts() throws {
-        let names = ["2026-12-24 14.00 Weekly Sync", "2026-12-24 14.00 Other"]
-        #expect(MeetingStore.nameOnDisk(MeetingID("2026-12-24 14.00 weekly sync"), among: names).rawValue == names[0])
-        #expect(MeetingStore.nameOnDisk(MeetingID("2026-12-24 14.00 Other"), among: names).rawValue == names[1])
+        let asked = MeetingID("2026-12-24 14.00 weekly sync")
+        #expect(MeetingStore.spelled(asked, as: "2026-12-24 14.00 Weekly Sync").rawValue == "2026-12-24 14.00 Weekly Sync")
+        #expect(MeetingStore.spelled(asked, as: "where the link goes") == asked)
+        #expect(MeetingStore.spelled(asked, as: nil) == asked)
         // A folder somebody copied: its name is the id, not what the file inside still says.
         let t = TempStore(), copy = MeetingID("2026-12-24 14.00 Copy")
         let a = try t.store.create(title: "Call", start: christmasEve)
@@ -116,6 +120,99 @@ func line(_ id: Int, _ speaker: String, _ start: Double, _ text: String, channel
         #expect(after["app"] == nil)
         let people = after["people"] as! [[String: String]]
         #expect(people == [["name": "Anna Example", "email": "anna@example.com", "role": "host"], ["name": "Ben", "role": "guest"], ["name": "Cem"]])
+    }
+
+    @Test func twoPeopleOfOneNameKeepTheirOwnFacts() throws {
+        let t = TempStore()
+        let m = try t.store.create(title: "Call", start: christmasEve)
+        let url = try t.store.files(m.id).facts
+        var o = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+        o["people"] = [["name": "Alex", "email": "a@example.com", "role": "host"], ["name": "Kim", "email": "old@example.com", "role": "guest"]]
+        try JSONSerialization.data(withJSONObject: o).write(to: url)
+        try t.store.update(m.id) {
+            $0.people.insert(Person(name: "Alex", email: "b@example.com"), at: 0)
+            $0.people[2].email = "new@example.com"
+        }
+        let after = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+        #expect(after["people"] as! [[String: String]] == [
+            ["name": "Alex", "email": "b@example.com"], ["name": "Alex", "email": "a@example.com", "role": "host"],
+            ["name": "Kim", "email": "new@example.com", "role": "guest"]])
+    }
+
+    /// It would wait for its own end, for ever.
+    @Test func aChangeInsideAChangeIsRefusedNotWaitedFor() throws {
+        let t = TempStore()
+        let a = try t.store.create(title: "A", start: christmasEve), b = try t.store.create(title: "B", start: christmasEve)
+        var inner: (any Error)?
+        try t.store.update(a.id) { m in
+            m.title = "A2"
+            do { try t.store.update(b.id) { $0.title = "B2" } } catch { inner = error }
+        }
+        #expect((inner as? FileProblem)?.description.contains("inside the change") == true)
+        #expect(try t.store.load(a.id).title == "A2" && t.store.load(b.id).title == "B")
+        try t.store.update(b.id) { $0.title = "B3" }                 // and nothing stays locked
+        #expect(try t.store.load(b.id).title == "B3")
+    }
+
+    /// What `flock` does on most disks, this has to do alone on one without locks.
+    @Test func thePartsOfTheAppAreKeptApartWithoutTheDisk() async throws {
+        let t = TempStore()
+        try SafeFile.makeFolder(t.store.root)
+        let key = try #require(FileKey(at: t.store.root)), held = Held()
+        #expect(try held.take(key, wait: false))
+        #expect(try !held.take(key, wait: false))
+        held.give(key)
+        nonisolated(unsafe) var count = 0
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<8 {
+                group.addTask {
+                    for _ in 0..<500 {
+                        guard (try? held.take(key, wait: true)) == true else { return }
+                        count += 1
+                        held.give(key)
+                    }
+                }
+            }
+        }
+        #expect(count == 4000)
+    }
+
+    @Test func theLockIsOnTheFileThatStandsThere() throws {
+        let t = TempStore()
+        try SafeFile.makeFolder(t.store.root)
+        let url = t.store.root.appendingPathComponent("lines")
+        let old = try AppendFile(url, onlyWriter: true)
+        try SafeFile.write("new\n", to: url)                        // replaced under the first writer
+        let new = try AppendFile(url, onlyWriter: true)
+        #expect(throws: FileProblem.self) { try AppendFile(url, onlyWriter: true) }
+        try new.append(Data("line\n".utf8))
+        old.letGo()
+        #expect(throws: FileProblem.self) { try AppendFile(url, onlyWriter: true) }
+        try new.syncAndClose()
+        #expect(try String(contentsOf: url, encoding: .utf8) == "new\nline\n")
+        try AppendFile(url, onlyWriter: true).syncAndClose()
+    }
+
+    /// `meeting.json` names the maker last, so a try that was cut off is seen as one and can be repeated.
+    @Test func aReplacementThatWasCutOffDoesNotCountAndCanBeRepeated() throws {
+        let t = TempStore(), fm = FileManager.default
+        let m = try t.store.create(title: "Call", start: christmasEve), files = try t.store.files(m.id)
+        let line = TranscriptLine(id: 1, channel: .them, speaker: "Them", start: 0, end: 1, text: "careful")
+        try fm.createDirectory(at: files.transcriptText, withIntermediateDirectories: false)   // cannot be written
+        #expect(throws: FileProblem.self) { try t.store.replaceTranscript(m.id, with: [line], madeBy: "engine") }
+        #expect(try t.store.load(m.id).madeBy["transcript"] == nil)
+        try fm.removeItem(at: files.transcriptText)
+        try t.store.replaceTranscript(m.id, with: [line], madeBy: "engine")
+        #expect(try t.store.load(m.id).madeBy["transcript"] == "engine")
+        #expect(!fm.fileExists(atPath: files.liveTranscript.path))   // the careful lines were never the live ones
+    }
+
+    @Test func openingATranscriptFetchesNothing() throws {
+        let t = TempStore()
+        let m = try t.store.create(title: "Hi !![x](https://example.com/a.png) <img src=x> 2 < 3", start: christmasEve)
+        try t.store.writeTranscriptText(m.id)
+        let text = try #require(try t.store.text(at: t.store.files(m.id).transcriptText))
+        #expect(!text.contains("![") && !text.contains("<img") && text.contains("2 < 3"))
     }
 
     @Test(arguments: ["2026-12-24T13:00:00Z", "2026-12-24T13:00:00.000Z", "2026-12-24T14:00:00+01:00", "2026-12-24T13:00:00.123456+00:00"])
