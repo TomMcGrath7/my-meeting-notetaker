@@ -39,7 +39,9 @@ public actor RecordingSession {
     private var liveIn: AsyncStream<AudioBlock>.Continuation?
     private var livePump: Task<Void, Never>?
     private var liveEvents: Task<Void, Never>?
-    /// The recording ended while the model was still being loaded.
+    /// The engine has loaded its model, or failed to.
+    private var isPrepared = false
+    /// The recording ended before that.
     private var endedUnready = false
     /// Seconds of sound per channel that were given to the engine and that it has not accepted yet.
     private var waiting: [AudioChannel: Double] = [:]
@@ -47,6 +49,8 @@ public actor RecordingSession {
     private var unheard = Unheard()
     /// How far the engine has the sound of a channel, and how far with the silence that was put behind it.
     private var given: [AudioChannel: (sound: Double, until: Double)] = [:]
+    /// So many seconds one side may arrive after the other before it counts as silent.
+    private var lag = 1.0
 
     /// The channels that are completely silent now.
     private var silent: Set<AudioChannel> = []
@@ -81,8 +85,8 @@ public actor RecordingSession {
 
     // MARK: start
 
-    /// Creates the meeting and records. When this throws, nothing is left behind. The live engine loads
-    /// beside it: `state.live` says when it listens.
+    /// Creates the meeting and records. When this throws, nothing is left behind (an empty meeting, when another
+    /// program has locked its folder). The live engine loads beside it: `state.live` says when it listens.
     @discardableResult
     public func start() async throws -> Meeting {
         guard state.phase == .idle, !stopAsked else { throw RecordingError.alreadyUsed }
@@ -267,8 +271,11 @@ public actor RecordingSession {
             unheard.takeMissed(why).forEach(add)
         }
         livePump = Task {
+            // The recording may be over before this gets its first turn.
+            guard !endedUnready else { return }
             var problem: String?
             do { try await engine.prepare() } catch { problem = Self.sentence(error.localizedDescription) }
+            isPrepared = true
             guard !endedUnready else { return }
             if let problem {
                 liveFailed(problem)
@@ -308,6 +315,12 @@ public actor RecordingSession {
     private func feed(_ block: AudioBlock) {
         guard transcriber != nil else { return }
         if case .failed(let why) = state.live { miss(block, why); return }
+        if let last = given[block.channel], last.until > last.sound, block.start < last.until - 0.05 {
+            // The engine has heard silence for this time and must not go back. From now on the silence waits longer.
+            lag = min(10, max(lag, soundUntil - block.start + 1))
+            miss(block, "the sound of one side arrived too late")
+            return
+        }
         // Once behind, wait until half of it is done: one hole is easier to read around than many.
         let most = tooFarBehind.contains(block.channel) ? options.behind / 2 : options.behind
         if waiting[block.channel, default: 0] + block.duration > most {
@@ -332,11 +345,12 @@ public actor RecordingSession {
     ///
     /// The engine must never get sound behind a silence that covers the same time. So only the other side's
     /// sound says that time has passed, not the clock, which also runs while the Mac sleeps; and the last
-    /// second is left out, since one side may arrive a little after the other.
+    /// second is left out, since one side may arrive a little after the other. What comes later than that is
+    /// a hole (see `feed`).
     private func feedSilence() {
         guard state.live == .loading || state.live == .listening else { return }
         for (channel, last) in given where !tooFarBehind.contains(channel) {
-            let end = min(soundUntil - 1, last.sound + 4)
+            let end = min(soundUntil - lag, last.sound + 4)
             guard end - last.until >= 0.5 else { continue }
             let count = Int(((end - last.until) * Double(AudioBlock.sampleRate)).rounded())
             let silence = AudioBlock(channel: channel, start: last.until, samples: [Int16](repeating: 0, count: count))
@@ -529,9 +543,10 @@ public actor RecordingSession {
     private func finishLive() async {
         guard let engine = transcriber, let livePump, let liveEvents else { return }
         liveIn?.finish()
-        if state.live == .loading {
+        if !isPrepared {
             // The sound is safe, and nobody waits for a model whose call is over.
             endedUnready = true
+            livePump.cancel()
             unheard.takeMissed("the speech engine was not ready when the call ended").forEach(add)
         }
         let isReady = !endedUnready
@@ -575,11 +590,11 @@ public actor RecordingSession {
         return meeting
     }
 
-    /// Takes the folder away again when it holds nothing but what this session put there, without a
-    /// second of sound or a word.
+    /// Takes the folder away again when it is ours and holds nothing but what this session put there, without
+    /// a second of sound or a word.
     @discardableResult
     private func discardIfEmpty() -> Bool {
-        guard let id = meeting?.id, recorders.values.allSatisfy(\.isEmpty), state.lines.isEmpty,
+        guard lock != nil, let id = meeting?.id, recorders.values.allSatisfy(\.isEmpty), state.lines.isEmpty,
               let files = try? store.files(id) else { return false }
         let fm = FileManager.default
         let known: Set = [files.facts.lastPathComponent, files.transcript.lastPathComponent, files.audioFolder.lastPathComponent]

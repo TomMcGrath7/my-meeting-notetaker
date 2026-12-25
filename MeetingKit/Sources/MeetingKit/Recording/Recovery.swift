@@ -70,10 +70,11 @@ public enum Recovery {
         }
     }
 
-    private static func grewLately(_ files: MeetingFiles, now: Date) -> Bool {
-        AudioChannel.allCases.contains { channel in
-            let facts = try? FileManager.default.attributesOfItem(atPath: files.audio(channel).path)
-            guard let changed = facts?[.modificationDate] as? Date else { return false }
+    /// The first moment counts too, when there are the facts and no sound yet.
+    static func grewLately(_ files: MeetingFiles, now: Date) -> Bool {
+        ([files.facts, files.transcript] + AudioChannel.allCases.map { files.audio($0) }).contains { file in
+            let about = try? FileManager.default.attributesOfItem(atPath: file.path)
+            guard let changed = about?[.modificationDate] as? Date else { return false }
             return isFresh(changed, now: now)
         }
     }

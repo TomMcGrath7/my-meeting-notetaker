@@ -69,7 +69,7 @@ What the app does and an engine should count on:
   work in one loop that reads, listens and writes, and do not collect sound inside the engine.
 - **A side may stop sending.** macOS gives no sound at all while nothing plays. As long as the other side goes on,
   the app then puts up to four seconds of silence behind it, so that the engine can end the line. After that the next
-  sound is a jump in `start`.
+  sound is a jump in `start`. It never goes back: sound that arrives after its silence is marked as `missed` by the app.
 - An engine that takes no sound for 20 seconds, or crashes, is started again, at most 3 times per call.
 - After `finish` it has 15 seconds; then it and everything it started is ended. An engine that is not `ready` when
   the call ends gets no `finish`: it is ended at once, and what was said is marked as `missed`.

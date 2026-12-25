@@ -293,6 +293,18 @@ final class Listener: @unchecked Sendable {
         #expect(heard.reasons == ["the speech engine stopped: it did not finish in time"])
     }
 
+    /// It was ready long ago: what it did not take is not blamed on the loading.
+    @Test func anEngineThatHangsAtTheEndIsToldAsThat() async throws {
+        let e = engine("--hang-after", "20") { $0.stall = 1000; $0.finish = 0.3; $0.behind = 1000 }
+        let heard = Listener(e)
+        try await e.prepare()
+        // More than fits into a pipe, so that most of it still waits here.
+        for i in 0..<200 { await e.feed(block(.me, Double(i) / 2, 0.5)) }
+        try await finish(e, heard)
+        #expect(heard.missed(.me).last?.upperBound == 100)
+        #expect(heard.reasons == ["the speech engine stopped: it did not finish in time"])
+    }
+
     @Test func anEngineThatIsForgottenIsEnded() async throws {
         var e: EngineProcess? = engine()
         try await e!.prepare()

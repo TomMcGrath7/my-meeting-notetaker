@@ -193,6 +193,21 @@ import Glibc
         // Nothing broke: the call was only shorter than the loading.
         #expect(done.state == .recorded && done.problems.count == 1)
         #expect(done.problems.first?.contains("has holes") == true)
+        // Nobody goes on loading either: its waiting was broken off.
+        try await eventually("the end of the loading", within: 20) { r.engine.isLoaded }
+    }
+
+    /// An engine that dies while it loads may never answer.
+    @Test func aStopDoesNotWaitForAnEngineThatIsGoneAndStillLoading() async throws {
+        let r = Rig()
+        r.engine.loadGate = (r.clock, 10_000)
+        try await r.session.start()
+        try await r.play(0..<5)
+        r.engine.say.finish()
+        try await eventually("a window that says so") { await r.session.state.live == .failed("The speech engine stopped.") }
+        let stop = Task { await r.session.stop() }
+        try await eventually("the end", within: 20) { await r.session.state.phase == .stopped }
+        #expect(await stop.value?.state == .recorded)
     }
 
     @Test func aModelThatIsReadyAfterTheCallChangesNothing() async throws {
@@ -264,6 +279,28 @@ import Glibc
         try await eventually("the sound") { r.engine.fed.last { $0.channel == .them }?.end == 7.5 }
         #expect(isInOrder(r))
         await r.session.stop()
+    }
+
+    /// Later than that, and the engine has heard silence for this time already: a hole, and nothing out of order.
+    @Test func aSideThatArrivesFarTooLateIsAHoleOnce() async throws {
+        let r = Rig()
+        let m = try await r.session.start()
+        func theirs() -> Double { r.engine.fed.last { $0.channel == .them }?.end ?? 0 }
+        try await r.play(0..<5)
+        try await r.play(5..<8, them: nil)
+        try await eventually("the silence") { theirs() == 7 }
+        for start in [5.0, 6, 7] { r.source.send(block(.them, start, 1, value: 2000)) }
+        try await eventually("the sound") { theirs() == 8 }
+        // It has learned: this time it waits for the same delay.
+        try await r.play(8..<11, them: nil)
+        for start in [8.0, 9, 10] { r.source.send(block(.them, start, 1, value: 2000)) }
+        try await eventually("the sound") { theirs() == 11 }
+        #expect(isInOrder(r))
+        await r.session.stop()
+        let holes = try r.store.transcript(m.id).filter { $0.missing != nil }
+        #expect(holes.allSatisfy { $0.channel == .them && $0.start >= 5 && $0.end <= 7 })
+        #expect(holes.reduce(0) { $0 + $1.end - $1.start } == 2)
+        #expect(try r.seconds(m.id, .them) == 11)
     }
 
     @Test func recordingWithoutLiveTextHasNoHoles() async throws {

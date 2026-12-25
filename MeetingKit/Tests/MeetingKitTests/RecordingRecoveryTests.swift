@@ -70,11 +70,34 @@ import Testing
     /// A recording never goes on without its lock: the next repair would close it in the middle of the call.
     @Test func aFolderThatSomebodyKeepsIsNotRecordedInto() throws {
         let t = TempStore(), folder = try t.store.files(try t.store.create(title: "Call", start: christmasEve).id).folder
-        var other = try MeetingLock.hold(folder)
+        var other: MeetingLock? = try MeetingLock.hold(folder)
         #expect(throws: FileProblem.self) { try MeetingLock.hold(folder, tries: 3) }
         #expect(other != nil)
         other = nil
-        #expect(try MeetingLock.hold(folder, tries: 3) != nil)
+        _ = try MeetingLock.hold(folder, tries: 3)
+    }
+
+    /// Some network drives know no locks. There at least two parts of this app do not get the same meeting.
+    @Test func onADiskWithoutLocksThisAppStillKeepsItsPartsApart() throws {
+        let t = try TempFolder()
+        func attempt() throws -> MeetingLock? {
+            switch try MeetingLock.takeWithoutLocks(open(t.url.path, O_RDONLY), t.url) {
+            case .held(let lock), .unsupported(let lock): return lock
+            case .busy: return nil
+            }
+        }
+        var first = try attempt()
+        #expect(first != nil)
+        #expect(try attempt() == nil)
+        first = nil
+        #expect(try attempt() != nil)
+    }
+
+    /// And another program can only see that something is being written: from the first moment on, before there is sound.
+    @Test func aMeetingThatWasJustMadeLooksAlive() throws {
+        let t = TempStore(), files = try t.store.files(try t.store.create(title: "Call", start: christmasEve).id)
+        #expect(Recovery.grewLately(files, now: Date()))
+        #expect(!Recovery.grewLately(files, now: Date().addingTimeInterval(1000)))
     }
 
     /// "Nobody can say" is not "this disk has no locks", after which a meeting is repaired without one.
