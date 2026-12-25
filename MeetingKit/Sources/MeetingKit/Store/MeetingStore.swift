@@ -101,7 +101,8 @@ public struct MeetingStore: Sendable {
     /// but a meeting folder.
     static func isValid(_ id: MeetingID) -> Bool {
         let s = Array(id.rawValue.utf8)
-        guard s.count >= 16, s.count <= 255, !id.rawValue.contains("/"), !s.contains(0) else { return false }
+        // In bytes, as the disk sees them: with an accent behind it a slash is another character for Swift.
+        guard s.count >= 16, s.count <= 255, !s.contains(UInt8(ascii: "/")), !s.contains(0) else { return false }
         let shape = Array("dddd-dd-dd dd.dd".utf8)
         for (i, want) in shape.enumerated() {
             let isDigit = s[i] >= 48 && s[i] <= 57
@@ -189,7 +190,8 @@ public struct MeetingStore: Sendable {
     public func save(_ meeting: Meeting) throws { try alone(meeting.id) { try write(meeting) } }
 
     /// Reads, changes and writes the facts, while nobody else does. `change` must not change a meeting
-    /// through the store itself: that would wait for its own end, and is refused.
+    /// through the store itself: that would wait for its own end, and is refused. In a meeting of another year
+    /// it is not refused, but two programs that do so can wait for each other for ever.
     @discardableResult
     public func update(_ id: MeetingID, _ change: (inout Meeting) -> Void) throws -> Meeting {
         try alone(id) { try changed(id, change) }
