@@ -11,16 +11,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var menu: StatusMenu?
     private var question: QuestionPanel?
     private var live: LiveWindow?
+    private var settings: SettingsWindow?
     private var isQuitting = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.mainMenu = Self.mainMenu()
         let live = LiveWindow(model: model)
         self.live = live
-        menu = StatusMenu(model: model, showWindow: { live.show() })
+        let settings = SettingsWindow(model: model)
+        self.settings = settings
+        menu = StatusMenu(model: model, showWindow: { live.show() }, showSettings: { settings.show() })
         question = QuestionPanel(model: model)
         model.changed = { [weak self] old in self?.changed(from: old) }
         model.start()
+        settings.showAtFirstStart()
+    }
+
+    /// Opened again while it runs: perhaps the notch of the screen hides the item in the menu bar.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        settings?.show()
+        return false
     }
 
     private func changed(from old: DirectorState) {
@@ -42,6 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         isQuitting = true
         model.notes.save()
+        settings?.save()
         let director = model.director
         Task {
             // Up to half a minute, for the last words.

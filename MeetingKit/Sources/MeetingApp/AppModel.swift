@@ -14,6 +14,7 @@ final class AppModel: ObservableObject {
     /// Called after each change of `state`, with the state before it.
     var changed: ((DirectorState) -> Void)?
 
+    let settingsFile = SettingsFile()
     let director: Director
     private let microphone: MicUse
     private let power = Power()
@@ -24,7 +25,8 @@ final class AppModel: ObservableObject {
         var options = RecordingOptions()
         // The window shows the whole call, not only its last minutes.
         options.linesShown = 5000
-        director = Director(parts: Director.Parts(microphone: microphone, calendar: AllowedCalendar(), sound: { CallSound() }),
+        director = Director(settings: settingsFile,
+                            parts: Director.Parts(microphone: microphone, calendar: AllowedCalendar(), sound: { CallSound() }),
                             options: options)
     }
 
@@ -79,6 +81,7 @@ final class AppModel: ObservableObject {
 
     func summarise(_ id: MeetingID) { Task { await director.summarise(id) } }
     func dismissTroubles() { Task { await director.dismissTroubles() } }
+    func change(_ edit: @escaping @Sendable (inout MeetingSettings) -> Void) { Task { await director.change(edit) } }
 
     // MARK: files
 
@@ -102,6 +105,15 @@ final class AppModel: ObservableObject {
         // Before the first meeting there is no folder yet.
         try? SafeFile.makeFolder(director.store.root)
         NSWorkspace.shared.open(director.store.root)
+    }
+
+    func openSettingsFile() {
+        let file = settingsFile.url, director = director
+        Task {
+            // There is none until something was changed for the first time.
+            if !FileManager.default.fileExists(atPath: file.path) { await director.change { _ in } }
+            if !NSWorkspace.shared.open(file) { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+        }
     }
 }
 

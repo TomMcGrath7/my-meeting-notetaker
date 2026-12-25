@@ -1,6 +1,7 @@
 #if os(macOS)
 import AppKit
 import MeetingKit
+import MeetingMac
 
 /// The item in the menu bar. Its menu is made anew each time it opens.
 @MainActor
@@ -8,13 +9,15 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private let model: AppModel
     private let item: NSStatusItem
     private let showWindow: @MainActor () -> Void
+    private let showSettings: @MainActor () -> Void
     /// Kept, because the time in it goes on while the menu is open.
     private var stateLine: NSMenuItem?
     private var symbol = ""
 
-    init(model: AppModel, showWindow: @escaping @MainActor () -> Void) {
+    init(model: AppModel, showWindow: @escaping @MainActor () -> Void, showSettings: @escaping @MainActor () -> Void) {
         self.model = model
         self.showWindow = showWindow
+        self.showSettings = showSettings
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
         let menu = NSMenu()
@@ -69,6 +72,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             let count = state.troubles.count
             add(menu, count == 1 ? "Show the Problem\u{2026}" : "Show \(count) Problems\u{2026}", showWindow)
         }
+        if Permission.microphone.state != .granted { add(menu, "Allow the Microphone\u{2026}", showSettings) }
         menu.addItem(.separator())
 
         switch state.phase {
@@ -91,6 +95,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         addMeetings(menu, state)
         add(menu, "Open the Folder of All Meetings", key: "o") { model.openLibrary() }
         menu.addItem(.separator())
+        add(menu, "Settings\u{2026}", key: ",", showSettings)
         add(menu, "Quit Meetings", key: "q") { NSApplication.shared.terminate(nil) }
     }
 
