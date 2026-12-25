@@ -18,6 +18,8 @@ struct MCPServer {
     /// A request is a few hundred bytes. More than this in one line is a mistake or an attack.
     static let longestMessage = 1 << 20
     static let longestBatch = 100
+    /// A request goes five or six levels down.
+    static let deepestMessage = 64
 
     static let instructions = """
         The meetings of the owner of this machine: what was said, who was there and the summaries. Read only. \
@@ -73,7 +75,11 @@ struct MCPServer {
         guard case .whole(let bytes) = line else {
             return [Self.text(Self.failed(nil, .badRequest("The message is longer than \(Self.longestMessage) bytes and was not read.")))]
         }
-        guard let message = try? JSONDecoder().decode(JSONValue.self, from: Data(bytes)) else {
+        let depth = JSONValue.depth(of: bytes)
+        if let depth, depth > Self.deepestMessage {
+            return [Self.text(Self.failed(nil, .badRequest("The message is nested more than \(Self.deepestMessage) levels deep and was not read.")))]
+        }
+        guard depth != nil, let message = try? JSONDecoder().decode(JSONValue.self, from: Data(bytes)) else {
             return [Self.text(Self.failed(nil, Failure(code: -32700, message: "This line is not valid JSON.")))]
         }
         guard case .array(let batch) = message else { return await answer(message).map(Self.text) }
