@@ -37,13 +37,14 @@ public struct RecordingState: Sendable, Equatable {
 /// Settings of a recording. The defaults are what the app uses.
 public struct RecordingOptions: Sendable {
     public var channels: Set<AudioChannel> = [.me, .them]
-    /// Complete silence of a channel for this many seconds is reported.
+    /// Complete silence of a channel for this many seconds is told.
     public var silence = 20.0
     /// Below this much free disk the owner is warned, in bytes. Both channels take 230 MB per hour.
     public var lowDisk: Int64 = 1_000_000_000
     /// How often the sound is forced onto the disk, in seconds.
     public var syncEvery = 5.0
-    /// Sound that waits for a live engine, in seconds; more than this is given up for the live text.
+    /// Sound of one channel that waits for a live engine, in seconds; more than this is given up for the
+    /// live text.
     public var behind = 60.0
     /// How long the source of the sound may take to stop, in seconds.
     public var sourceLimit = 10.0

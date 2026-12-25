@@ -83,9 +83,12 @@ final class ScriptedEngine: LiveTranscriber, @unchecked Sendable {
     let say: AsyncStream<LiveEvent>.Continuation
     private let lock = NSLock()
     private var _fed: [AudioBlock] = []
+    private var _isLoaded = false
     /// A test of hours only counts the blocks.
     var forgetsSound = false
     var prepareError: Error?
+    /// `prepare` is done only when this many seconds have passed on the clock.
+    var loadGate: (clock: ManualClock, seconds: Double)?
     var hangsInFeed = false
     var hangsInFinish = false
     var ignoresFinish = false
@@ -93,8 +96,13 @@ final class ScriptedEngine: LiveTranscriber, @unchecked Sendable {
     init() { (events, say) = AsyncStream.makeStream() }
     var fed: [AudioBlock] { lock.withLock { _fed } }
     var count: Int { lock.withLock { _fed.count } }
+    var isLoaded: Bool { lock.withLock { _isLoaded } }
 
-    func prepare() async throws { if let prepareError { throw prepareError } }
+    func prepare() async throws {
+        if let loadGate { try? await loadGate.clock.time.sleep(loadGate.seconds) }
+        if let prepareError { throw prepareError }
+        lock.withLock { _isLoaded = true }
+    }
     func feed(_ block: AudioBlock) async {
         if hangsInFeed { await forever() }
         var block = block

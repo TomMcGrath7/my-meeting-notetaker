@@ -13,7 +13,7 @@ final class ChannelRecorder {
     /// is a clock that was set back, and cutting would throw away sound that is new.
     static let mostOverlap = 2.0
     /// A gap up to this long is always filled; a longer one only when that much time really has passed.
-    static let mostGap = 600.0
+    static let mostGap = 5.0
     /// Longer than this no gap is filled: a Mac that slept through the night is no recording of silence.
     static let longestGap = 4 * 3600.0
 
@@ -43,7 +43,7 @@ final class ChannelRecorder {
         writer = try WAVWriter(url, syncEvery: syncEvery)
     }
 
-    /// `elapsed` is how long the recording really runs, to tell a long gap from a broken clock.
+    /// `elapsed` is how long the recording really runs, to tell a gap from a broken clock.
     func take(_ block: AudioBlock, elapsed: Double) throws -> Written {
         var out = Written()
         guard !block.samples.isEmpty else { return out }
@@ -54,7 +54,7 @@ final class ChannelRecorder {
         func fits(_ gap: Int) -> Bool {
             Double(gap) >= -Self.mostOverlap * rate
                 && (Double(gap) <= Self.mostGap * rate
-                    || (Double(gap) <= Self.longestGap * rate && seconds + Double(gap) / rate <= elapsed + 60))
+                    || (Double(gap) <= Self.longestGap * rate && seconds + Double(gap) / rate <= elapsed + Self.mostGap))
         }
         // After a jump the clock may also come back to its old time: what fits best is right.
         let ways = place.map { place in Set([shift, 0]).map { (shift: $0, gap: place + $0 - writer.samples) } } ?? []

@@ -78,10 +78,11 @@ public struct LiveTranscript: Sendable {
             guard start.isFinite, end.isFinite, end > start else { return }
             // The guess was about sound that is now known to be lost.
             if let guess = guesses[channel], guess.start >= start - 1, guess.start < end { guesses[channel] = nil }
-            // One hole is one line, however many pieces it is reported in. A very long one is written
-            // down in parts, so that a crash cannot hide it.
+            // One hole is one line, however many pieces it is reported in, also when an older piece comes
+            // last. A very long one is written down in parts, so that a crash cannot hide it.
             if let i = lastDraft(channel), drafts[i].missing == reason, start - drafts[i].end <= 1,
-               drafts[i].end - drafts[i].start < 300 {
+               drafts[i].start - end <= 1, drafts[i].end - drafts[i].start < 300 {
+                drafts[i].start = min(drafts[i].start, max(0, start))
                 drafts[i].end = max(drafts[i].end, end)
             } else {
                 drafts.append(Draft(channel: channel, pieces: [], missing: reason, start: max(0, start), end: end))

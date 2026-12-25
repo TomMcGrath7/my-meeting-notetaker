@@ -102,6 +102,14 @@ import Testing
         #expect(lines[1].start == 2 && lines[1].end == 7)
     }
 
+    /// Two parts of the app report holes, so an older piece can come after a newer one.
+    @Test func anOlderPieceOfAHoleIsNotSwallowed() {
+        var t = transcript()
+        for start in [6.0, 5, 2, 3, 7] { t.add(.missed(channel: .them, start: start, end: start + 1, reason: "crash"), now: 8) }
+        let lines = t.finish(now: 8)
+        #expect(lines.map(\.start) == [2, 5, 7] && lines.map(\.end) == [4, 7, 8])
+    }
+
     @Test func aGuessAboutLostSoundDisappears() {
         var t = transcript()
         t.add(.partial(channel: .me, start: 5, text: "lost wor"), now: 6)
@@ -120,6 +128,19 @@ import Testing
         #expect(lines.map(\.text) == ["We could also move the meeting to Thursday.", "Thursday is fine."])
         #expect(lines[1].start == 5 && !lines[1].unsure)
         #expect(t.echoes == 1)
+    }
+
+    /// The other side's microphone hears the owner, so the owner's words come back a moment later.
+    @Test func whatTheOwnerSaidFirstStaysTheOwners() {
+        let text = "I will send you the signed contract tomorrow morning"
+        func said(_ channel: AudioChannel, _ start: Double) -> LiveEvent {
+            let words = text.split(separator: " ").enumerated().map { Word(String($1), start: start + Double($0) * 0.35, end: start + Double($0) * 0.35 + 0.3) }
+            return .final(channel: channel, start: start, end: words.last!.end, text: text, words: words, speaker: nil)
+        }
+        var t = transcript([Person(name: "Anna Example")])
+        let lines = play([(14, said(.me, 10)), (14.3, said(.them, 10.3))], until: 30, &t)
+        #expect(lines.map(\.speaker) == ["Kim", "Anna Example"] && lines.map(\.text) == [text, text])
+        #expect(t.echoes == 0)
     }
 
     /// The other side has not come to the end of its line yet, so there is only a guess to compare with.
@@ -143,15 +164,19 @@ import Testing
     }
 
     @Test func nothingPilesUpInALongCall() {
-        var t = transcript(), count = 0
+        var t = transcript(), count = 0, most = 0
+        func held(_ name: String) -> Int {
+            Mirror(reflecting: t).children.first { $0.label == name }.map { Mirror(reflecting: $0.value).children.count } ?? .max
+        }
         for n in 0..<5000 {
             let at = Double(n * 4)
             t.add(final(n % 2 == 0 ? .me : .them, at, at + 3, "number \(n)"), now: at + 4)
             count += t.release(now: at + 4).count
+            most = max(most, held("drafts"))
         }
         count += t.finish(now: 20_004).count
         #expect(count == 5000)
-        #expect(MemoryLayout.size(ofValue: t) < 1000)
-        #expect(Mirror(reflecting: t).children.first { $0.label == "theirs" }.map { ($0.value as! [EchoFilter.Speech]).count }! < 40)
+        #expect(most > 0 && most < 10 && held("drafts") == 0)
+        #expect(held("theirs") < 40)
     }
 }

@@ -9,8 +9,9 @@ public enum Recovery {
         public var problems: [String] = []
     }
 
-    static let sentence = "The app stopped in the middle of this recording. The sound is there up to about the last second; "
-        + "the last words of the live transcript may be missing."
+    /// A session that cannot write any more leaves the same behind as an app that died.
+    static let sentence = "This recording was not ended properly: the app stopped in the middle of it, or the disk took nothing "
+        + "more. The sound is there up to about the last second; the last words of the live transcript may be missing."
 
     public static func run(_ store: MeetingStore, now: Date) -> Report {
         var report = Report()

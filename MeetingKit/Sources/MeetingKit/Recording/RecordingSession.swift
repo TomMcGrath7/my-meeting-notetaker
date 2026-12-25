@@ -33,17 +33,23 @@ public actor RecordingSession {
     private var helpers: [Task<Void, Never>] = []
 
     private var writer: TranscriptWriter?
+    /// Finished lines that the disk has not taken yet.
+    private var unwritten: [TranscriptLine] = []
     private var transcript: LiveTranscript
     private var liveIn: AsyncStream<AudioBlock>.Continuation?
     private var livePump: Task<Void, Never>?
     private var liveEvents: Task<Void, Never>?
-    /// Seconds of sound the engine was given but has not accepted yet, all channels together.
-    private var waiting = 0.0
-    private var tooFarBehind = false
+    /// Seconds of sound per channel that were given to the engine and that it has not accepted yet.
+    private var waiting: [AudioChannel: Double] = [:]
+    private var tooFarBehind: Set<AudioChannel> = []
     private var unheard = Unheard()
+    /// How far the engine has the sound of a channel, and how far with the silence that was put behind it.
+    private var given: [AudioChannel: (sound: Double, until: Double)] = [:]
 
-    /// Stretches of complete silence per channel; the last one is open while its end is nil.
-    private var silences: [AudioChannel: [(from: Double, to: Double?)]] = [:]
+    /// The channels that are completely silent now.
+    private var silent: Set<AudioChannel> = []
+    /// A side that was heard and then stayed silent for this long, until the end, is told afterwards.
+    private static let longSilence = 300.0
     private var problems: [(key: String, text: String)] = []
     private var savedProblems: [String] = []
     private var warnings: [(key: String, text: String, until: Double)] = []
@@ -157,7 +163,8 @@ public actor RecordingSession {
     private func take(_ block: AudioBlock) {
         guard soundIsOpen, let recorder = recorders[block.channel] else { return }
         do {
-            let written = try recorder.take(block, elapsed: elapsed)
+            // The other side's sound also shows how much time has passed, should the clock be set back.
+            let written = try recorder.take(block, elapsed: max(elapsed, soundUntil))
             if let problem = written.problem { report("clock \(block.channel)", problem) }
             soundUntil = max(soundUntil, recorder.seconds)
             lastBlockAt = elapsed
@@ -180,13 +187,14 @@ public actor RecordingSession {
         guard state.phase == .recording else { return }
         if elapsed - lastDiskLook >= 60 {
             lastDiskLook = elapsed
-            if let low = diskWarning() { warn("disk", low) } else { unwarn("disk") }
+            if let low = diskWarning() { warn("disk", low) } else { takeBack("disk") }
         }
         moveOn()
     }
 
     private func moveOn() {
         watchSilence()
+        feedSilence()
         write(transcript.release(now: position))
         warnings.removeAll { $0.until < position }
         show()
@@ -211,37 +219,38 @@ public actor RecordingSession {
 
     // MARK: silence
 
+    /// macOS gives perfect zeros instead of an error when an app may not hear something. A quiet room or
+    /// a muted speaker still has noise.
+    ///
+    /// That is a fault only of a side that was never heard. Once it was, the permission is there, and silence
+    /// is a call in which nobody speaks: then the window says so, and nothing is held against the meeting. A
+    /// device that breaks later is told by the source, in its notices.
     private func watchSilence() {
         for (channel, recorder) in recorders {
-            let silent = position - recorder.lastSound >= options.silence
-            var all = silences[channel] ?? []
-            let known = all.last.map { $0.to == nil } ?? false
-            guard silent != known else { continue }
-            if silent {
-                all.append((recorder.lastSound, nil))
-                warn("silence \(channel)", Self.silenceWarning(channel, seconds: Int(options.silence)))
-            } else {
-                all[all.count - 1].to = recorder.lastSound
-                unwarn("silence \(channel)")
+            let isSilent = position - recorder.lastSound >= options.silence
+            guard isSilent != silent.contains(channel) else { continue }
+            guard isSilent else {
+                silent.remove(channel)
+                takeBack("silence \(channel)")
+                continue
             }
-            silences[channel] = all
-            report("silence \(channel)", Self.silenceProblem(channel, all))
+            silent.insert(channel)
+            let wasHeard = recorder.lastSound > 0
+            warn("silence \(channel)", Self.silenceWarning(channel, wasHeard: wasHeard, seconds: Int(options.silence)))
+            if !wasHeard {
+                report("silence \(channel)", "\(Self.name(channel)) was completely silent from 00:00 on. If somebody was talking then, it was not recorded: the app may lack the permission, or the device was muted.")
+            }
         }
     }
 
-    /// macOS gives perfect zeros instead of an error when an app may not hear something. A quiet room or
-    /// a muted speaker still has noise.
-    private static func silenceWarning(_ channel: AudioChannel, seconds: Int) -> String {
-        channel == .me
-            ? "Your microphone has given no sound at all for \(seconds) seconds. If you are not muted: check the microphone, and allow it for this app in System Settings > Privacy & Security > Microphone."
-            : "Nothing at all has been heard from the other side for \(seconds) seconds. If somebody is talking, this app may not hear the sound of the Mac: allow it in System Settings > Privacy & Security > Screen & System Audio Recording."
-    }
+    private static func name(_ channel: AudioChannel) -> String { channel == .me ? "The microphone" : "The other side" }
 
-    private static func silenceProblem(_ channel: AudioChannel, _ all: [(from: Double, to: Double?)]) -> String {
-        let shown = all.prefix(5).map { s in s.to.map { "from \(clock(s.from)) to \(clock($0))" } ?? "from \(clock(s.from)) on" }
-        let more = all.count > 5 ? " and \(all.count - 5) more times" : ""
-        let who = channel == .me ? "The microphone" : "The other side"
-        return "\(who) was completely silent \(shown.joined(separator: ", "))\(more). If somebody was talking then, it was not recorded: the app may lack the permission, or the device was muted."
+    private static func silenceWarning(_ channel: AudioChannel, wasHeard: Bool, seconds: Int) -> String {
+        channel == .me
+            ? "Your microphone has given no sound at all for \(seconds) seconds. If you are not muted: check the microphone"
+                + (wasHeard ? "." : ", and allow it for this app in System Settings > Privacy & Security > Microphone.")
+            : "Nothing at all has been heard from the other side for \(seconds) seconds."
+                + (wasHeard ? "" : " If somebody is talking, this app may not hear the sound of the Mac: allow it in System Settings > Privacy & Security > Screen & System Audio Recording.")
     }
 
     // MARK: live engine
@@ -252,7 +261,12 @@ public actor RecordingSession {
         self.liveIn = liveIn
         liveEvents = Task {
             for await event in engine.events { heard(event) }
-            liveFailed("The speech engine stopped.")
+            // The end of the events is also what a stop looks like.
+            if stopAsked, state.live == .listening { return }
+            let why = "The speech engine stopped."
+            liveFailed(why)
+            // An engine that only falls silent cannot say any more what it has missed.
+            if !stopAsked { unheard.takeMissed(why).forEach(add) }
         }
         livePump = Task {
             do { try await engine.prepare() } catch {
@@ -264,43 +278,65 @@ public actor RecordingSession {
             liveReady(engine.name)
             for await block in blocks {
                 await engine.feed(block)
-                waiting -= block.duration
+                waiting[block.channel, default: 0] -= block.duration
+                // What it was given and what still waits for it here, it reports as missed itself.
+                if let why = await engine.failure { liveFailed(why) }
             }
         }
     }
 
+    private var isRunning: Bool { state.phase == .recording || state.phase == .stopping }
+
     private func liveReady(_ name: String) {
-        guard state.live == .loading, let id = meeting?.id else { return }
+        // A model may be ready long after the call: then it wrote none of this meeting.
+        guard isRunning, state.live == .loading, let id = meeting?.id else { return }
         state.live = .listening
         do { meeting = try store.update(id) { $0.madeBy["live"] = name } } catch { cannotSave(error) }
         show(always: true)
     }
 
     private func liveFailed(_ why: String) {
-        guard state.phase == .recording || state.phase == .stopping else { return }
+        guard isRunning else { return }
         if case .failed = state.live { return }
-        // The end of the events is what a stop looks like, too.
-        if stopAsked, state.live == .listening { return }
         state.live = .failed(why)
         liveIn?.finish()
-        report("live", "There is no live transcript from \(clock(position)) on: \(why) The sound was recorded.")
+        report("live", "There is no live transcript from \(clock(position)) on: \(Self.sentence(why)) The sound was recorded.")
         show(always: true)
     }
 
     private func feed(_ block: AudioBlock) {
         guard transcriber != nil else { return }
         if case .failed(let why) = state.live { miss(block, why); return }
-        let most = options.behind * Double(options.channels.count)
         // Once behind, wait until half of it is done: one hole is easier to read around than many.
-        if waiting + block.duration > (tooFarBehind ? most / 2 : most) {
-            tooFarBehind = true
+        let most = tooFarBehind.contains(block.channel) ? options.behind / 2 : options.behind
+        if waiting[block.channel, default: 0] + block.duration > most {
+            tooFarBehind.insert(block.channel)
             miss(block, state.live == .loading ? "the speech engine was still loading" : "the live transcript could not keep up")
             return
         }
-        tooFarBehind = false
-        waiting += block.duration
+        tooFarBehind.remove(block.channel)
         unheard.add(block)
+        hand(block)
+        given[block.channel] = (block.end, block.end)
+    }
+
+    private func hand(_ block: AudioBlock) {
+        waiting[block.channel, default: 0] += block.duration
         liveIn?.yield(block)
+    }
+
+    /// While the other side plays nothing, macOS sends nothing at all. The engine must still hear that a
+    /// sentence is over: its last words would stay a guess and hold up every line after them. So it gets
+    /// the first four seconds of the silence, which the file gets when the sound goes on.
+    private func feedSilence() {
+        guard state.live == .loading || state.live == .listening else { return }
+        for (channel, last) in given where position - last.until >= 1.5 && !tooFarBehind.contains(channel) {
+            let count = Int((min(position, last.sound + 4) - last.until) * Double(AudioBlock.sampleRate))
+            guard count > 0 else { continue }
+            let silence = AudioBlock(channel: channel, start: last.until, samples: [Int16](repeating: 0, count: count))
+            given[channel] = (last.sound, silence.end)
+            hand(silence)
+        }
     }
 
     /// Sound the engine was never given.
@@ -317,7 +353,7 @@ public actor RecordingSession {
     }
 
     private func add(_ event: LiveEvent) {
-        guard writer != nil else { return }
+        guard isRunning else { return }
         if case .missed(_, _, _, let why) = event {
             warn("missed", "Part of the call is missing from the live transcript: \(Self.sentence(why)) The sound is recorded.", for: 30)
             if !problems.contains(where: { $0.key == "missed" }) {
@@ -329,20 +365,30 @@ public actor RecordingSession {
         show(always: true)
     }
 
-    private func write(_ lines: [TranscriptLine]) {
-        guard let writer, !lines.isEmpty else { return }
+    /// Lines that the disk refuses are tried again with the next ones, and `last` of all at the end.
+    private func write(_ lines: [TranscriptLine], last: Bool = false) {
+        unwritten += lines
+        guard !lines.isEmpty || last, !unwritten.isEmpty, let id = meeting?.id else { return }
+        defer {
+            state.lines.sort { ($0.start, $0.id) < ($1.start, $1.id) }
+            state.lines.removeFirst(max(0, state.lines.count - options.linesShown))
+        }
         do {
-            for line in lines { try writer.append(line) }
-            try writer.sync()
+            // Opened anew after a failure: that cuts off the half line the disk may have taken.
+            let file = try writer ?? store.transcriptWriter(id)
+            writer = file
+            while let line = unwritten.first {
+                try file.append(line)
+                state.lines.append(unwritten.removeFirst())
+            }
+            try file.sync()
+            takeBack("transcript")
         } catch {
             // The sound matters more: it goes on until it fails itself.
+            writer = nil
             report("transcript", "The live transcript could not be written: \(error.localizedDescription)")
             warn("transcript", "The live transcript cannot be written: \(error.localizedDescription)")
-            return
         }
-        state.lines += lines
-        state.lines.sort { ($0.start, $0.id) < ($1.start, $1.id) }
-        state.lines.removeFirst(max(0, state.lines.count - options.linesShown))
     }
 
     // MARK: what the owner sees
@@ -361,7 +407,13 @@ public actor RecordingSession {
         if warnings.count > 20 { warnings.removeFirst() }
     }
 
-    private func unwarn(_ key: String) { warnings.removeAll { $0.key == key } }
+    /// What was wrong is right again.
+    private func takeBack(_ key: String) {
+        warnings.removeAll { $0.key == key }
+        guard let i = problems.firstIndex(where: { $0.key == key }) else { return }
+        problems.remove(at: i)
+        do { try saveProblems() } catch { cannotSave(error) }
+    }
 
     /// Puts a sentence into the meeting's `problems`; a newer one with the same key takes its place.
     private func report(_ key: String, _ text: String) {
@@ -402,7 +454,8 @@ public actor RecordingSession {
 
     private func closeState(_ failure: String?) {
         state.phase = .stopped
-        state.failure = state.failure ?? failure
+        let all = [state.failure, failure].compactMap { $0 }
+        state.failure = all.isEmpty ? nil : all.joined(separator: " ")
         warnings = []
         show()
         out.finish()
@@ -455,7 +508,12 @@ public actor RecordingSession {
                 recorder.abandon()
                 if state.failure == nil { report("close \(channel)", "The end of the sound may be missing: \(error.localizedDescription)") }
             }
-            guard recorder.isEmpty else { continue }
+            guard recorder.isEmpty else {
+                if recorder.lastSound > 0, position - recorder.lastSound >= Self.longSilence {
+                    report("silence \(channel)", "\(Self.name(channel)) was not heard any more after \(clock(recorder.lastSound)). If somebody was still talking, it was not recorded.")
+                }
+                continue
+            }
             // A file without sound only looks like a recording.
             if let id = meeting?.id, let url = try? store.files(id).audio(channel) { try? FileManager.default.removeItem(at: url) }
             report("silence \(channel)", channel == .me ? "Nothing was recorded from your microphone: no sound arrived." : "Nothing was recorded from the other side: no sound arrived.")
@@ -468,6 +526,7 @@ public actor RecordingSession {
         let done = await time.finishes(within: options.engineLimit) {
             await livePump.value
             await engine.finish()
+            if let why = await engine.failure { await self.liveFailed(why) }
             await liveEvents.value
         }
         guard !done else { return }
@@ -478,7 +537,7 @@ public actor RecordingSession {
     }
 
     private func finishFiles() -> Meeting? {
-        write(transcript.finish(now: position))
+        write(transcript.finish(now: position), last: true)
         if transcript.echoes > 0 {
             report("echo", "\(transcript.echoes) \(transcript.echoes == 1 ? "line" : "lines") from your microphone only repeated the other side (sound from the loudspeakers) and were left out. With headphones this does not happen.")
         }
@@ -486,7 +545,7 @@ public actor RecordingSession {
         writer = nil
         defer { lock = nil }
         guard !discardIfEmpty(), let id = meeting?.id else {
-            closeState(state.failure ?? "Nothing was recorded, so no meeting was kept.")
+            closeState(state.failure == nil ? "Nothing was recorded, so no meeting was kept." : nil)
             return nil
         }
         let seconds = recorders.values.map(\.seconds).max() ?? 0

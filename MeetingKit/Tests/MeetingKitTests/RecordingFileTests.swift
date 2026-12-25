@@ -118,7 +118,8 @@ import Testing
         #expect(touched < 0.375)
     }
 
-    @Test(arguments: [1e7, .infinity, .nan, -400, 1e300]) func aMadClockIsReportedAndCostsNoSound(start: Double) throws {
+    /// 500 s would be a gap like any other, had they passed.
+    @Test(arguments: [500, 1e7, .infinity, .nan, -400, 1e300]) func aMadClockIsReportedAndCostsNoSound(start: Double) throws {
         let t = try TempFolder(), (r, url) = try recorder(t)
         _ = try r.take(block(.me, 0, 1), elapsed: 1)
         let odd = try r.take(block(.me, start, 1, value: 7), elapsed: 2)

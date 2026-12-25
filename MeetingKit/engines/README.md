@@ -63,9 +63,11 @@ What the app does and an engine should count on:
 
 - **Standard output is for the protocol only.** Other text there is ignored. Write logs to standard error;
   its last line is shown when the engine dies.
-- **Not reading is how an engine says "slower".** The app never waits: it keeps up to 60 seconds of sound,
-  then drops what it kept and marks it as `missed`. So work in one loop that reads, listens and writes, and
-  do not collect sound inside the engine.
+- **Not reading is how an engine says "slower".** The app never waits: it keeps up to 60 seconds of each side
+  while the model loads and up to 90 seconds after that, then drops what it kept and marks it as `missed`. So
+  work in one loop that reads, listens and writes, and do not collect sound inside the engine.
+- **A side may stop sending.** macOS gives no sound at all while nothing plays. The app then puts four seconds of
+  silence behind it, so that the engine can end the line. After that the next sound is a jump in `start`.
 - An engine that takes no sound for 20 seconds, or crashes, is started again, at most 3 times per call.
 - After `finish` it has 15 seconds; then it and everything it started is ended.
 - **When standard input ends without `finish`, exit at once**: the app is gone.

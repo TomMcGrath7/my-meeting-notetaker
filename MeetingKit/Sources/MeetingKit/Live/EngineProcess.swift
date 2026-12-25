@@ -22,9 +22,10 @@ public struct EngineCommand: Sendable, Equatable {
 public struct EngineLimits: Sendable, Equatable {
     /// Loading the model.
     public var load = 120.0
-    /// Sound kept for an engine that is behind. Beyond it the oldest is given up, as one hole, and the
-    /// engine goes on with what is said now.
-    public var behind = 60.0
+    /// Sound of one channel kept for an engine that is behind. Beyond it what waits is given up, as one
+    /// hole, and the engine goes on with what is said now. More than `RecordingOptions.behind`: that much
+    /// comes at once when the model has loaded, and the engine needs time to show that it catches up.
+    public var behind = 90.0
     /// An engine that takes no sound for this long hangs.
     public var stall = 20.0
     /// Finishing the last lines after the call.
@@ -71,9 +72,11 @@ public actor EngineProcess: LiveTranscriber {
     private var finished: [CheckedContinuation<Void, Never>] = []
     private var timers: [Task<Void, Never>] = []
     private var engineSays: String?
+    public private(set) var failure: String?
 
-    /// Sound that the engine has not taken yet.
+    /// Sound that the engine has not taken yet, and how many seconds of it per channel.
     private var queue: [AudioBlock] = []
+    private var queued: [AudioChannel: Double] = [:]
     /// When the block that is being written now was handed over; nil when nothing is on its way.
     private var writingSince: Date?
     /// Sound the engine has, but has said nothing about yet, per channel.
@@ -123,7 +126,13 @@ public actor EngineProcess: LiveTranscriber {
         if case .finished = phase { return }
         guard !finishing, !block.samples.isEmpty, block.start.isFinite else { return }
         queue.append(block)
-        dropWhenBehind()
+        queued[block.channel, default: 0] += block.duration
+        if queued[block.channel, default: 0] > limits.behind {
+            // All of it, not the oldest second again and again: one hole can be read around, a sieve cannot.
+            var why = "the speech engine could not keep up"
+            if case .loading = phase { why = "the speech engine was still loading" }
+            missQueue(why)
+        }
         pump()
     }
 
@@ -263,6 +272,7 @@ public actor EngineProcess: LiveTranscriber {
         guard case .ready = phase, let child, writingSince == nil else { return }
         if !queue.isEmpty {
             let block = queue.removeFirst()
+            queued[block.channel, default: 0] -= block.duration
             writingSince = time.now()
             sent[block.channel] = max(sent[block.channel] ?? 0, block.end)
             unheard.add(block)
@@ -279,23 +289,12 @@ public actor EngineProcess: LiveTranscriber {
         return Data("{\"type\":\"sound\",\"channel\":\"\(block.channel.rawValue)\",\"start\":\(block.start),\"samples\":\"\(sound)\"}\n".utf8)
     }
 
-    private func dropWhenBehind() {
-        guard let last = queue.last, let first = queue.first(where: { $0.channel == last.channel }),
-              last.end - first.start > limits.behind else { return }
-        // All of it, not the oldest second again and again: one hole can be read around, a sieve cannot.
-        var why = "the speech engine could not keep up"
-        if case .loading = phase { why = "the speech engine was still loading" }
-        missQueue(why)
-    }
-
     private func missQueue(_ why: String) {
-        for channel in AudioChannel.allCases {
-            let blocks = queue.filter { $0.channel == channel }
-            if let first = blocks.first, let last = blocks.last {
-                out.yield(.missed(channel: channel, start: first.start, end: last.end, reason: why))
-            }
-        }
+        var given = Unheard()
+        queue.forEach { given.add($0) }
+        given.takeMissed(why).forEach { out.yield($0) }
         queue = []
+        queued = [:]
     }
 
     private func missUnheard(_ why: String) { unheard.takeMissed(why).forEach { out.yield($0) } }
@@ -338,6 +337,7 @@ public actor EngineProcess: LiveTranscriber {
 
     private func giveUp(_ why: String) {
         phase = .gaveUp(why)
+        failure = why
         run += 1 // Nothing that is still under way counts any more.
         child?.kill()
         child = nil

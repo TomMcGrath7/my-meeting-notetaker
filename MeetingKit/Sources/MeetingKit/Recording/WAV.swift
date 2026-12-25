@@ -72,8 +72,17 @@ final class WAVWriter {
     func sync() throws {
         guard fd >= 0 else { return }
         if inHeader != samples { try refreshHeader() }
-        if fsync(fd) != 0 { throw FileProblem("cannot save", url) }
+        try Self.flush(fd, url)
         onDisk = samples
+    }
+
+    /// Onto the disk itself. On a Mac `fsync` ends in the drive's own memory, which a power cut empties; only
+    /// F_FULLFSYNC goes further, and not every drive knows it.
+    private static func flush(_ fd: Int32, _ url: URL) throws {
+        #if canImport(Darwin)
+        if fcntl(fd, F_FULLFSYNC) == 0 { return }
+        #endif
+        if fsync(fd) != 0 { throw FileProblem("cannot save", url) }
     }
 
     /// Always closes, also when the last bytes cannot be saved.

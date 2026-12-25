@@ -26,6 +26,13 @@ public protocol LiveTranscriber: Sendable {
     /// No more sound. Every open line is finished as `final`, then `events` ends.
     func finish() async
     var events: AsyncStream<LiveEvent> { get }
+    /// Why the engine broke down for good, as a sentence; nil while it works or can be started again.
+    var failure: String? { get async }
+}
+
+extension LiveTranscriber {
+    /// For an engine that cannot break down on its own.
+    public var failure: String? { nil }
 }
 
 // MARK: - Careful transcript after the call

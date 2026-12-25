@@ -117,6 +117,30 @@ final class Listener: @unchecked Sendable {
         #expect(heard.finals == ["3.0 seconds"] && heard.reasons == [])
     }
 
+    /// Sound that waits is counted, not the time from its first to its last: a hole in it does not make it more.
+    @Test func whatWaitedForTheModelIsNotThrownAwayWhenItIsReady() async throws {
+        let e = engine("--load", "0.5") { $0.behind = 5 }
+        let heard = Listener(e)
+        let ready = Task { try await e.prepare() }
+        await speak(e, .me, 0, 3)
+        await speak(e, .me, 20, 21)
+        try await ready.value
+        try await finish(e, heard)
+        #expect(heard.finals == ["3.0 seconds", "1.0 seconds"] && heard.reasons == [])
+    }
+
+    @Test func whatIsTooMuchIsOneHolePerStretch() async throws {
+        let e = engine("--no-hello") { $0.behind = 3; $0.finish = 0.3 }
+        let heard = Listener(e), ready = Task { try await e.prepare() }
+        try await eventually("a process") { await e.processID != nil }
+        for start in [0.0, 1, 20, 21] { await e.feed(block(.them, start, 1)) }
+        #expect(await e.waiting == 0)
+        try await finish(e, heard)
+        await #expect(throws: EngineProblem.self) { try await ready.value }
+        #expect(heard.missed(.them) == [0...2, 20...22])
+        #expect(heard.reasons == ["the speech engine was still loading"])
+    }
+
     @Test func aModelThatNeverLoadsIsGivenUp() async throws {
         let e = engine("--no-hello") { $0.load = 0.5 }
         let ready = Task { try await e.prepare() }
@@ -172,6 +196,7 @@ final class Listener: @unchecked Sendable {
         #expect(holes.first?.lowerBound == 0 && holes.last?.upperBound == 11)
         #expect(zip(holes, holes.dropFirst()).allSatisfy { abs($0.upperBound - $1.lowerBound) < 0.001 })
         #expect(heard.finals == [])
+        #expect(await e.failure?.contains("stopped 3 times") == true)
     }
 
     @Test func anEngineThatIsKilledFromOutsideComesBack() async throws {
@@ -187,6 +212,7 @@ final class Listener: @unchecked Sendable {
         #expect(heard.finals == ["1.0 seconds", "1.0 seconds"])
         // It had heard everything: no hole is made up.
         #expect(heard.reasons == [])
+        #expect(await e.failure == nil)
     }
 
     @Test func anEngineThatStopsListeningIsStartedAgain() async throws {
@@ -254,6 +280,27 @@ final class Listener: @unchecked Sendable {
         let pid = await e!.processID!
         e = nil
         try await eventually("no process") { !isAlive(pid) }
+    }
+
+    /// No window may show an engine at work that was given up long ago.
+    @Test func aRecordingSaysThatItsEngineIsGone() async throws {
+        let temp = TempStore(), source = ScriptedSource(), e = engine("--crash-after", "3") { $0.restarts = 1 }
+        let session = RecordingSession(store: temp.store, source: source, transcriber: e, time: ManualClock().time)
+        let m = try await session.start()
+        for s in 0..<20 { source.send(block(.me, Double(s), 1)) }
+        try await eventually("the end of patience") { await e.failure != nil }
+        source.send(block(.me, 20, 1))
+        try await eventually("a window that says so") {
+            if case .failed(let why) = await session.state.live { why.contains("stopped 2 times") } else { false }
+        }
+        source.send(block(.me, 21, 1))
+        let done = try #require(await session.stop())
+        #expect(done.problems.contains { $0.contains("There is no live transcript from") && $0.contains("stopped 2 times") })
+        #expect(try WAVReader(temp.store.files(m.id).audio(.me)).seconds == 22)
+        // And every second is accounted for.
+        let holes = try temp.store.transcript(m.id)
+        #expect(holes.allSatisfy { $0.missing != nil } && holes.first?.start == 0 && holes.last?.end == 22)
+        #expect(zip(holes, holes.dropFirst()).allSatisfy { abs($0.end - $1.start) < 0.01 })
     }
 
     /// The whole way: a real recording with a real engine process that dies in the middle.
