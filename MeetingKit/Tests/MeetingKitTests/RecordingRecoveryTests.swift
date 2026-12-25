@@ -67,6 +67,28 @@ import Testing
         #expect(Recovery.run(t.store, now: christmasEve).repaired == [id])
     }
 
+    /// A recording never goes on without its lock: the next repair would close it in the middle of the call.
+    @Test func aFolderThatSomebodyKeepsIsNotRecordedInto() throws {
+        let t = TempStore(), folder = try t.store.files(try t.store.create(title: "Call", start: christmasEve).id).folder
+        var other = try MeetingLock.hold(folder)
+        #expect(throws: FileProblem.self) { try MeetingLock.hold(folder, tries: 3) }
+        #expect(other != nil)
+        other = nil
+        #expect(try MeetingLock.hold(folder, tries: 3) != nil)
+    }
+
+    /// "Nobody can say" is not "this disk has no locks", after which a meeting is repaired without one.
+    @Test func aLockThatCannotBeAskedForIsAnError() throws {
+        let t = try TempFolder()
+        #expect(throws: FileProblem.self) { try MeetingLock.take(t.file("not there")) }
+    }
+
+    /// The clock of a network drive may be ahead of the Mac's. Its files are no less alive for that.
+    @Test(arguments: [(0.0, true), (119.0, true), (121.0, false), (-300.0, true), (-90_000.0, false)])
+    func aFileThatWasJustWrittenIsAlive(age: Double, alive: Bool) {
+        #expect(Recovery.isFresh(christmasEve.addingTimeInterval(-age), now: christmasEve) == alive)
+    }
+
     @Test func damageIsSaidAndDoesNotStopTheRepair() throws {
         let t = TempStore(), id = try dead(t), files = try t.store.files(id)
         try Data("rubbish in the middle\n{}\n".utf8).write(to: files.transcript)

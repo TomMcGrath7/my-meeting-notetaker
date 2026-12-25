@@ -21,15 +21,32 @@ final class MeetingLock {
     private init(fd: Int32) { self.fd = fd }
     deinit { _ = close(fd) }
 
-    static func take(_ folder: URL) -> Attempt {
-        let fd = open(folder.path, O_RDONLY | O_CLOEXEC)
-        guard fd >= 0 else { return .unsupported }
+    /// Throws when the lock is refused for another reason. That does not mean that nobody has it.
+    static func take(_ folder: URL) throws -> Attempt {
+        let (fd, code) = SafeFile.call(folder) { open($0, O_RDONLY | O_CLOEXEC) }
+        if fd < 0, code == EINTR { return try take(folder) }
+        guard fd >= 0 else { throw FileProblem("cannot open", folder, errno: code) }
         while flock(fd, LOCK_EX | LOCK_NB) != 0 {
-            if errno == EINTR { continue }
-            let taken = errno == EWOULDBLOCK
+            let code = errno
+            if code == EINTR { continue }
             _ = close(fd)
-            return taken ? .busy : .unsupported
+            if code == EWOULDBLOCK { return .busy }
+            if code == ENOTSUP || code == EOPNOTSUPP || code == ENOSYS { return .unsupported }
+            throw FileProblem("cannot lock", folder, errno: code)
         }
         return .held(MeetingLock(fd: fd))
+    }
+
+    /// Waits a moment (two seconds, as a rule) for somebody else who has the folder, and throws when they
+    /// keep it. Nil on a disk without locks.
+    static func hold(_ folder: URL, tries: Int = 2000) throws -> MeetingLock? {
+        for _ in 0..<tries {
+            switch try take(folder) {
+            case .held(let lock): return lock
+            case .unsupported: return nil
+            case .busy: usleep(1000)
+            }
+        }
+        throw FileProblem(sentence: "the new meeting's folder is in use by another program. Start the recording again")
     }
 }

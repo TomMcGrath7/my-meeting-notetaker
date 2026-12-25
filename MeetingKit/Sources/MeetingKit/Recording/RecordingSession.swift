@@ -123,12 +123,7 @@ public actor RecordingSession {
         self.meeting = meeting
         let files = try store.files(meeting.id)
         // A repair that runs right now may have seen the new folder before it was locked.
-        for _ in 0..<2000 {
-            let attempt = MeetingLock.take(files.folder)
-            if case .busy = attempt { usleep(1000); continue }
-            if case .held(let lock) = attempt { self.lock = lock }
-            break
-        }
+        lock = try MeetingLock.hold(files.folder)
         meeting = try store.update(meeting.id) { $0.state = .recording; $0.end = nil; $0.problems = [] }
         self.meeting = meeting
         for channel in options.channels {
