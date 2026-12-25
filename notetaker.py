@@ -62,12 +62,17 @@ from pathlib import Path
 # --------------------------------------------------------------------------- #
 
 def sh(cmd: list[str], capture: bool = True) -> str:
-    """Run a command, return stdout. Raise with stderr on failure."""
-    proc = subprocess.run(cmd, capture_output=capture, text=True)
+    """Run a command, return stdout. Raise with what it said on failure. It gets
+    no standard input: in a `while read` loop ffmpeg would take the list of files
+    for keys, and the first "q" in it ends the recording there, with exit code 0."""
+    proc = subprocess.run(cmd, capture_output=capture, text=True,
+                          stdin=subprocess.DEVNULL)
     if proc.returncode != 0:
+        # `speech` gives some of its reasons on stdout.
         raise RuntimeError(
             f"command failed ({proc.returncode}): {' '.join(cmd)}\n"
-            f"--- stderr ---\n{proc.stderr}"
+            f"--- stderr ---\n{proc.stderr}\n"
+            f"--- the end of stdout ---\n{(proc.stdout or '')[-500:]}"
         )
     return proc.stdout or ""
 
@@ -365,16 +370,27 @@ def _cut_wav(wav: Path, start: float, length: float, out: Path) -> Path:
        capture=True)
     return out
 
+# What `speech align` says, with exit code 1, when the model wrote nothing down:
+# a cough, a chair, a stretch in which nobody speaks.
+NO_TEXT = "no text to align"
+
 def run_align(wav: Path, model: str, language: str | None,
               transcript: str | None = None) -> str:
     """One `speech align` call. With `transcript`, switches to forced alignment
-    (--text), which skips ASR and so isn't bound by the ASR --max-tokens cap."""
+    (--text), which skips ASR and so isn't bound by the ASR --max-tokens cap.
+    A piece of audio without any words is an answer, not a failure."""
     cmd = ["speech", "align", str(wav), "--model", model]
     if language:
         cmd += ["--language", language]
     if transcript:
-        cmd += ["--text", transcript]
-    return sh(cmd)
+        # As one argument: a text that begins with "- " would be read as an option.
+        cmd.append(f"--text={transcript}")
+    try:
+        return sh(cmd)
+    except RuntimeError as e:
+        if transcript or NO_TEXT not in str(e):
+            raise
+        return NO_TEXT
 
 class AlignmentCollapse(RuntimeError):
     """Raised (only under strict mode) when one or more align chunks collapse —
@@ -1856,7 +1872,7 @@ def mean_volume(src: Path) -> float | None:
     proc = subprocess.run(
         ["ffmpeg", "-hide_banner", "-nostats", "-i", str(src), "-vn",
          "-af", "volumedetect", "-f", "null", "-"],
-        capture_output=True, text=True)
+        capture_output=True, text=True, stdin=subprocess.DEVNULL)
     return parse_mean_volume(proc.stderr or "")
 
 def louder(first_db: float | None, second_db: float | None) -> str:

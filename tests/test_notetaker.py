@@ -72,6 +72,7 @@ NEEDS_SEAM = unittest.skipUnless(
                "(add --with-requirements requirements-llm-seam.txt)")
 
 FIX = Path(__file__).parent / "fixtures"
+REPO = Path(N.__file__).resolve().parent
 
 
 # --------------------------------------------------------------------------- #
@@ -231,6 +232,66 @@ class TestMerge(unittest.TestCase):
         words = [N.Word("hello", 0, 1), N.Word(",", 1, 1.1), N.Word("world", 1.1, 2)]
         segs = N.merge(words, turns)
         self.assertEqual(segs[0].text, "hello, world")
+
+
+# --------------------------------------------------------------------------- #
+# sh / run_align : what the tools are given, and what their failures say
+# --------------------------------------------------------------------------- #
+
+class TestTools(unittest.TestCase):
+    """Real child processes; only the name of the program is not `speech`."""
+
+    def test_a_tool_does_not_read_our_standard_input(self):
+        """In `while read f; do ...; done < list`, ffmpeg took the list for keys
+        that were pressed, and a "q" in it ended the conversion half way."""
+        done = subprocess.run(
+            [sys.executable, "-c",
+             "import sys, notetaker as N\n"
+             "print(N.sh([sys.executable, '-c', 'import sys; print(repr(sys.stdin.read()))']))\n"
+             "print('left:', sys.stdin.read())"],
+            input="q3 planning.m4a\n", capture_output=True, text=True, check=True, cwd=REPO)
+        self.assertEqual(done.stdout.split("\n")[0], "''")
+        self.assertIn("left: q3 planning.m4a", done.stdout)
+
+    def test_the_volume_is_measured_without_our_standard_input_too(self):
+        quiet = SimpleNamespace(stderr="mean_volume: -52.0 dB")
+        with mock.patch.object(N, "need"), \
+                mock.patch.object(N.subprocess, "run", return_value=quiet) as run:
+            self.assertEqual(N.mean_volume(Path("a.m4a")), -52.0)
+        self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+    def test_a_failure_shows_what_the_tool_said_on_either_stream(self):
+        with self.assertRaises(RuntimeError) as cm:
+            N.sh([sys.executable, "-c", "import sys; print('on stdout'); "
+                  "print('on stderr', file=sys.stderr); sys.exit(3)"])
+        command, said = str(cm.exception).split("--- stderr ---")
+        self.assertIn("(3)", command)
+        self.assertIn("on stderr", said)
+        self.assertIn("on stdout", said)
+
+    @staticmethod
+    def _fails(said):
+        """sh(), for a `speech` that prints `said` and ends with exit code 1. (It
+        gets the text backwards: the command is a part of the error, too.)"""
+        real = N.sh
+        return lambda cmd: real([sys.executable, "-c",
+                                 "import sys; print(sys.argv[1][::-1]); sys.exit(1)", said[::-1]])
+
+    def test_audio_without_words_is_not_a_failure(self):
+        with mock.patch.object(N, "sh", self._fails("Transcription: \nError: no text to align")):
+            self.assertEqual(N.parse_align(N.run_align(Path("x.wav"), "1.7B", None)), [])
+            # with a text of ours it would be one
+            with self.assertRaises(RuntimeError):
+                N.run_align(Path("x.wav"), "1.7B", None, "hello")
+        with mock.patch.object(N, "sh", self._fails("Error: the model is not there")), \
+                self.assertRaises(RuntimeError) as cm:
+            N.run_align(Path("x.wav"), "1.7B", None)
+        self.assertIn("the model is not there", str(cm.exception))
+
+    def test_a_text_that_starts_with_a_dash_is_one_argument(self):
+        with mock.patch.object(N, "sh", return_value="") as sh:
+            N.run_align(Path("x.wav"), "1.7B", "en", "- Yes, exactly.")
+        self.assertEqual(sh.call_args.args[0][-1], "--text=- Yes, exactly.")
 
 
 # --------------------------------------------------------------------------- #
@@ -2469,7 +2530,6 @@ class TestParticipants(unittest.TestCase):
 # one owner of the default models
 # --------------------------------------------------------------------------- #
 
-REPO = Path(N.__file__).resolve().parent
 PROCESS_SH = REPO / "scripts" / "process.sh"
 APP = REPO / "DropMemo" / "DropMemoApp.swift"
 
