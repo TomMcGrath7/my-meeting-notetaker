@@ -32,7 +32,7 @@ public enum Recovery {
 
     private static func repair(_ id: MeetingID, in store: MeetingStore, now: Date) throws -> Bool {
         let files = try store.files(id)
-        let lock = MeetingLock.take(files.folder)
+        let lock = try MeetingLock.take(files.folder)
         switch lock {
         case .busy: return false
         // Without locks the files themselves show the life: a recording grows every second.
@@ -70,11 +70,18 @@ public enum Recovery {
         }
     }
 
-    private static func grewLately(_ files: MeetingFiles, now: Date) -> Bool {
-        AudioChannel.allCases.contains { channel in
-            let facts = try? FileManager.default.attributesOfItem(atPath: files.audio(channel).path)
-            guard let changed = facts?[.modificationDate] as? Date else { return false }
-            return now.timeIntervalSince(changed) < 120
+    /// The first moment counts too, when there are the facts and no sound yet.
+    static func grewLately(_ files: MeetingFiles, now: Date) -> Bool {
+        ([files.facts, files.transcript] + AudioChannel.allCases.map { files.audio($0) }).contains { file in
+            let about = try? FileManager.default.attributesOfItem(atPath: file.path)
+            guard let changed = about?[.modificationDate] as? Date else { return false }
+            return isFresh(changed, now: now)
         }
+    }
+
+    /// A network drive has a clock of its own, which may be ahead of this one: a file from the near future
+    /// is growing. One from days ahead was dated by a clock that was wrong.
+    static func isFresh(_ changed: Date, now: Date) -> Bool {
+        (-86_400..<120).contains(now.timeIntervalSince(changed))
     }
 }

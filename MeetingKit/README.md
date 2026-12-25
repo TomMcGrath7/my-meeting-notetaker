@@ -148,11 +148,12 @@ let meeting = await session.stop()                      // nil when nothing was 
 
 - **The sound comes first.** A block is in the file before anything else looks at it, and nothing waits for the
   live engine. An engine that is slow, hangs or crashes costs live text, never sound; what it missed is a line
-  with `missing`.
+  with `missing`. So is a call that ends before the engine has loaded its model: `stop` does not wait for that.
 - **After a crash or a power cut** the sound plays up to about the last second (a power cut may cost about five;
   more on a drive that says it has saved when it has not). Call `Recovery.run(store, now:)` once when the app
   starts: it closes meetings that were left in `recording`, also after a disk that was full to the last byte. A
-  meeting that is being recorded right now is locked and left alone, also when another program records it.
+  meeting that is being recorded right now is locked and left alone, also when another program records it; without
+  that lock no recording starts (a disk that has no locks, like some network drives, is the exception).
 - **Both files stay in step.** The place of a sound in `me.wav` and `them.wav` is its time in the call: sound that
   is missing becomes silence, sound that comes twice is written once.
 - **Perfect silence is a fault of a side that was never heard; a quiet room is not perfect silence.** macOS gives
@@ -161,7 +162,8 @@ let meeting = await session.stop()                      // nil when nothing was 
   in which nobody speaks: a hint in the window, and in `problems` only when a side was not heard for the last five
   minutes or more.
 - **Loudspeakers.** The microphone then hears the others too. `EchoFilter` leaves out what only repeats the other
-  side at the same moment, never what the owner said first. In doubt a line stays and is marked `unsure`.
+  side at the same moment, never what the owner said first. One word inside the line may be misheard; with more, or
+  another first or last word, the line stays and is marked `unsure`.
 - **The live engine** is a program of its own that `EngineProcess` starts. How to install the free one, and how to
   write another, is in [`engines/README.md`](engines/README.md).
 

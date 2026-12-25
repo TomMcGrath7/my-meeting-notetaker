@@ -141,6 +141,9 @@ public actor EngineProcess: LiveTranscriber {
         if !finishing {
             finishing = true
             if child == nil { close(); return }
+            // The call was over before the model was there: nobody waits for that. An engine that comes back
+            // after a crash gets its time: sound is waiting for it.
+            if loaded != nil { child?.kill() }
             pump()
             timers.append(Task { [weak self, time, limits] in
                 if (try? await time.sleep(limits.finish)) != nil { await self?.outOfTime() }
@@ -229,7 +232,8 @@ public actor EngineProcess: LiveTranscriber {
             start["language"] = command.language
             if let data = try? JSONSerialization.data(withJSONObject: start, options: .sortedKeys) { child?.write(data + Data("\n".utf8)) }
         case "ready":
-            guard case .loading = phase else { return }
+            // `finish` ends an engine that is still loading. This may have been on its way then.
+            guard case .loading = phase, !(finishing && loaded != nil) else { return }
             phase = .ready
             loaded?.resume()
             loaded = nil
@@ -317,7 +321,12 @@ public actor EngineProcess: LiveTranscriber {
         }
         let why = Self.reason(end, engineSays)
         missUnheard("the speech engine stopped: \(why)")
-        if finishing { close(); return }
+        if finishing {
+            // One that was never ready is told in `close`.
+            if loaded == nil { missQueue("the speech engine stopped: \(why)") }
+            close()
+            return
+        }
         if loaded != nil {
             giveUp("The speech engine did not start: \(why).")
         } else if restarts >= limits.restarts {

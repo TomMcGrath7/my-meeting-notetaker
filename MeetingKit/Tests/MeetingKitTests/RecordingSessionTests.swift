@@ -130,12 +130,35 @@ import Glibc
         r.engine.prepareError = EngineProblem("The model is not downloaded: run this.")
         let m = try await r.session.start()
         try await r.play(0..<30)
-        #expect(await r.session.state.live == .failed("The model is not downloaded: run this."))
+        try await eventually("a window that says so") { await r.session.state.live == .failed("The model is not downloaded: run this.") }
         let done = try #require(await r.session.stop())
         #expect(try r.seconds(m.id, .me) == 30)
         #expect(done.problems.contains { $0.contains("There is no live transcript") && $0.contains("run this.") && !$0.contains("..") })
         #expect(done.madeBy["live"] == nil)
         #expect(try r.store.transcript(m.id).map(\.end) == [30, 30])
+    }
+
+    /// What waited for the model is one hole, together with what is said afterwards, and nothing is told twice.
+    @Test func anEngineThatFailsToLoadAfterAWhileLeavesOneHole() async throws {
+        let r = Rig()
+        let (loading, loaded) = AsyncStream<Void>.makeStream()
+        r.engine.loading = loading
+        r.engine.prepareError = EngineProblem("The model is damaged.")
+        r.engine.hangsInFinish = true
+        let m = try await r.session.start()
+        try await r.play(0..<5)
+        #expect(await r.session.state.live == .loading)
+        // The failure comes while sound goes on, so it may meet the new sound in any order.
+        loaded.finish()
+        try await r.play(5..<30)
+        try await eventually("the failure") { await r.session.state.live == .failed("The model is damaged.") }
+        let stop = Task { await r.session.stop() }
+        try await eventually("the end of the sound") { try WAVReader(r.store.files(m.id).audio(.them)).samples == 30 * rate }
+        try await eventually("the end of patience") { r.clock.advance(5); return await r.session.state.phase == .stopped }
+        _ = await stop.value
+        let holes = try r.store.transcript(m.id)
+        #expect(holes.map(\.start) == [0, 0] && holes.map(\.end) == [30, 30])
+        #expect(holes.allSatisfy { $0.missing == "The model is damaged." })
     }
 
     /// An engine that is gone without a word: what it was given is a hole, and what comes after as well.
@@ -153,6 +176,38 @@ import Glibc
             #expect(holes.allSatisfy { $0.missing != nil })
             #expect(holes.reduce(0) { $0 + $1.end - $1.start } == 8)
         }
+    }
+
+    /// No time passes on the clock here: whoever waits for the model waits for ever.
+    @Test func aStopDoesNotWaitForAModelThatIsStillLoading() async throws {
+        let r = Rig()
+        r.engine.loadGate = (r.clock, 10_000)
+        let m = try await r.session.start()
+        try await r.play(0..<5)
+        let stop = Task { await r.session.stop() }
+        try await eventually("the end", within: 20) { await r.session.state.phase == .stopped }
+        let done = try #require(await stop.value)
+        let holes = try r.store.transcript(m.id)
+        #expect(holes.map(\.start) == [0, 0] && holes.map(\.end) == [5, 5])
+        #expect(holes.allSatisfy { $0.missing == "the speech engine was not ready when the call ended" })
+        // Nothing broke: the call was only shorter than the loading.
+        #expect(done.state == .recorded && done.problems.count == 1)
+        #expect(done.problems.first?.contains("has holes") == true)
+        // Nobody goes on loading either: its waiting was broken off.
+        try await eventually("the end of the loading", within: 20) { r.engine.isLoaded }
+    }
+
+    /// An engine that dies while it loads may never answer.
+    @Test func aStopDoesNotWaitForAnEngineThatIsGoneAndStillLoading() async throws {
+        let r = Rig()
+        r.engine.loadGate = (r.clock, 10_000)
+        try await r.session.start()
+        try await r.play(0..<5)
+        r.engine.say.finish()
+        try await eventually("a window that says so") { await r.session.state.live == .failed("The speech engine stopped.") }
+        let stop = Task { await r.session.stop() }
+        try await eventually("the end", within: 20) { await r.session.state.phase == .stopped }
+        #expect(await stop.value?.state == .recorded)
     }
 
     @Test func aModelThatIsReadyAfterTheCallChangesNothing() async throws {
@@ -191,6 +246,61 @@ import Glibc
         let them = try WAVReader(r.store.files(m.id).audio(.them))
         #expect(them.seconds == 17)
         #expect(try them.read(from: 5 * rate - 1, count: 2) == [2000, 0] && them.read(from: 15 * rate - 1, count: 2) == [0, 2000])
+    }
+
+    /// Sound behind a silence that covers the same time would be out of order, and lost if the engine died then.
+    private func isInOrder(_ r: Rig) -> Bool {
+        AudioChannel.allCases.allSatisfy { channel in
+            let fed = r.engine.fed.filter { $0.channel == channel }
+            return zip(fed, fed.dropFirst()).allSatisfy { $0.end <= $1.start + 0.001 }
+        }
+    }
+
+    /// The Mac slept: the clock went on, the sound did not.
+    @Test func afterASleepTheEngineStillGetsTheSoundInOrder() async throws {
+        let r = Rig()
+        try await r.session.start()
+        try await r.play(0..<5)
+        r.clock.advance(3600)
+        try await eventually("a second of the clock") { r.clock.advance(1); return await r.session.state.elapsed > 3000 }
+        try await r.play(5..<7)
+        try await eventually("the sound") { r.engine.fed.last { $0.channel == .them }?.end == 7 }
+        #expect(isInOrder(r))
+        await r.session.stop()
+    }
+
+    @Test func aSideThatArrivesALittleLateIsStillInOrder() async throws {
+        let r = Rig()
+        try await r.session.start()
+        try await r.play(0..<5)
+        try await r.play(5..<7, them: nil)
+        try await eventually("the silence") { (r.engine.fed.last { $0.channel == .them }?.end ?? 0) > 5 }
+        r.source.send(block(.them, 6.5, 1, value: 2000))
+        try await eventually("the sound") { r.engine.fed.last { $0.channel == .them }?.end == 7.5 }
+        #expect(isInOrder(r))
+        await r.session.stop()
+    }
+
+    /// Later than that, and the engine has heard silence for this time already: a hole, and nothing out of order.
+    @Test func aSideThatArrivesFarTooLateIsAHoleOnce() async throws {
+        let r = Rig()
+        let m = try await r.session.start()
+        func theirs() -> Double { r.engine.fed.last { $0.channel == .them }?.end ?? 0 }
+        try await r.play(0..<5)
+        try await r.play(5..<8, them: nil)
+        try await eventually("the silence") { theirs() == 7 }
+        for start in [5.0, 6, 7] { r.source.send(block(.them, start, 1, value: 2000)) }
+        try await eventually("the sound") { theirs() == 8 }
+        // It has learned: this time it waits for the same delay.
+        try await r.play(8..<11, them: nil)
+        for start in [8.0, 9, 10] { r.source.send(block(.them, start, 1, value: 2000)) }
+        try await eventually("the sound") { theirs() == 11 }
+        #expect(isInOrder(r))
+        await r.session.stop()
+        let holes = try r.store.transcript(m.id).filter { $0.missing != nil }
+        #expect(holes.allSatisfy { $0.channel == .them && $0.start >= 5 && $0.end <= 7 })
+        #expect(holes.reduce(0) { $0 + $1.end - $1.start } == 2)
+        #expect(try r.seconds(m.id, .them) == 11)
     }
 
     @Test func recordingWithoutLiveTextHasNoHoles() async throws {
@@ -496,6 +606,21 @@ import Glibc
         let done = try #require(await r.session.stop())
         #expect(done.problems == [] && done.state == .recorded)
         #expect(try r.store.transcript(m.id).map(\.id) == [1, 2, 3])
+    }
+
+    /// Nobody says a word after the disk has room again.
+    @Test func aLineTheDiskRefusedIsWrittenWithoutWaitingForTheNextOne() async throws {
+        let r = Rig()
+        let m = try await r.session.start(), path = try r.store.files(m.id).transcript.path
+        try await r.play(0..<3)
+        try r.fillDisk { $0 == path }
+        r.engine.say.yield(said(.me, 0, 2, "one"))
+        try await r.play(3..<10)
+        try await eventually("the warning") { await r.session.state.warnings.contains { $0.contains("cannot be written") } }
+        #expect(try r.store.transcript(m.id) == [])
+        try await eventually("the line", within: 20) { r.clock.advance(1); return try r.store.transcript(m.id).map(\.text) == ["one"] }
+        try await eventually("no warning") { r.clock.advance(1); return await !r.session.state.warnings.contains { $0.contains("cannot be written") } }
+        await r.session.stop()
     }
     #endif
 

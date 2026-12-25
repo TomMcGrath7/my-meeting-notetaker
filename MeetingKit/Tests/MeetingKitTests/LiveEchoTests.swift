@@ -107,6 +107,12 @@ import Testing
         ("The budget for the new building is two million euros this year.", "the budget for the new building no way million euros this year"),
         ("The meeting with the architect is on the fourth floor.", "the meeting stop the architect is on the wait floor"),
         ("Das Angebot geht am Freitag an das ganze Team.", "das Angebot geht nicht Montag an das ganze Team"),
+        // One word that sounds like theirs is still another word, first and last in the line,
+        ("So we send the offer on Friday.", "no we send the offer on Friday"),
+        ("We send the offer to all of them on Friday.", "we send the offer to all of them on Monday"),
+        ("Mein Vorschlag ist dass wir am Freitag liefern.", "nein Vorschlag ist dass wir am Freitag liefern"),
+        // and two of them are more than a word misheard.
+        ("I think we do now want the bigger room for all of us.", "I think we do not want the bigger zoom for all of us"),
     ])
     func ownWordsInPlaceOfTheirsKeepTheLine(them: String, me: String) {
         #expect(judge(timed(10.1, me), timed(10, them)) == .doubtful)
