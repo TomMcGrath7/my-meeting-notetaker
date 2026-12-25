@@ -3473,9 +3473,19 @@ def _run(args, until_done: contextlib.ExitStack):
 # argparse
 # --------------------------------------------------------------------------- #
 
+def file_name(given: str) -> str:
+    """For ffmpeg and speech a name that begins with "-" is an option, and Path takes
+    the "./" off that a person writes against it. A whole path begins with "/"."""
+    return os.path.abspath(given) if str(Path(given)).startswith("-") else given
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        if any(a.startswith("-") and (a[1:2] != "-" or os.path.exists(a)) for a in sys.argv[1:]):
+            message += ". For a name that begins with -, write ./ in front of it"
+        super().error(message)
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description=__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = _Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
 
     common = argparse.ArgumentParser(add_help=False)
@@ -3496,7 +3506,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     c = sub.add_parser("check", parents=[common],
                        help="verify diarize/align output formats on a file")
-    c.add_argument("file")
+    c.add_argument("file", type=file_name)
     c.set_defaults(func=cmd_check)
 
     a = sub.add_parser("align-report",
@@ -3517,13 +3527,13 @@ def build_parser() -> argparse.ArgumentParser:
     d.set_defaults(func=cmd_defaults)
 
     r = sub.add_parser("run", parents=[common], help="full pipeline")
-    r.add_argument("file", nargs="?", help="audio file (m4a/wav/mp3/caf)")
-    r.add_argument("--me",
+    r.add_argument("file", nargs="?", type=file_name, help="audio file (m4a/wav/mp3/caf)")
+    r.add_argument("--me", type=file_name,
                    help="with --them, instead of an audio file: a call recorded as two "
                         "files that start together. This one is the microphone, so all "
                         "of it is the --owner, but for what it heard of the others "
                         "through the loudspeaker. Also writes transcript.jsonl.")
-    r.add_argument("--them",
+    r.add_argument("--them", type=file_name,
                    help="with --me: what the computer played, everybody else on the call")
     r.add_argument("--owner", default=None,
                    help="with --me: the name of whoever is behind the microphone "
@@ -3534,7 +3544,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--config", default=None,
                    help="participants + context (YAML or JSON). Not given: "
                         "config.yaml in this folder, if there is one")
-    r.add_argument("--out-dir", default="./out")
+    r.add_argument("--out-dir", type=file_name, default="./out")
     r.add_argument("--denoise", action="store_true",
                    help="run speech denoise first (good for noisy calls)")
     r.add_argument("--transcript",
@@ -3542,7 +3552,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "Voice Memos); force-align THIS text to the audio instead "
                         "of transcribing. Better text, but best-effort across "
                         "chunks since the source text is untimed.")
-    r.add_argument("--second",
+    r.add_argument("--second", type=file_name,
                    help="a second recording of the SAME meeting (another phone "
                         "or laptop): audio, or the pipeline.json of an earlier "
                         "run of it. It is lined up with the first on the words, "

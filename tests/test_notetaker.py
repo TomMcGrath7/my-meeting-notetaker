@@ -2812,14 +2812,16 @@ class TestProcessSh(unittest.TestCase):
             '[ -z "$WRITES" ] || { mkdir -p "$OUT_ROOT/made"; '
             'for o in "$@"; do case "$o" in */out-*) mkdir -p "$o"; '
             'echo "{}" > "$o/pipeline.json";; esac; done; }; return "${FAILS:-0}"; }; '
-            'export -f uv caffeinate; exec bash "$0" "$@"')
+            # by its path, as DropMemo starts it: on a Mac that is bash 3.2
+            'export -f uv caffeinate; exec /bin/bash "$0" "$@"')
 
     def _run(self, *flags, memo=True, config=False, **env):
         """(the notetaker's arguments, the output lines, the exit code). With
         `config` the script lies in a checkout that has a config.yaml."""
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)
-            (tmp / "memo.m4a").write_bytes(b"")
+            for name in ("memo.m4a", *(f for f in flags if f.endswith(".m4a"))):
+                (tmp / name).write_bytes(b"")
             script = PROCESS_SH
             if config:
                 script = tmp / "scripts" / "process.sh"
@@ -2830,7 +2832,7 @@ class TestProcessSh(unittest.TestCase):
             clean = {k: v for k, v in os.environ.items()
                      if k not in ("LLM_BACKEND", "CLAUDE_MODEL", "OLLAMA_MODEL", "OLLAMA_URL")}
             done = subprocess.run(
-                ["bash", "-c", self.STUB, str(script), *flags],
+                ["/bin/bash", "-c", self.STUB, str(script), *flags], cwd=d,
                 env={**clean, "OUT_ROOT": d, "SEEN": str(tmp / "seen"), "WRITES": "",
                      **env}, capture_output=True, text=True)
             args = (tmp / "seen").read_text().splitlines()
@@ -2900,10 +2902,50 @@ class TestProcessSh(unittest.TestCase):
         for meeting in (("--meeting", "folder"), ("--meeting=folder",)):
             args, _, _ = self._run(*meeting, config=True)
             self.assertNotIn("--config", args)
+        # a folder with such a name is not the flag
+        args, _, _ = self._run("--me", "my --meeting/me.wav", "--them", "c.wav",
+                               memo=False, config=True)
+        self.assertIn("--config", args)
+
+    def test_no_flags_at_all_does_not_stop_an_old_bash(self):
+        """Read and not run: only a Mac has the bash that may stop at these."""
+        code = re.sub(r"(?m)^\s*#.*", "", PROCESS_SH.read_text(encoding="utf-8"))
+        self.assertIn('${1+"$@"}', code)
+        self.assertNotRegex(code.replace('${1+"$@"}', ""), r"\$[@*]|for \w+; do")
+
+    def test_a_recording_whose_name_begins_with_a_dash(self):
+        for name in ("-call.m4a", "--call.m4a"):
+            args, _, code = self._run(name, "--denoise", memo=False)
+            self.assertEqual((code, args[:2], args[-1]), (0, ["run", "./" + name], "--denoise"))
 
     def test_the_mac_is_kept_awake_until_the_script_ends(self):
         self._run()
         self.assertEqual(self.awake, ["-i", "-w", self.pid])
+
+
+class TestNamesWithADash(unittest.TestCase):
+    """ffmpeg and speech take a name that begins with "-" for an option."""
+
+    def test_such_a_name_is_made_whole(self):
+        parse = N.build_parser().parse_args
+        args = parse(["run", "--out-dir=-out", "--me=-me.wav", "--them", "./-them.wav",
+                      "--second=--b.m4a", "./-call.m4a"])
+        for name in (args.out_dir, args.me, args.them, args.second, args.file,
+                     parse(["check", "./-call.wav"]).file):
+            self.assertEqual(Path(name).parent, Path.cwd(), name)
+        # any other name stays as it was written
+        args = parse(["run", "a/-b.m4a"])
+        self.assertEqual((args.file, args.out_dir), ("a/-b.m4a", "./out"))
+
+    def test_where_it_is_refused_the_way_out_is_named(self):
+        for argv in (["run", "-call.m4a"], ["check", "-call.wav"],
+                     ["run", "--me", "-me.wav", "--them", "b.wav"],
+                     ["run", "a.m4a", "--out-dir", "-out"]):
+            err = io.StringIO()
+            with mock.patch.object(sys, "argv", ["notetaker.py", *argv]), \
+                    redirect_stderr(err), self.assertRaises(SystemExit):
+                N.main()
+            self.assertIn("write ./ in front of it", err.getvalue())
 
 
 # --------------------------------------------------------------------------- #
