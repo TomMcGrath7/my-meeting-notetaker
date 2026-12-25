@@ -75,8 +75,8 @@ public struct Meeting: Codable, Equatable, Sendable {
         self.calendarEventID = calendarEventID
         self.people = people
         self.madeBy = madeBy
-        self.problems = problems
         self.summaryOf = summaryOf
+        self.problems = problems
     }
 }
 
