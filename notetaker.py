@@ -956,8 +956,9 @@ def transcribe_speech(wav: Path, model: str, language: str | None,
         except OSError:
             pass
     if holes is not None:
-        holes += [(c.pieces[0].start, c.pieces[-1].start + c.pieces[-1].length)
-                  for c in chunks if _is_hole(c)]
+        # Each piece by itself: between two of them there may be an hour of silence.
+        holes += [(p.start, p.start + p.length)
+                  for c in chunks if _is_hole(c) for p in c.pieces]
     return _stitch(checked(chunks, "--vad-chunk", chunk_seconds, strict))
 
 # A backstop for the loops that still get through: a long run of short words
@@ -2628,8 +2629,9 @@ def echo_verdict(mine: list[Word], theirs: list[Word]) -> str:
     "own", or "doubtful" (some of both, or not to be decided)."""
     if not mine:
         return "own"
-    since = mine[0].start - ECHO_LATEST - 1
-    until = mine[-1].end - ECHO_EARLIEST + 1
+    rough = max(w.blur for w in mine)         # as much as _echo_match allows for
+    since = mine[0].start - ECHO_LATEST - 1 - rough
+    until = mine[-1].end - ECHO_EARLIEST + 1 + rough
     a = _echo_tokens(mine)
     b = sorted(_echo_tokens(w for w in theirs
                             if w.end + w.blur > since and w.start - w.blur < until),
@@ -2790,8 +2792,8 @@ def transcribe_call(args, out_dir: Path, owner: str) -> Pipeline:
         try:
             turns = parse_diarize(run_diarize(wavs["them"], args.diarize_engine,
                                               args.vad_filter, args.cluster_threshold))
-        except RuntimeError as e:      # the words of both sides are there: keep them
-            why = str(e)
+        except (RuntimeError, ValueError, TypeError) as e:
+            why = str(e)       # it failed, or its answer cannot be read: keep the words
         print(f"  {len(turns)} turns, {len({t.speaker for t in turns})} apparent speakers")
         if not turns:
             print(f"warning: the others could not be told apart, so they all stand under "
@@ -3209,7 +3211,8 @@ def read_settings(args) -> dict:
     facts = read_meeting(Path(args.meeting))
     cfg = load_config(Path(args.config)) if args.config else {}
     context = [facts["context"], str(cfg.get("context") or "").strip()]
-    return {**cfg, "participants": cfg.get("participants") or facts["participants"],
+    people = cfg.get("participants")       # an empty list says: name nobody
+    return {**cfg, "participants": facts["participants"] if people is None else people,
             "context": "\n".join(filter(None, context))}
 
 def check_sources(args) -> list[Path]:
@@ -3289,7 +3292,8 @@ def _run(args, until_done: contextlib.ExitStack):
                  "a recording with --me and --them.")
     owner = owner or (saved.owner if saved else "Me" if args.me else "")
     if saved and saved.owner:
-        if owner != saved.owner and any(s.speaker == owner for s in saved.segments):
+        if any(s.speaker != saved.owner and s.speaker.casefold() == owner.casefold()
+               for s in saved.segments):
             # The model had given that name to one of the others: back to the raw voices.
             if args.keep_speakers:
                 sys.exit(f"error: one of the others is called {owner} in this run. Name the "

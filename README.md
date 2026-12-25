@@ -280,11 +280,12 @@ python3 notetaker.py run --me audio/me.wav --them audio/them.wav \
   the last. A line that may also be yours stays, marked `⚠️ uncertain`. With a headset
   there is nothing to leave out.
 - **`transcript.jsonl`** is the result in MeetingKit's line format, for the app to take
-  over. Speech that the recogniser made nothing of (ten seconds or more) is a line with
-  `missing`: a hole is not silence.
+  over. Speech that the recogniser made nothing of (ten seconds or more in one chunk) is
+  there too, each stretch as a line with `missing`: a hole is not silence.
 - **`--meeting`** takes the participants and the context (title, app, start) from the
   meeting's `meeting.json`. A `--config` you name beside it adds its context, and its
-  participants count instead. `./config.yaml` is then not read by itself.
+  participants count instead (`participants: []` names nobody). `./config.yaml` is then
+  not read by itself.
 - **A meeting's folder is only read.** An `--out-dir` in one is refused, for every kind
   of run: `notes.md` in there is what you typed.
 - A side on which nobody speaks costs a warning, not the run.

@@ -1700,6 +1700,14 @@ class TestSpeechOnly(unittest.TestCase):
         self.assertEqual([round(w.start) for w in words], [10, 48, 200, 238])
         self.assertEqual(holes, [(99.5, 140.5)])
 
+    def test_a_hole_does_not_reach_over_the_silence_to_the_next_one(self):
+        # both are in one chunk, with forty minutes between them
+        holes = []
+        with redirect_stderr(io.StringIO()):
+            self._run('[{"start": 100, "end": 106}, {"start": 2500, "end": 2506}]',
+                      lambda i: [], holes=holes)
+        self.assertEqual(holes, [(99.5, 106.5), (2499.5, 2506.5)])
+
 
 class TestDropLoops(unittest.TestCase):
 
@@ -3618,6 +3626,11 @@ class TestEchoRule(unittest.TestCase):
         self.check(_timed(9.95, "we should send the offer before the end of the week"),
                    _timed(10, "We should send the offer before the end of the week."))
 
+    def test_words_with_guessed_times_are_compared_with_all_they_may_match(self):
+        # 2.7 seconds later, which is more than an echo takes, but the time is a guess
+        self.check([N.replace(w, blur=2.0) for w in _rough(10, 11.2, self.OFFER)],
+                   [N.replace(w, blur=0.0) for w in _rough(7.3, 8.4, self.OFFER)])
+
     def test_who_spoke_first_is_no_echo(self):
         mine = "I will send you the signed contract tomorrow morning"
         for later in (0.1, 0.2, 0.3, 0.4, 0.5):
@@ -3875,6 +3888,12 @@ class TestTwoChannels(_Run):
         self.assertIn("the model did not load", self.err)
         self.assertEqual({n["speaker"] for n in self.lines()}, {"Me", "Speaker 1"})
 
+    def test_an_answer_about_the_voices_that_cannot_be_read_costs_no_words(self):
+        for answer in ("", "Running diarization...\n", '{"segments": 3}'):
+            self.assertIsNone(self.call(run_diarize=lambda *a: answer))
+            self.assertIn("could not be told apart", self.err)
+            self.assertEqual({n["speaker"] for n in self.lines()}, {"Me", "Speaker 1"})
+
     def test_people_and_context_come_from_the_meeting(self):
         before = {p: p.read_bytes() for p in self.meeting.rglob("*") if p.is_file()}
         notes = []
@@ -3894,6 +3913,16 @@ class TestTwoChannels(_Run):
         self.assertEqual(used["participants"], ["Ana", "Bo"])
         self.assertIn("Google Meet", used["context"])
         self.assertIn("About the roof", used["context"])
+
+    def test_an_empty_list_in_the_config_names_nobody(self):
+        self.config(participants=[])
+        self.assertIsNone(self.call("--meeting", str(self.meeting)))
+        self.assertNotIn("label", self.asked)
+        self.assertIn("Speaker 1", {n["speaker"] for n in self.lines()})
+        # with nothing behind `participants:` nothing was said about them
+        self.config(participants=None)
+        self.assertIsNone(self.call("--meeting", str(self.meeting)))
+        self.assertIn("label", self.asked)
 
     def test_a_meeting_json_that_is_none_says_so(self):
         for text in ("", "[]", '{"people": ["Ana"]}', '{"people": 3}'):
@@ -3958,6 +3987,21 @@ class TestTwoChannels(_Run):
                                           llm=self.llm(label=N.LlmError("down"))))
         self.assertEqual({(n["channel"], n["speaker"]) for n in self.lines()},
                          {("me", "Kim"), ("them", "Speaker 1"), ("them", "Speaker 2")})
+
+    def test_the_owners_name_in_other_capitals_is_the_same_name(self):
+        self.config(participants=["Kim", "Bob"])
+        wrong = json.dumps({"label_map": {"SPEAKER_04": "Kim", "SPEAKER_01": "Bob"}})
+        self.assertIsNone(self.call(llm=self.llm(label=wrong)))
+        again = ("--from-json", str(self.out / "pipeline.json"), "--no-translate",
+                 "--no-notes", "--keep-speakers", "--owner")
+        self.assertIn("without --keep-speakers",
+                      self.run_it(*again, "kim", audio=False, llm=self.llm()) or "it ran")
+        # the owner may write it in another way
+        self.config(participants=["Ana", "Bob"])
+        self.assertIsNone(self.call("--owner", "kim"))
+        self.assertIsNone(self.run_it(*again, "Kim", audio=False, llm=self.llm()))
+        self.assertEqual({(n["channel"], n["speaker"]) for n in self.lines()},
+                         {("me", "Kim"), ("them", "Ana"), ("them", "Bob")})
 
     def test_a_text_that_was_corrected_by_hand_counts(self):
         self.assertIsNone(self.call())
