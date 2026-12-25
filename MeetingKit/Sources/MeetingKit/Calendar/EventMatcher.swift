@@ -19,6 +19,8 @@ public enum EventMatcher {
     static let early: TimeInterval = 15 * 60
     /// An event without a link says nothing about the app, so the call must begin close to it.
     static let late: TimeInterval = 15 * 60
+    /// Who records by hand earlier than this is trying it out, or talks about something else.
+    static let soon: TimeInterval = 2 * 60
     /// Many meetings run over.
     static let runsOver: TimeInterval = 15 * 60
 
@@ -40,10 +42,10 @@ public enum EventMatcher {
         })
     }
 
-    /// The meeting that takes place now, for a recording without a call, such as one in a room.
+    /// The meeting that takes place now or in a moment, for a recording without a call, such as one in a room.
     public static func event(at now: Date, among events: [CalendarEvent]) -> CalendarEvent? {
         best(CalendarRules.meetings(events).compactMap {
-            guard now >= $0.start.addingTimeInterval(-early), now < CalendarRules.end(of: $0) else { return nil }
+            guard now >= $0.start.addingTimeInterval(-soon), now < CalendarRules.end(of: $0) else { return nil }
             return ($0, 1, abs(now.timeIntervalSince($0.start)))
         })
     }

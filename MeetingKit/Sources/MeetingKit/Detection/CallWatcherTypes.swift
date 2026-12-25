@@ -80,6 +80,9 @@ extension CallWatcher {
             /// The app let go of the microphone, but it may only be muted. With a countdown, unless the
             /// recording began without a call and may be about something else.
             case microphoneFree
+            /// The app was gone from the microphone for a moment, just when another event in the calendar begins:
+            /// the next call, or the same one after the page was loaded anew. Without a countdown.
+            case nextCall
             /// Nothing was heard on either side for a long time.
             case silence
             /// The end in the calendar has passed and it is quiet.
@@ -121,8 +124,8 @@ extension CallWatcher {
         /// How long each side has been silent, every few seconds during a recording. A side that is not
         /// recorded counts as silent all along.
         case silence(me: TimeInterval, them: TimeInterval)
-        /// From `willSleep` to `didWake` nothing is asked or recorded. When only `didWake` comes, the Mac is
-        /// taken to have slept since the input before.
+        /// From `willSleep` to `didWake` nothing is asked or recorded. When only `didWake` comes, within ten seconds
+        /// of a gap of ten seconds or more in the inputs, the Mac is taken to have slept in that gap.
         case willSleep
         case didWake
         case settings(Settings)
@@ -133,7 +136,8 @@ extension CallWatcher {
         case callEnded
         /// The owner pressed stop or answered that the call is over.
         case owner
-        /// Another call from the calendar has begun. It gets a question, and a meeting, of its own.
+        /// Another call from the calendar has begun, in another app or by the owner's word. It gets a question, and
+        /// a meeting, of its own.
         case nextCall
         case sleep
     }
@@ -148,7 +152,8 @@ extension CallWatcher {
         case start(RecordingID, CallContext)
         /// More is known about the running recording than at its start: the app, or the event.
         case update(RecordingID, CallContext)
-        /// `at` is when the call ended as far as that is known, a little before now.
+        /// `at` is when the call ended if that is known, less than a minute before now with the usual settings.
+        /// Otherwise it is now, or the moment the Mac went to sleep.
         case stop(RecordingID, StopReason, at: Date)
         /// The owner's "never for this app". Save it with the settings.
         case saveRule(app: String, Rule)

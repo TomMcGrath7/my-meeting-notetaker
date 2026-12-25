@@ -64,7 +64,7 @@ struct ICSComponent {
     func first(_ name: String) -> ICSProperty? { properties.first { $0.name == name && !$0.value.isEmpty } }
     func all(_ name: String) -> [ICSProperty] { properties.filter { $0.name == name && !$0.value.isEmpty } }
 
-    /// Reads a whole file. `isCut` is true when it stops in the middle of an event.
+    /// Reads a whole file. `isCut` is true when it stops before its end; an event that is cut in half is left out.
     static func read(_ bytes: [UInt8]) -> (calendar: ICSComponent, isCut: Bool) {
         var open = [ICSComponent(name: "")], tooDeep = 0
 
@@ -92,6 +92,8 @@ struct ICSComponent {
         // A long line goes on after a line end and one blank, which may cut a letter of two bytes in half:
         // so the pieces are put together before anything is decoded.
         var line: [UInt8] = []
+        // Some programs begin a file with a mark that says how it is written.
+        let bytes = bytes.starts(with: [0xEF, 0xBB, 0xBF]) ? bytes.dropFirst(3) : bytes[...]
         for piece in bytes.split(separator: UInt8(ascii: "\n")) {
             let piece = piece.last == UInt8(ascii: "\r") ? piece.dropLast() : piece
             if let first = piece.first, first == 0x20 || first == 0x09 {
@@ -102,8 +104,8 @@ struct ICSComponent {
             }
         }
         take(line)
-        let isCut = open.contains { $0.name == "VEVENT" }
-        if isCut { while open[open.count - 1].name != "VEVENT" { open.removeLast() }; open.removeLast() }
+        let isCut = open.count > 1
+        if let i = open.firstIndex(where: { $0.name == "VEVENT" }) { open.removeSubrange(i...) }
         while open.count > 1 { close() }
         return (open[0], isCut)
     }
@@ -126,7 +128,14 @@ enum ICSZone {
     func offset(at moment: Int) -> Int {
         switch self {
         case .system(let zone): return zone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(moment)))
-        case .changes(let changes): return changes.last { $0.at <= moment }?.to ?? changes.first?.from ?? 0
+        case .changes(let changes):
+            // By halves: this is asked three times for every date, and a file can bring a long list.
+            var low = 0, high = changes.count
+            while low < high {
+                let middle = (low + high) / 2
+                if changes[middle].at <= moment { low = middle + 1 } else { high = middle }
+            }
+            return low > 0 ? changes[low - 1].to : changes.first?.from ?? 0
         }
     }
 

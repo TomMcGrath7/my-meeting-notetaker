@@ -62,7 +62,8 @@ struct ICSReader {
     private var owner: Set<String> = []
     private var calendarName = ""
     private var zones: [String: ICSComponent] = [:]
-    private var knownZones: [String: ICSZone] = [:]
+    /// Nil for one that cannot be read, so that this is found out once and not for every event.
+    private var knownZones: [String: ICSZone?] = [:]
     private var isCancelled = false
     private var found: [String: (event: CalendarEvent, version: Int)] = [:]
     private(set) var problems: [String] = []
@@ -98,7 +99,7 @@ struct ICSReader {
         let (file, isCut) = ICSComponent.read(bytes)
         calendarName = name
         if file.children.isEmpty { return report("The file \(name).ics is not a calendar.") }
-        if isCut { report("The calendar \(name) stops in the middle of an event: what comes after it is missing.") }
+        if isCut { report("The calendar file \(name).ics stops before its end, as if it was not copied completely: events may be missing.") }
         for calendar in file.children {
             calendarName = calendar.first("X-WR-CALNAME")?.text ?? name
             isCancelled = calendar.first("METHOD")?.value.uppercased() == "CANCEL"
@@ -203,7 +204,9 @@ struct ICSReader {
                 }
                 var length = usual
                 if parts.count == 2 {
-                    length = duration(parts[1]) ?? time(parts[1], property.parameters, of: event).map { $0.moment - extra.moment } ?? usual
+                    let own = duration(parts[1]) ?? time(parts[1], property.parameters, of: event).map { $0.moment - extra.moment }
+                    if own == nil { report("\(title(event)) has an extra date with a length that cannot be read (\(value.prefix(80))).") }
+                    length = own ?? usual
                 }
                 out[stamp(extra)] = (extra, length)
             }
@@ -284,10 +287,13 @@ struct ICSReader {
 
     /// In seconds; whole days as days of 24 hours.
     private mutating func length(_ event: ICSComponent, _ start: Time) -> Int {
-        if let property = event.first("DTEND"), let end = time(property, of: event) {
-            let length = start.second == nil ? (end.day - start.day) * 86_400 : end.moment - start.moment
-            if length < 0 { report("\(title(event)) ends before it starts.") }
-            return max(start.second == nil ? 86_400 : 0, length)
+        if let property = event.first("DTEND") {
+            if let end = time(property, of: event) {
+                let length = start.second == nil ? (end.day - start.day) * 86_400 : end.moment - start.moment
+                if length < 0 { report("\(title(event)) ends before it starts.") }
+                return max(start.second == nil ? 86_400 : 0, length)
+            }
+            report("\(title(event)) has an end that cannot be read (\(property.value.prefix(40))).")
         }
         if let text = event.first("DURATION")?.value {
             if let length = duration(text) { return max(0, length) }
@@ -307,6 +313,8 @@ struct ICSReader {
             if ch == "T", digits.isEmpty { continue }
             guard let size = ["W": 604_800, "D": 86_400, "H": 3_600, "M": 60, "S": 1][ch], digits.count <= 7, let n = Int(digits) else { return nil }
             total += n * size
+            // Thirty thousand years. More of these would end the program: the number no longer fits.
+            if total > 1_000_000_000_000 { return nil }
             digits = ""
         }
         return digits.isEmpty ? sign * total : nil
@@ -325,7 +333,7 @@ struct ICSReader {
             rest = rest.dropFirst()
             zone = Self.system(rest.joined(separator: "/"))
         }
-        knownZones[name] = zone
+        knownZones.updateValue(zone, forKey: name)
         return zone
     }
 
@@ -340,6 +348,10 @@ struct ICSReader {
     /// The changes between summer and winter time as the file itself describes them.
     private mutating func changes(_ zone: ICSComponent) -> ICSZone? {
         var out: [(at: Int, from: Int, to: Int)] = []
+        // Two changes a year since 1601 are less than a thousand. A share of the budget, as for an event.
+        var share = min(budget, 10_000)
+        let whole = share
+        defer { budget -= whole - max(0, share) }
         for part in zone.children where part.name == "STANDARD" || part.name == "DAYLIGHT" {
             guard let start = part.first("DTSTART").flatMap({ parse($0.value, zone: .utc) }), let second = start.second,
                   let before = offset(part.first("TZOFFSETFROM")), let after = offset(part.first("TZOFFSETTO")) else { return nil }
@@ -347,7 +359,7 @@ struct ICSReader {
             for property in part.all("RRULE") {
                 guard let rule = try? RecurrenceRule(property.value, startSecond: second) else { return nil }
                 let until = rule.until.flatMap { parse($0, zone: .utc) }?.moment
-                guard let all = rule.days(start: start.day, window: start.day...max(start.day, Day.floorDiv(to, 86_400) + 370), budget: &budget, isOver: { day in
+                guard let all = rule.days(start: start.day, window: start.day...max(start.day, Day.floorDiv(to, 86_400) + 370), budget: &share, isOver: { day in
                     until.map { day * 86_400 + second - before > $0 } ?? false
                 }) else { return nil }
                 days = all
@@ -383,7 +395,8 @@ struct ICSReader {
         let isAllDay = start.second == nil || event.first("X-MICROSOFT-CDO-ALLDAYEVENT")?.value.uppercased() == "TRUE"
         let (guests, ownerSaidNo) = people(event)
         let isOff = ownerSaidNo || isCancelled || event.first("STATUS")?.value.uppercased() == "CANCELLED"
-        let links = ["CONFERENCE", "X-GOOGLE-CONFERENCE", "X-MICROSOFT-SKYPETEAMSMEETINGURL", "URL", "LOCATION", "DESCRIPTION", "X-ALT-DESC"]
+        // As in `JoinLink.find`: what somebody wrote counts before what the calendar added by itself.
+        let links = ["URL", "LOCATION", "CONFERENCE", "X-MICROSOFT-SKYPETEAMSMEETINGURL", "X-GOOGLE-CONFERENCE", "DESCRIPTION", "X-ALT-DESC"]
             .flatMap { event.all($0) }.map(\.text)
         found[id] = (CalendarEvent(
             id: id, title: event.first("SUMMARY")?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",

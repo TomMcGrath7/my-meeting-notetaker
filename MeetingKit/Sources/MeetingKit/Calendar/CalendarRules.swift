@@ -12,11 +12,12 @@ public enum CalendarRules {
     }
 
     /// The meetings among these events, each once, in the order in which to ask about them: by start; of
-    /// two at the same time first the one with a link to join, then the shorter one.
+    /// two at the same time first the one with a link to join, then the shorter one. A meeting that is declined
+    /// or cancelled in one calendar is so in all of them: a shared calendar may hold a copy that does not know.
     public static func meetings(_ events: [CalendarEvent]) -> [CalendarEvent] {
         var kept: [CalendarEvent] = []
         var atMinute: [Int: [Int]] = [:]
-        for event in events where isMeeting(event) {
+        for event in events where isMeeting(event) || (event.isDeclined && !event.isAllDay) {
             let minute = Int(clamped: event.start.timeIntervalSince1970 / 60)
             if let same = atMinute[minute]?.first(where: { isSame(kept[$0], event) }) {
                 kept[same] = merged(kept[same], event)
@@ -25,7 +26,7 @@ public enum CalendarRules {
                 kept.append(event)
             }
         }
-        return kept.sorted { a, b in
+        return kept.filter { !$0.isDeclined }.sorted { a, b in
             if a.start != b.start { return a.start < b.start }
             if (a.joinLink == nil) != (b.joinLink == nil) { return a.joinLink != nil }
             return (a.end, a.id) < (b.end, b.id)
@@ -52,6 +53,7 @@ public enum CalendarRules {
         let aFirst = worth(a) == worth(b) ? a.id <= b.id : worth(a) > worth(b)
         var best = aFirst ? a : b
         if best.guests.isEmpty { best.guests = (aFirst ? b : a).guests }
+        best.isDeclined = a.isDeclined || b.isDeclined
         return best
     }
 
