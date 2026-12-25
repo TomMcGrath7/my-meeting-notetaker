@@ -60,6 +60,9 @@ import Testing
         mac.pass(60)
         #expect(mac.opened[.them]?.count == 1)
         #expect(heard.said.isEmpty)
+        mac.othersPlay = true   // it was watched over all the time
+        mac.pass(5)
+        #expect(mac.opened[.them]?.count == 2)
     }
 
     /// A headset that drops to call quality: until the tap is open again its sound has another rate than it says.
@@ -100,6 +103,27 @@ import Testing
         #expect(mac.opened[.me]?.last == 6)
     }
 
+    /// The devices put their sound in line for the work on it, so at the end some of it is still waiting.
+    @Test func whatIsStillInLineAtTheEndIsKept() {
+        var machine = mac.machine
+        machine.now = { 1000.5 }
+        machine.microphone = { io, hear, _, _ in
+            for piece in 0..<100 {
+                let start = Double(piece) / 100
+                let samples = (0..<160).map { frame -> Float in Float(0.5 * tone(start + Double(frame) / 16_000)) }
+                io.async { hear(Sound(samples: samples, rate: 16_000, time: 1000 + start)) }
+            }
+            return OpenedDevice(name: "pretend", close: {})
+        }
+        let heard = heard
+        let me = ChannelCapture(.me, machine, origin: 1000, hear: { heard.blocks.append($0) }, say: { _ in })
+        me.begin(after: 0)
+        mac.pass(0)
+        me.end()
+        #expect(heard.blocks.gaps.isEmpty && heard.blocks.wrong() < 0.01)
+        #expect(heard.blocks.last.map { $0.end > 0.999 } == true)
+    }
+
     // MARK: silence
 
     @Test func silenceIsNoNewsOnceThePermissionIsProven() {
@@ -108,6 +132,7 @@ import Testing
         heard.capture(.them, on: mac).begin(after: 0)
         mac.pass(45)
         #expect(heard.said.isEmpty)
+        #expect(heard.blocks.last.map { $0.end > 44.9 } == true)
     }
 
     @Test func silenceWithoutProofIsToldWithoutAdviceThatEndsTheRecording() {
@@ -196,36 +221,47 @@ import Testing
         mac.mustAsk = true
         let sound = CallSound(mac.machine)
         let notices = sound.notices
-        _ = try await sound.start(channels: [.me, .them])
+        let stream = try await sound.start(channels: [.me, .them])
         await mac.answer(false)
         let told = await notices.first { _ in true }
         #expect(told?.hasPrefix("Your own voice is not recorded. After the call, allow it in System Settings") == true)
         mac.pass(1)
         #expect(mac.opened[.me] == nil && mac.opened[.them] == [0])
         await sound.stop()
+        let (me, them) = try await split(stream)
+        #expect(me.isEmpty && !them.isEmpty)
     }
 
     @Test func aYesAfterTheEndOpensNothing() async throws {
         mac.mustAsk = true
         let sound = CallSound(mac.machine)
-        _ = try await sound.start(channels: [.me, .them])
+        let stream = try await sound.start(channels: [.me, .them])
         mac.pass(1)
         await sound.stop()
         await mac.sayYes()
         mac.pass(1)
         #expect(mac.opened[.me] == nil)
+        let (me, them) = try await split(stream)
+        #expect(me.isEmpty && !them.isEmpty)
     }
 
     @Test func oneRecordingAtATime() async throws {
         let sound = CallSound(mac.machine)
-        _ = try await sound.start(channels: [.me])
+        let first = try await sound.start(channels: [.me])
         await #expect(throws: FileProblem.self) { _ = try await sound.start(channels: [.them]) }
         await #expect(throws: FileProblem.self) { _ = try await sound.start(channels: [.mixed]) }
+        mac.pass(1)
         await sound.stop()
-        _ = try await sound.start(channels: [.them])
+        // The next one may begin at once, while the devices of the last one are still being closed.
+        let second = try await sound.start(channels: [.them])
+        mac.pass(1)
         await sound.stop()
+        let me = try await split(first).me, them = try await split(second).them
+        #expect(me.last.map { $0.end > 0.9 } == true)
+        #expect(them.first.map { $0.start < 0.1 } == true && them.last.map { $0.end > 0.9 } == true)
     }
 
+    /// A test has to hold on to its stream until here: letting go of it ends the recording.
     private func split(_ stream: AsyncThrowingStream<AudioBlock, Error>) async throws
         -> (me: [AudioBlock], them: [AudioBlock]) {
         var blocks: [AudioBlock] = []

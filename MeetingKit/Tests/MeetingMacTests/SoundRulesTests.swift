@@ -23,7 +23,7 @@ private func decibels(_ samples: [Float]) -> Double {
 }
 
 @Suite struct ResamplerTests {
-    @Test(arguments: [8000.0, 11_025, 16_000, 22_050, 24_000, 44_100, 48_000, 96_000])
+    @Test(arguments: [8000.0, 11_025, 16_000, 22_050, 24_000, 44_099, 44_100, 48_000, 48_001, 96_000])
     func aToneKeepsItsPitchLoudnessAndPlace(rate: Double) {
         let input = wave(1000, rate: rate, seconds: 0.5)
         var whole = Resampler(from: rate), cut = Resampler(from: rate)
@@ -35,6 +35,11 @@ private func decibels(_ samples: [Float]) -> Double {
         #expect(once == pieces + cut.finish())
         #expect(abs(once.count - 8000) <= 1)
         #expect(distance(once, 1000) > 45)
+    }
+
+    /// With weights for every place these would take 7 and 139 MB, made anew at every break.
+    @Test(arguments: [48_001.0, 999_999]) func anOddRateCostsLittleMemory(rate: Double) {
+        #expect(Resampler(from: rate).weights.count < 600_000)
     }
 
     @Test(arguments: [9000.0, 12_000, 15_000, 20_000])
@@ -58,6 +63,23 @@ private func decibels(_ samples: [Float]) -> Double {
         var resampler = Resampler(from: 16_000)
         let out = resampler.add([Float](repeating: 0.7 / 32767, count: 1600)) + resampler.finish()
         #expect(out[100..<1500].allSatisfy { $0 == 1 })
+    }
+}
+
+@Suite struct MixingTests {
+    private func one(_ first: [Float], channels: Int, second: [Float]? = nil) -> [Float] {
+        first.withUnsafeBufferPointer { first in
+            guard let second else { return mixed(first, channels: channels, second: nil) }
+            return second.withUnsafeBufferPointer { mixed(first, channels: channels, second: $0) }
+        }
+    }
+
+    /// The voice can be on the second input of an interface, and that can come in the same piece or apart.
+    @Test func twoChannelsAreMixedAndOfMoreTheFirstIsTaken() {
+        #expect(one([0, 0.25, 0, 0.5], channels: 2) == [0.125, 0.25])
+        #expect(one([0, 0], channels: 1, second: [0.25, 0.5]) == [0.125, 0.25])
+        #expect(one([0.25, 9, 9, 0.5, 9, 9], channels: 3) == [0.25, 0.5])
+        #expect(one([.nan, 0.5], channels: 1) == [0, 0.5])
     }
 }
 
@@ -203,6 +225,14 @@ private func decibels(_ samples: [Float]) -> Double {
         var gain = RawArrayGain()
         _ = gain.lift(wave(300, rate: 16_000, seconds: 20, loudness: 0.000_02), rate: 16_000)
         _ = gain.lift([Float](repeating: 0, count: 160_000), rate: 16_000)
+        #expect(gain.gain == RawArrayGain.start)
+    }
+
+    /// The remains of a filter, for example. They say nothing about how quiet the room is.
+    @Test(arguments: [Float(1e-25), 1e-22, 1e-9]) func nextToNothingDoesNotPumpUpTheRoom(sample: Float) {
+        var gain = RawArrayGain()
+        let sound = [Float](repeating: sample, count: 320) + wave(300, rate: 16_000, seconds: 1, loudness: 0.000_02)
+        for _ in 0..<10 { _ = gain.lift(sound, rate: 16_000) }
         #expect(gain.gain == RawArrayGain.start)
     }
 
