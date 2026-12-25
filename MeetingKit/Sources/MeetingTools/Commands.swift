@@ -21,7 +21,9 @@ struct Command {
         case "follow": try await follow()
         case "path": try path()
         case "summarise": try await summarise()
-        case "doctor": return try await Doctor(library: library, environment: environment).report(typed.json, console)
+        case "doctor":
+            try nothingMore(0)
+            return try await Doctor(library: library, environment: environment).report(typed.json, console)
         case "mcp":
             try nothingMore(0)
             return await MCPServer(library: library).serve(console)
