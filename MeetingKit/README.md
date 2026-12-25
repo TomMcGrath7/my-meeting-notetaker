@@ -68,7 +68,7 @@ scripts/swift_test.sh --filter Store     # one suite
 
 `swift build -c release --product meetings` in this folder puts it at `.build/release/meetings`. Most
 commands only read the files below. `summarise` writes `summary.md` and notes in `meeting.json` which model made it,
-and `record` makes a meeting.
+and `record` and `import` make meetings.
 
 ```bash
 meetings list --from yesterday              # also --to, --person, --app, --title, --limit
@@ -108,6 +108,14 @@ meetings doctor                             # what is there and what is missing
 - **A program in a terminal has the permissions of that terminal.** macOS asks for the microphone and the calendar in
   the terminal's name. For the other side of a call it does not ask: add the terminal by hand in System Settings >
   Privacy & Security > Screen & System Audio Recording, and open it again. Not tried on a Mac yet.
+
+### Meetings from before: `notetaker.py`
+
+`meetings import <folder> --dry-run` tells what it would make of the output folders of `notetaker.py` in this folder and
+up to four levels below it; without `--dry-run` it makes the meetings. The transcript comes with its speakers, `notes.md`
+becomes the summary, and `audio.wav` is copied to `audio/mixed.wav`. The old folders are only read. It can be run again:
+a recording that is there already is left out, also when `notetaker.py` was run on it twice. The time comes from the
+name of the recording; when there is none in it, a sentence in `problems` says which date was taken instead.
 
 ### For agents: the MCP server
 
@@ -173,6 +181,7 @@ no database: any program may read these files at any time, also while a call run
   notes.md                what the owner typed; the app never writes to it after creating it
   audio/me.wav            the microphone, 16 kHz, 16 bit
   audio/them.wav          what the Mac played: the other people
+  audio/mixed.wav         one recording of everybody, for a meeting that `meetings import` brought in
 ```
 
 `meeting.json`:

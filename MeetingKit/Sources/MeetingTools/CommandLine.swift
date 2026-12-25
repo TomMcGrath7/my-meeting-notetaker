@@ -57,6 +57,8 @@ struct CommandSpec: Sendable {
     let about: String
     /// Options with a value: name, what the value is called, explanation.
     var options: [(name: String, value: String, about: String)] = []
+    /// Options that are on or off.
+    var switches: [(name: String, about: String)] = []
     var details = ""
 
     static let all: [CommandSpec] = [
@@ -106,6 +108,10 @@ struct CommandSpec: Sendable {
         CommandSpec(name: "watch", words: "", about: "Tell what the app would see and ask right now, without recording (needs a Mac)", options: [
             ("calendar", "file.ics", "Take the meetings from this file instead of the Mac's calendar"),
         ]),
+        CommandSpec(name: "import", words: "<folder>", about: "Make meetings of what notetaker.py wrote into this folder and those below it",
+                    switches: [("dry-run", "Only tell what would be made")], details: """
+            The old folders stay as they are. A recording that is there already is left out, so this can be run again.
+            """),
         CommandSpec(name: "doctor", words: "", about: "Check what is there and what is missing"),
         CommandSpec(name: "mcp", words: "", about: "Serve the meetings to an agent: Model Context Protocol on stdin and stdout, read only"),
         CommandSpec(name: "version", words: "", about: "The version of this program"),
@@ -118,7 +124,8 @@ struct CommandSpec: Sendable {
     ]
 
     var help: String {
-        var out = "\(about).\n\nUsage: meetings \(name)\(words.isEmpty ? "" : " \(words)")\((options.isEmpty ? "" : " [options]"))\n\nOptions:\n"
+        var out = "\(about).\n\nUsage: meetings \(name)\(words.isEmpty ? "" : " \(words)")\((options.isEmpty && switches.isEmpty ? "" : " [options]"))\n\nOptions:\n"
+        for s in switches { out += Self.row("--\(s.name)", s.about) }
         for o in options + Self.everywhere { out += Self.row("--\(o.name) <\(o.value)>", o.about) }
         if name != "mcp", name != "watch" { out += Self.row("--json", "Answer as JSON") }
         if words.contains("meeting") { out += "\n<meeting> is an id, a part of one that fits a single meeting, or \"last\".\n" }
@@ -142,6 +149,7 @@ struct CommandSpec: Sendable {
 struct Typed {
     var words: [String] = []
     var values: [String: String] = [:]
+    var switches: Set<String> = []
     var json = false
     var help = false
 
@@ -152,6 +160,7 @@ struct Typed {
             if arg == "--" { words += rest; break }
             if arg == "--json" { json = true; continue }
             if arg == "--help" || arg == "-h" { help = true; continue }
+            if let on = spec?.switches.first(where: { "--\($0.name)" == arg }) { switches.insert(on.name); continue }
             guard arg.hasPrefix("-"), arg.count > 1 else { words.append(arg); continue }
             let parts = arg.drop { $0 == "-" }.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
             guard arg.hasPrefix("--"), let name = parts.first, known.contains(name) else {

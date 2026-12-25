@@ -26,6 +26,7 @@ struct Command {
         case "summarise": try await summarise()
         case "record": return try await record()
         case "watch": try await watch()
+        case "import": return try importOldRuns()
         case "doctor": return try await Doctor(library: library, environment: environment).report(typed.json, console)
         case "mcp":
             try nothingMore(0)
@@ -40,7 +41,7 @@ struct Command {
 
     // MARK: helpers
 
-    private func print(_ value: some Encodable) { console.out(SafeText.json(Self.json(value)) + "\n") }
+    func print(_ value: some Encodable) { console.out(SafeText.json(Self.json(value)) + "\n") }
 
     static func json(_ value: some Encodable, pretty: Bool = true) -> String {
         let e = JSONEncoder()

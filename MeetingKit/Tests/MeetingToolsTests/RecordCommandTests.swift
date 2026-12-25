@@ -122,6 +122,25 @@ import Darwin
         #expect(try elsewhere.store.load(id).problems == [])
     }
 
+    // MARK: import
+
+    @Test func importTellsFirstAndThenMakesTheMeetings() async throws {
+        let b = Bench(), old = b.folder.appendingPathComponent("out-20261224-150000")
+        try FileManager.default.createDirectory(at: old, withIntermediateDirectories: true)
+        try Data(#"{"audio": "/x/2026-12-24 14.00 Office move.m4a", "segments": [{"speaker": "Anna Example", "start": 0, "end": 2, "text": "The deposit is paid."}]}"#.utf8)
+            .write(to: old.appendingPathComponent("pipeline.json"))
+        let look = await b.run("import", b.folder.path, "--dry-run")
+        #expect(look.code == 0 && look.out.contains("would make   \"Office move\", 2026-12-24 14:00, 1 line\n"), "\(look.out) \(look.err)")
+        #expect(try b.store.ids().isEmpty)
+        #expect(await b.run("import", "--json", b.folder.path).json["dryRun"] as? Bool == false)
+        #expect(await b.run("transcript", "last").out == "[1] 00:00 Anna Example: The deposit is paid.\n")
+        let again = await b.run("import", b.folder.path)
+        #expect(again.code == 0 && again.out.hasPrefix("is there     2026-12-24 14.00 Office move\n"))
+        #expect(await b.run("import").code == 2)
+        #expect(await b.run("list", "--dry-run").code == 2)
+        #expect(await b.run("import", "/nothing/here").code == 1)
+    }
+
     // MARK: watch
 
     @Test func watchTellsWhatItSeesAndWhatItWouldDo() {
