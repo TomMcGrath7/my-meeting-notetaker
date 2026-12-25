@@ -34,7 +34,7 @@ public final class CallSound: AudioSource, Sendable {
         var stops = 0
     }
     private let state = Locked(State())
-    /// Kept for somebody who starts to listen only after `start`; forgotten when the next recording starts.
+    /// Kept for somebody who starts to listen only after `start`, but not beyond the end of the recording.
     private let said = Broadcast<String>(keeping: 20)
 
     public init() {}
@@ -91,6 +91,7 @@ public final class CallSound: AudioSource, Sendable {
     public func stop() async {
         state.use { $0.stops += 1 }
         finish(nil)
+        said.forget()
     }
 
     private static let taken = "The sound of this Mac is already being recorded."
@@ -102,8 +103,10 @@ public final class CallSound: AudioSource, Sendable {
             state.recording = nil
             return running
         }
-        ending?.channels.forEach { $0.end() }
-        ending?.out.finish()
+        guard let ending else { return }
+        ending.channels.forEach { $0.end() }
+        ending.out.finish()
+        said.forget()
     }
 }
 
@@ -140,6 +143,8 @@ private final class ChannelCapture: @unchecked Sendable {
     private var stopped = false
     private var waiting = false
     private var failures = 0
+    /// Also asked by the clock that watches over an opening that hangs.
+    private let trouble = Locked(Trouble())
     private var care = ChannelCare()
     private var provenPermission = false
     private var timer: DispatchSourceTimer?
@@ -178,6 +183,7 @@ private final class ChannelCapture: @unchecked Sendable {
             ended = true
             timeline.finish().forEach(hear)
         }
+        trouble.use { $0.attempt = nil }
         control.async { [self] in
             stopped = true
             timer?.cancel()
@@ -192,18 +198,51 @@ private final class ChannelCapture: @unchecked Sendable {
         device?.close()
         device = nil
         pulse.use { $0 = Pulse(opened: hostNow(), breaks: $0.breaks) }
+        watchOpening()
         do {
             device = try openDevice(io, { [weak self] sound, rate, time in
                 self?.take(sound, rate: rate, at: time)
             }, control, { [weak self] in self?.openAgain(after: 0.3) })
-            if failures >= Self.failuresToTell { say("\(name) is recorded again.") }
             failures = 0
+            let wasTold = trouble.use { trouble -> Bool in
+                defer { trouble = Trouble() }
+                return trouble.isTold
+            }
+            if wasTold { say("\(name) is recorded now.") }
         } catch {
             failures += 1
+            trouble.use { $0.attempt = nil }
             // A headset that is changing over is often not ready at the first try; that is no news.
-            if failures == Self.failuresToTell { say("\(name) is not recorded. \(error.localizedDescription)") }
+            if failures == Self.failuresToTell {
+                trouble.use { $0.isTold = true }
+                say("\(name) is not recorded. \(error.localizedDescription)")
+            }
             openAgain(after: min(Double(failures), 5))
         }
+    }
+
+    /// Core Audio can keep us waiting without an answer, and then `control` cannot say so.
+    private func watchOpening() {
+        let attempt = UUID()
+        trouble.use { $0.attempt = attempt }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 8) { [weak self] in
+            guard let self else { return }
+            let hangs = self.trouble.use { trouble -> Bool in
+                guard trouble.attempt == attempt, !trouble.isTold else { return false }
+                trouble.isTold = true
+                return true
+            }
+            if hangs {
+                self.say("\(self.name) is not recorded yet: macOS does not answer. It may be asking for your permission.")
+            }
+        }
+    }
+
+    private struct Trouble {
+        /// The opening that is under way.
+        var attempt: UUID?
+        /// The owner knows that this channel is missing.
+        var isTold = false
     }
 
     private static let failuresToTell = 3
@@ -513,6 +552,7 @@ private func openMicrophone(io: DispatchQueue, hear: @escaping ([Float], Double,
             }
         },
     ]
+    if chosen() != device { changed() }   // it changed while we were not watching yet
     return OpenedDevice(name: name) { withExtendedLifetime(watches) { close() } }
 }
 
@@ -527,6 +567,10 @@ private func openSystemSound(io: DispatchQueue, hear: @escaping ([Float], Double
 private func openTap(leavingOut programs: [AudioObjectID], io: DispatchQueue,
                      hear: @escaping ([Float], Double, Double) -> Void,
                      control: DispatchQueue, changed: @escaping () -> Void) throws -> OpenedDevice {
+    func loudspeaker() -> AudioObjectID? {
+        HAL.read(HAL.system, kAudioHardwarePropertyDefaultOutputDevice, as: AudioObjectID(0))
+    }
+    let output = loudspeaker()
     let failed = "The Mac's sound could not be tapped"
     let id = UUID()
     let wish = CATapDescription(monoGlobalTapButExcludeProcesses: programs)
@@ -555,12 +599,9 @@ private func openTap(leavingOut programs: [AudioObjectID], io: DispatchQueue,
         try check(AudioHardwareCreateAggregateDevice(parts as CFDictionary, &device), failed)
         let madeDevice = device
         let close = try openReader(madeDevice, failed, io: io) { hear($0, format.mSampleRate, $1) }
-        let output = HAL.read(HAL.system, kAudioHardwarePropertyDefaultOutputDevice, as: AudioObjectID(0))
         let watches = [
             PropertyWatch(HAL.system, kAudioHardwarePropertyDefaultOutputDevice, on: control) {
-                if HAL.read(HAL.system, kAudioHardwarePropertyDefaultOutputDevice, as: AudioObjectID(0)) != output {
-                    changed()
-                }
+                if loudspeaker() != output { changed() }
             },
             PropertyWatch(HAL.system, kAudioHardwarePropertyServiceRestarted, on: control, changed: changed),
             PropertyWatch(madeTap, kAudioTapPropertyFormat, on: control) {
@@ -568,6 +609,7 @@ private func openTap(leavingOut programs: [AudioObjectID], io: DispatchQueue,
                 if new?.mSampleRate != format.mSampleRate { changed() }
             },
         ]
+        if loudspeaker() != output { changed() }   // it changed while we were not watching yet
         return OpenedDevice(name: "the Mac's sound") {
             withExtendedLifetime(watches) { close() }
             _ = AudioHardwareDestroyAggregateDevice(madeDevice)
@@ -591,10 +633,9 @@ private func openReader(_ device: AudioObjectID, _ failed: String, io: DispatchQ
         if !samples.isEmpty { hear(samples, AVAudioTime.seconds(forHostTime: stamp.mHostTime)) }
     }, failed)
     guard let reader = made else { throw FileProblem(sentence: "\(failed).") }
-    let started = AudioDeviceStart(device, reader)
-    guard started == noErr else {
+    do { try check(AudioDeviceStart(device, reader), failed) } catch {
         _ = AudioDeviceDestroyIOProcID(device, reader)
-        throw FileProblem(sentence: "\(failed) (\(errorCode(started))).")
+        throw error
     }
     return {
         _ = AudioDeviceStop(device, reader)
@@ -613,9 +654,8 @@ private func isPlainFloat(_ format: AudioStreamBasicDescription) -> Bool {
 /// an interface, and mixing them in makes the voice quieter or loses it.
 func oneChannel(_ list: UnsafePointer<AudioBufferList>) -> [Float] {
     let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: list))
-    guard let buffer = buffers.first(where: { $0.mData != nil && $0.mDataByteSize > 0 }), let data = buffer.mData else {
-        return []
-    }
+    guard let buffer = buffers.first(where: { $0.mData != nil && $0.mDataByteSize > 0 }),
+          let data = buffer.mData else { return [] }
     let channels = max(1, Int(buffer.mNumberChannels))
     let frames = Int(buffer.mDataByteSize) / MemoryLayout<Float>.size / channels
     let samples = data.assumingMemoryBound(to: Float.self)

@@ -79,7 +79,7 @@ func errorCode(_ status: OSStatus) -> String {
 }
 
 func check(_ status: OSStatus, _ what: String) throws {
-    guard status == noErr else { throw FileProblem(sentence: "\(what) (\(errorCode(status)))") }
+    guard status == noErr else { throw FileProblem(sentence: "\(what) (\(errorCode(status))).") }
 }
 
 /// Watches one property for as long as this object lives.
