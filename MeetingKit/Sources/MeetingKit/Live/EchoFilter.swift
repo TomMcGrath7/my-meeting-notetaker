@@ -6,8 +6,8 @@ import Foundation
 ///
 /// The rule behind every decision: a line is only dropped when it holds nothing but what the other side said
 /// at that very moment, and not before the other side said it. One word may differ, since a recogniser hears
-/// a name through a loudspeaker differently. Anything more may be the owner's own, and then the line stays,
-/// marked as unsure.
+/// a name through a loudspeaker differently, but not the first or the last. Anything more may be the owner's
+/// own, and then the line stays, marked as unsure.
 public enum EchoFilter {
     public enum Verdict: Sendable, Equatable {
         /// The owner's own words.
@@ -63,11 +63,10 @@ public enum EchoFilter {
             return same.count == a.count && atOnce ? .doubtful : .own
         }
         let extra = match.contains { $0.kind == .extra }
-        let edges = match.first?.kind != .other && match.last?.kind != .other
-        // Two words in a row that differ, or two that are quite different, are the owner talking over it.
-        let differ = match.filter { $0.kind == .other }.count > 1
-            || zip(match, match.dropFirst()).contains { $0.kind != .same && $1.kind != .same }
-        if !extra, !differ, edges, same.count * 4 >= a.count * 3 {
+        // The word that may differ is never the first or the last, where a "no" of the owner stands, also
+        // when it sounds like theirs. Two are the owner talking over it.
+        let edges = match.first?.kind == .same && match.last?.kind == .same
+        if !extra, edges, a.count - same.count <= 1, same.count * 4 >= a.count * 3 {
             if atOnce { return .echo }
             return a[0].start < b[last.1].end ? .doubtful : .own
         }
@@ -201,14 +200,14 @@ public enum EchoFilter {
             && distance(first + second, word) < min(distance(first, word), distance(second, word))
     }
 
-    /// Two recognisers hear one word a little differently: one letter in four may differ and it is still
-    /// the same word; up to half, and it is similar.
+    /// Two recognisers hear one word a little differently: when less than one letter in four differs it is
+    /// still the same word; up to half, and it is similar. "Nein" is not "mein", and "can't" is not "can".
     static func compare(_ a: String, _ b: String) -> Kind {
         if a == b { return .same }
         let x = a.unicodeScalars.count, y = b.unicodeScalars.count, longest = max(x, y)
         guard abs(x - y) * 2 <= longest else { return .other }
         let distance = distance(a, b)
-        return distance * 4 <= longest ? .same : distance * 2 <= longest ? .similar : .other
+        return distance * 4 < longest ? .same : distance * 2 <= longest ? .similar : .other
     }
 
     /// How many letters have to be changed, added or left out to make one word the other.
