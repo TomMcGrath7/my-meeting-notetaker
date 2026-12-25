@@ -81,7 +81,8 @@ extension CallWatcher {
             /// recording began without a call and may be about something else.
             case microphoneFree
             /// The app was gone from the microphone for a moment, just when another event in the calendar begins:
-            /// the next call, or the same one after the page was loaded anew. Without a countdown.
+            /// the next call, or the same one after the page was loaded anew. Or a call of the next event joined the
+            /// recording of a meeting in a room. Without a countdown.
             case nextCall
             /// Nothing was heard on either side for a long time.
             case silence

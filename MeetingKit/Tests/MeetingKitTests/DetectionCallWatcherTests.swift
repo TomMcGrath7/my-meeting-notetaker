@@ -898,6 +898,21 @@ import Testing
         """)
     }
 
+    @Test func theNextCallAfterAMeetingInARoomIsAskedAbout() {
+        play([Calendar.event("Talk", guests: 2), budget], """
+        -10m calendar Talk Budget
+        -1m expect ask Talk
+        0s yes
+        0s expect start Talk
+        27m teams on
+        27m3s expect update Microsoft Teams / Talk
+        27m3s expect ask to stop: nextCall
+        27m10s it is over
+        27m10s expect stop nextCall 27m10s
+        27m10s expect ask Microsoft Teams / Budget
+        """)
+    }
+
     @Test func aPageThatTriesTheMicrophoneDoesNotTakeTheQuestionWithIt() {
         let talk = Calendar.event("Talk", guests: 2)
         play([talk], """

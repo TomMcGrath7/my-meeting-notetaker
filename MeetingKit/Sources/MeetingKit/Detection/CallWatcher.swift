@@ -517,6 +517,11 @@ public struct CallWatcher: Sendable {
     private mutating func learn(_ r: inout Recording, _ out: inout [Action]) {
         let before = r.context
         if r.app == nil, let (id, isCarried) = joined(r) {
+            // After a meeting in a room it may be the next one already. Only the owner knows.
+            if before.event != nil, let next = nextCall(id, after: r) {
+                r.next = next
+                r.goOnBeforeNext = false
+            }
             r.app = id
             r.isCarried = isCarried
             r.lastUse = now
