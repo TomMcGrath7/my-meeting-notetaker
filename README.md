@@ -28,6 +28,11 @@ audio.m4a
   ├─ LLM notes         → summary / decisions / actions            [text only]
   └─ LLM translate     → English transcript, if the memo isn't English [text only]
 
+--me mic.wav --them call.wav   (a call recorded as two channels, no audio.m4a)
+  ├─ each transcribed as above; only "them" is diarized
+  ├─ echo              → what the microphone heard of the others is left out [local, no model]
+  └─ merged by time    → then on as for one recording
+
 --second other.m4a     (the same meeting, recorded on another device)
   ├─ speech vad/align  → its words; no diarization
   ├─ line up on words  → offset + clock drift   [local, no model]
@@ -87,9 +92,9 @@ uv sync --extra llm-seam
 That pins llm-seam to a release tag (`v0.21.0`; the context-size option the
 notetaker needs arrived in `v0.8.0`). With llm-seam checked out beside this repo,
 `uv pip install -e ../llm-seam` follows that checkout instead (until the next
-`uv sync`). `scripts/process.sh`, which DropMemo and the Shortcut call, runs
-through `uv run --extra llm-seam`, so it rebuilds `.venv` itself if it is ever
-deleted. When bumping the tag, change it in `pyproject.toml` and
+`uv sync`). `scripts/process.sh`, which DropMemo and the Shortcut call, installs
+the extra itself for the two backends that use it, and rebuilds `.venv` if it is
+ever deleted. Without access it says so and goes on. When bumping the tag, change it in `pyproject.toml` and
 `requirements-llm-seam.txt` together, then `uv lock`.
 
 ## Recording the meeting
@@ -130,7 +135,8 @@ error-prone. Don't. Drag the memo out instead and let macOS name it for you.
 #    confirm the formats match (and tweak parse_diarize/parse_align if not):
 python3 notetaker.py check meeting.m4a
 
-# 1. copy the config template and fill in who was there
+# 1. copy the config template and fill in who was there (without a config.yaml
+#    the speakers keep their numbers, and everything else works)
 cp config.example.yaml config.yaml && $EDITOR config.yaml
 
 # 2. full run
@@ -198,7 +204,9 @@ silence is what breaks it: on an 80-minute, one-sided Spanish call, 5-minute
 chunks that were mostly silence came back as hundreds of "Sisa. SISA. Sasi…"
 and an invented dialogue about a market crash, while the same audio in short
 chunks came back as what was said. A filter then replaces any decoder loop
-that still gets through with `[…]`.
+that still gets through with `[…]`. Talk that goes on for longer than a chunk is
+cut in a pause between two words; only talk without any pause is cut at the full
+length.
 
 **Never run `speech transcribe` on a whole long file** (checked 2026-11-13 on a 14-minute,
 noisy, multi-person room recording). Whisper looped on one phrase and kept about 1160 of
@@ -217,12 +225,22 @@ the ones a provided transcript uses, differ by mode:
   longer chunks (feeding it ~700 words / 300s makes it dump the whole chunk into
   the first ~140s), so it needs a tighter window.
 
-Pass `--align-chunk N` to override. If a chunk still collapses, notetaker prints
-a `⚠️ … collapsed` warning to stderr; add `--strict` to make that a hard failure
-(non-zero exit) instead of continuing with unreliable timestamps.
+Pass `--align-chunk N` to override.
 
-A provided transcript is untimed, so it is first split across chunks by word
-count. Where a chunk got more text than its audio holds, the aligner crushes the
+**What came back is checked**, in whichever way the words were made. A `⚠️` line on
+stderr names the chunk and its time in the recording when
+
+- its words all sit in the front of the window (`collapsed`): their times, and so
+  their speakers, cannot be trusted;
+- the aligner gave no time for some words of the text (it stops, or passes over a few,
+  without saying so). They are kept where they were said, with a guessed time;
+- ten seconds or more sounded like speech and not one word came out.
+
+`--strict` makes each of these a hard failure (non-zero exit). Words that the aligner
+gave twice are kept once, and a line says how many.
+
+A provided transcript is untimed, so it is first split across chunks by time.
+Where a chunk got more text than its audio holds, the aligner crushes the
 excess into a tail of zero-length words; a second pass moves that tail into the
 next chunk's text and re-aligns just those two chunks, at most twice
 (`--realign-passes N`, `0` turns it off; chunks already covering 90% of their
@@ -239,6 +257,42 @@ python3 notetaker.py align-report out-20260702-001651/pipeline.json --align-chun
 > [`docs/transcript-cut-quality.md`](docs/transcript-cut-quality.md) first — it
 > records the root cause and, importantly, the plausible-but-wrong fixes we
 > already ruled out, so they don't get retried.
+
+### A call recorded as two channels
+
+MeetingKit records a call as two files that start together: your microphone, and
+what the Mac plays. Give both, and nobody has to guess which voice is yours:
+
+```bash
+python3 notetaker.py run --me audio/me.wav --them audio/them.wav \
+    --owner "Your Name" --meeting "path/to/the meeting's folder"
+```
+
+- **Everything in `--me` is you** (`--owner`, or "Me"), without a search for
+  speakers. Only `--them` is split by voice and named. If more people sit at your
+  microphone, their words stand under your name too.
+- **The two are merged by time**, sentence by sentence, so two people who talk at
+  once do not cut each other to pieces.
+- **Loudspeakers:** the microphone then hears the others too. A line that only
+  repeats what they said at that very moment is left out; the run says how many words
+  that were, and `pipeline.json` keeps them under `echoes`. The rule is the one of
+  MeetingKit's `EchoFilter`: one word in the middle may be misheard, not the first or
+  the last. A line that may also be yours stays, marked `⚠️ uncertain`. With a headset
+  there is nothing to leave out.
+- **`transcript.jsonl`** is the result in MeetingKit's line format, for the app to take
+  over. Speech that the recogniser made nothing of (ten seconds or more in one chunk) is
+  there too, each stretch as a line with `missing`: a hole is not silence.
+- **`--meeting`** takes the participants and the context (title, app, start) from the
+  meeting's `meeting.json`. A `--config` you name beside it adds its context, and its
+  participants count instead (`participants: []` names nobody). `./config.yaml` is then
+  not read by itself.
+- **A meeting's folder is only read.** An `--out-dir` in one is refused, for every kind
+  of run: `notes.md` in there is what you typed.
+- A side on which nobody speaks costs a warning, not the run.
+
+`--second`, `--transcript` and `--align-report` do not go together with it. To name the
+speakers again, or to correct your own name, run `--from-json out/pipeline.json` as
+usual (with `--owner "Your Name"`).
 
 ### Two recordings of the same meeting
 
@@ -301,6 +355,7 @@ One run at a time writes in a folder; a second one stops at once and says so.
 | file | what |
 |---|---|
 | `transcript_named.md` | speaker-attributed transcript; `⚠️ uncertain` marks flagged turns |
+| `transcript.jsonl` | with `--me` and `--them`: the same transcript, one JSON object per spoken line, as MeetingKit writes it |
 | `transcript_en.md` | the same transcript in English, when the memo is in another language (`--no-translate` to skip; nothing is written for an English memo or `--language en`). Lines that are plainly English are not sent to the model |
 | `notes.md` | summary, key decisions, action items, open questions |
 | `pipeline.json` | every intermediate — re-run the LLM steps without re-processing audio |
@@ -333,7 +388,9 @@ the audio tools faked, and the pure functions that actually break things: the
 `diarize`/`align` output parsers (pinned against captured real `speech` output
 in `tests/fixtures/`, so a format drift fails loudly instead of silently
 corrupting output), word→speaker attribution (`merge`), the alignment
-chunking + collapse guard, and the two-recordings merge (`--second`). If you upgrade speech-swift and `notetaker.py check`
+chunking + collapse guard, the two-recordings merge (`--second`), and the echo rule for
+two channels, held to the sentences of MeetingKit's own tests (`LiveEchoTests.swift`:
+change both or none). If you upgrade speech-swift and `notetaker.py check`
 shows a new output format, re-capture the fixtures.
 
 ## Default models
@@ -508,13 +565,17 @@ through. `--llm-backend claude-cli` has no such limit.
 So you never deal with paths, three layers all call the **same**
 `scripts/process.sh` (Claude-subscription defaults + a timestamped out-dir):
 
-**`scripts/process.sh`**: pass an audio file plus any extra `notetaker.py`
-flags:
+**`scripts/process.sh`**: pass an audio file (or `--me` and `--them`) plus any extra
+`notetaker.py` flags:
 
 ```bash
-scripts/process.sh "~/Desktop/Weekly sync.m4a"            # uses your defaults
+scripts/process.sh ~/"Desktop/Weekly sync.m4a"            # uses your defaults
 scripts/process.sh call.m4a --denoise --cluster-threshold 0.55
 ```
+
+The last line it prints is `OUT_DIR=<folder>`, also when a later step failed and
+only the transcript is there. The Mac stays awake until it is done, unless you
+close the lid.
 
 Override via env: `LLM_BACKEND` (default `claude-cli`), `CLAUDE_MODEL`,
 `OLLAMA_MODEL` (see [Default models](#default-models)), `OLLAMA_URL`, `OUT_ROOT`.

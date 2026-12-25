@@ -10,6 +10,7 @@
 #
 # Usage:
 #   scripts/process.sh /path/to/recording.m4a [extra notetaker flags...]
+#   scripts/process.sh --me mic.wav --them call.wav [extra notetaker flags...]
 #
 # Override defaults via env (handy from the app's controls strip / a Shortcut):
 #   LLM_BACKEND    openai | ollama | claude-cli | anthropic  (default: claude-cli;
@@ -48,19 +49,23 @@ REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 # uv owns the environment (pyproject.toml + uv.lock): `uv run` builds or repairs
 # .venv on demand, so a deleted venv no longer stops a recording. Until
 # 2026-11-25 this was a hand-made pip venv, and when .venv vanished every run
-# died on "venv python not found". The llm-seam extra is included because the
-# default backend (claude-cli) needs it.
+# died on "venv python not found".
 UV="$(command -v uv || true)"
 NOTETAKER="$REPO/notetaker.py"
 
 # --- args --------------------------------------------------------------------
 if [[ $# -lt 1 ]]; then
   echo "usage: $(basename "$0") <audio-file> [extra notetaker flags...]" >&2
+  echo "       $(basename "$0") --me <file> --them <file> [extra notetaker flags...]" >&2
   exit 2
 fi
-AUDIO="$1"; shift
+# The two channels of a call come as flags, and then there is no file in front.
+AUDIO=""
+if [[ "$1" != --* || -f "$1" ]]; then AUDIO="$1"; shift; fi
+# A name that begins with "-" would be read as a flag further on.
+if [[ "$AUDIO" == -* ]]; then AUDIO="./$AUDIO"; fi
 
-if [[ ! -f "$AUDIO" ]]; then
+if [[ -n "$AUDIO" && ! -f "$AUDIO" ]]; then
   echo "error: audio file not found: $AUDIO" >&2
   exit 1
 fi
@@ -89,7 +94,9 @@ NOTETAKER_BACKEND="$LLM_BACKEND"
 [[ "$LLM_BACKEND" == "openai" ]] && NOTETAKER_BACKEND="ollama"
 
 # --- assemble the notetaker invocation ---------------------------------------
-ARGS=(run "$AUDIO" --out-dir "$OUT_DIR" --llm-backend "$NOTETAKER_BACKEND")
+ARGS=(run)
+[[ -n "$AUDIO" ]] && ARGS+=("$AUDIO")
+ARGS+=(--out-dir "$OUT_DIR" --llm-backend "$NOTETAKER_BACKEND")
 
 # A model is passed on only when somebody picked one. For --llm-backend
 # anthropic it comes from the user's extra flags.
@@ -103,16 +110,29 @@ fi
 [[ -n "$MODEL" ]] && ARGS+=(--model-llm "$MODEL")
 
 # Use config.yaml automatically if the user has filled one in (it's gitignored).
-if [[ -f "$REPO/config.yaml" ]]; then
-  ARGS+=(--config "$REPO/config.yaml")
-fi
+# Without one the speakers keep their numbers, and the run says so. With --meeting
+# the people come from that meeting, and config.yaml is about the last memo.
+CONFIG="$REPO/config.yaml"
+# The last --llm-backend counts, as in notetaker.py.
+BACKEND="$NOTETAKER_BACKEND"
+PREVIOUS=""
+# ${1+"$@"} is "$@", and nothing when no flags are left. With `set -u` an old bash,
+# such as the one a Mac comes with, may stop there on a bare "$@" or "$*", and
+# `for ARG; do` is only another way to write it.
+for ARG in ${1+"$@"}; do
+  if [[ "$PREVIOUS" == "--llm-backend" ]]; then BACKEND="$ARG"; fi
+  if [[ "$ARG" == --llm-backend=* ]]; then BACKEND="${ARG#*=}"; fi
+  if [[ "$ARG" == "--meeting" || "$ARG" == --meeting=* ]]; then CONFIG=""; fi
+  PREVIOUS="$ARG"
+done
+if [[ -f "$CONFIG" ]]; then ARGS+=(--config "$CONFIG"); fi
 
 # Forward any extra flags the caller passed (can override the defaults above,
 # since notetaker's argparse takes the last value for repeated options).
-ARGS+=("$@")
+ARGS+=(${1+"$@"})
 
 echo "▶ DropMemo / process.sh"
-echo "  audio   : $AUDIO"
+echo "  audio   : ${AUDIO:-the files of --me and --them}"
 if [[ "$LLM_BACKEND" == "openai" ]]; then
   echo "  backend : openai (Ollama @ $OLLAMA_URL)"
 elif [[ "$LLM_BACKEND" == "claude-cli" ]]; then
@@ -123,9 +143,24 @@ fi
 echo "  out-dir : $OUT_DIR"
 echo
 
+# A Mac left alone falls asleep in the middle of an hour of work. This holds that
+# off until this script ends; closing the lid still sends it to sleep. It must
+# not hold on to our output, or the app would wait for more of it.
+if command -v caffeinate >/dev/null; then
+  caffeinate -i -w $$ >/dev/null 2>&1 </dev/null &
+fi
+
+# llm-seam is a private repo, so it is fetched only for the two backends that use
+# it, and not being allowed to is no reason to stop: ollama has another way, and
+# for claude-cli notetaker.py says what to do, before it starts on the audio.
+if [[ "$BACKEND" == "claude-cli" || "$BACKEND" == "ollama" ]]; then
+  GIT_TERMINAL_PROMPT=0 "$UV" sync --inexact --project "$REPO" --extra llm-seam --quiet </dev/null ||
+    echo "note: llm-seam could not be installed (the reason is above). Going on without it." >&2
+fi
+
 # -u keeps python unbuffered so the app's live log view streams in real time.
 STATUS=0
-"$UV" run --project "$REPO" --extra llm-seam --quiet python -u "$NOTETAKER" "${ARGS[@]}" || STATUS=$?
+"$UV" run --project "$REPO" --quiet python -u "$NOTETAKER" "${ARGS[@]}" || STATUS=$?
 
 # A run that failed half way still has a folder worth opening, once the
 # transcript's pipeline.json is in it.
