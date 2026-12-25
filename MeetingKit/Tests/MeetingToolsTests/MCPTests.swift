@@ -139,6 +139,34 @@ func code(_ answer: [String: Any]) -> Int? { (answer["error"] as? [String: Any])
         #expect(await c.talk.end() == 0)
     }
 
+    /// On a Mac a message 182 levels deep ended the program: it went down one call per level.
+    @Test func aDeepMessageIsRefusedBeforeItIsRead() async throws {
+        let c = try Client(Bench())
+        /// A ping that is `depth` levels deep in all. The brackets in its text are no levels.
+        func ping(_ depth: Int, _ open: String, _ close: String) -> String {
+            #"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"text":"\"\#(String(repeating: "[{", count: 200))","a":"#
+                + String(repeating: open, count: depth - 2) + "1" + String(repeating: close, count: depth - 2) + "}}"
+        }
+        for (open, close) in [("[", "]"), (#"{"a":"#, "}")] {
+            c.talk.send(ping(MCPServer.deepestMessage, open, close))
+            #expect(try await c.next()["result"] != nil)
+            for depth in [MCPServer.deepestMessage + 1, 200, 500, 100_000] {
+                c.talk.send(ping(depth, open, close))
+                let refused = try await c.next()
+                #expect(code(refused) == -32600 && ((refused["error"] as? [String: Any])?["message"] as? String)?.contains("levels deep") == true, "\(depth) \(open)")
+            }
+        }
+        #expect(try await c.ask("ping", id: 2)["result"] != nil)
+    }
+
+    @Test(arguments: [
+        ("5", 0), ("[]", 1), (#"{"a":[1,{"b":[]}],"c":{}}"#, 4), (#"["[[[", "]"]"#, 1), (#"["\"[[["]"#, 1), (#"["\\",[]]"#, 2), (#"{"é[":1}"#, 1),
+        ("[", nil), ("]", nil), ("[}", nil), ("{]", nil), ("[[]", nil), ("[]]", nil), (#"["a]"#, nil), (#"["a\"]"#, nil), ("[\0]", nil),
+    ] as [(String, Int?)])
+    func levelsAreCountedWithoutGoingDown(_ text: String, _ depth: Int?) {
+        #expect(JSONValue.depth(of: Array(text.utf8)) == depth)
+    }
+
     @Test func aBatchIsAnsweredAsOne() async throws {
         let c = try Client(Bench())
         c.talk.send(#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"no/such"},7]"#)

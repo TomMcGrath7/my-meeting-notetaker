@@ -36,6 +36,33 @@ enum JSONValue: Codable, Equatable, Sendable {
 
     var text: String? { if case .string(let s) = self { return s } else { return nil } }
 
+    /// How many lists and objects lie inside each other, or nil when `bytes` cannot be JSON in UTF-8: something stays
+    /// open, or closes what is not open. Counted before `init(from:)`, which goes down one call per level: a thread
+    /// of a Mac has 512 KB for its calls, and a message 200 levels deep ended the program there.
+    static func depth(of bytes: some Sequence<UInt8>) -> Int? {
+        var open: [UInt8] = [], deepest = 0, isText = false, isEscaped = false
+        for byte in bytes {
+            // JSON in UTF-8 has no zero byte. In UTF-16, which the decoder would read too, brackets could hide from this.
+            if byte == 0 { return nil }
+            if isText {
+                if isEscaped { isEscaped = false }
+                else if byte == UInt8(ascii: "\\") { isEscaped = true }
+                else if byte == UInt8(ascii: "\"") { isText = false }
+                continue
+            }
+            switch byte {
+            case UInt8(ascii: "\""): isText = true
+            case UInt8(ascii: "["), UInt8(ascii: "{"):
+                open.append(byte)
+                deepest = max(deepest, open.count)
+            case UInt8(ascii: "]"): if open.popLast() != UInt8(ascii: "[") { return nil }
+            case UInt8(ascii: "}"): if open.popLast() != UInt8(ascii: "{") { return nil }
+            default: break
+            }
+        }
+        return open.isEmpty && !isText ? deepest : nil
+    }
+
     static func of(_ value: some Encodable) throws -> JSONValue {
         let e = JSONEncoder()
         e.dateEncodingStrategy = .iso8601

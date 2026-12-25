@@ -1,7 +1,8 @@
 # The first try on a Mac
 
-None of this was ever compiled on a Mac, and nobody has seen the app on a screen. So go step by step, the
-smallest thing that can fail first, and stop at the first step that does not do what "Good" says. Steps 1 to 6
+All of this builds on a Mac and passes its tests there (25 December 2026, macOS 26.4, Swift 6.2). But nobody has
+started the app or seen it on a screen, and no test uses a real microphone, call or calendar. So go step by step,
+the smallest thing that can fail first, and stop at the first step that does not do what "Good" says. Steps 1 to 6
 take about half an hour. You need an Apple Silicon Mac with macOS 14.4 or newer.
 
 Every block is one paste into Terminal and starts with `cd ~/GitHub/my-meeting-notetaker`. **Change this line if
@@ -23,8 +24,8 @@ git status --short
 git switch main && git pull
 ```
 
-- **Good:** macOS 14.4 or higher, Swift 6.0 or higher, and "up to date" at the end.
-- **"command not found: swift", or a Swift below 6:** `xcode-select --install`, or the newest Xcode or command line
+- **Good:** macOS 14.4 or higher, Swift 6.2 or higher, and "up to date" at the end.
+- **"command not found: swift", or a Swift below 6.2:** `xcode-select --install`, or the newest Xcode or command line
   tools in System Settings > General > Software Update.
 - **"Your local changes would be overwritten":** the list of `git status` shows them. `git stash` puts them aside,
   `git stash pop` brings them back later.
@@ -40,7 +41,7 @@ swift build -c release --product meetings 2>&1 | tee ~/meetings-build.txt
 ```
 
 - **Good:** `Build complete!`, then lines that begin with `ok` or `note`. "There are no meetings yet" is right.
-- **Lines with `error:`** are likely the first time. Pass on what this prints:
+- **Lines with `error:`** are not expected with Swift 6.2 or newer. Pass on what this prints:
   `grep "error:" ~/meetings-build.txt | sort -u`
 - **A line with `BAD`** says itself what to do.
 
@@ -208,15 +209,16 @@ claude mcp list
 ## What was tested, and what was not
 
 As of 25 December 2026. "Tested" means that all parts together were built on Linux and passed the whole suite there
-(`scripts/swift_test.sh`). Nothing has been built on a Mac yet.
+(`scripts/swift_test.sh`). On a Mac the same suite passed on that day, but for one test that was left out because it looks
+at which programs use the microphone (`watchRunsUntilCtrlC`).
 
 | Part | On Linux | On a Mac |
 |---|---|---|
-| Files of a meeting, calendar, when to ask and to stop | tested | never |
-| Recording to files, live transcript, starting the engine | tested, with simulated calls | never |
+| Files of a meeting, calendar, when to ask and to stop | tested | tested |
+| Recording to files, live transcript, starting the engine | tested, with simulated calls | tested, with simulated calls |
 | `sherpa_engine.py` | run with real recordings; too slow for two people at once on a busy machine | never |
-| Summaries, search, `meetings`, the server for agents | tested with made-up answers; no real model yet | never |
-| `Director`, settings, `watch`, `record`, `import` | tested, with simulated calls | never |
-| Microphone, sound of the Mac, calendar, permissions | their rules are tested; the code that talks to macOS cannot be built there | never |
-| The app: menu, question, live window, settings | cannot be built there | never |
-| `build_meetings_app.sh` | read by a checker for shell scripts, never run to the end | never |
+| Summaries, search, `meetings`, the server for agents | tested with made-up answers; no real model yet | the same |
+| `Director`, settings, `watch`, `record`, `import` | tested, with simulated calls | tested, with simulated calls |
+| Microphone, sound of the Mac, calendar, permissions | their rules are tested; the code that talks to macOS cannot be built there | the rules are tested, the rest builds; never tried with real sound, a real calendar or a real question from macOS |
+| The app: menu, question, live window, settings | cannot be built there | builds, never run |
+| `build_meetings_app.sh` | read by a checker for shell scripts | ran to the end without `--install` |

@@ -160,7 +160,7 @@ public actor SearchIndex {
         try db.run("PRAGMA secure_delete = ON")
         let version = try db.rows("PRAGMA user_version") { $0.int(0) }.first
         if version == 0 {
-            try db.together {
+            try db.together { db in
                 try db.run("CREATE TABLE meeting(n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, stamp TEXT NOT NULL, title TEXT NOT NULL, "
                     + "start REAL NOT NULL, app TEXT NOT NULL, people TEXT NOT NULL, problem TEXT NOT NULL)")
                 // The row number holds the meeting's `n` in its upper bits, so that a meeting is one range of rows.
@@ -213,7 +213,7 @@ public actor SearchIndex {
         out.removed = known.count
         // What is left in `known` is gone from the disk, or was renamed.
         if !known.isEmpty {
-            try db.together { for (_, old) in known { try Self.remove(old.n, db) } }
+            try db.together { db in for (_, old) in known { try Self.remove(old.n, db) } }
             try db.run("PRAGMA wal_checkpoint(TRUNCATE)")
         }
         // In small steps, so that a first run that is stopped half way was not for nothing.
@@ -221,7 +221,7 @@ public actor SearchIndex {
         while !rest.isEmpty {
             let now = rest.prefix(100)
             rest = rest.dropFirst(100)
-            try db.together { for (id, stamp) in now { try add(id, stamp, db) } }
+            try db.together { db in for (id, stamp) in now { try add(id, stamp, db) } }
         }
         let standing = try standing(db)
         out.meetings = standing.meetings
