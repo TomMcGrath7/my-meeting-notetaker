@@ -27,7 +27,9 @@ LANGUAGES.update(ja="ja-JP", vi="vi-VN", zh="zh-CN")
 QUIET = 0.0004  # Below this nothing is speech.
 LOUDER = 1.8  # Speech is so many times louder than the quietest tenth of a second in the last FLOOR seconds.
 FLOOR = 15.0
-NO_ROOM = 0.012  # No room is as loud as this. Somebody who speaks evenly for FLOOR seconds is, and must not become the floor.
+# No room counts as louder than this. Somebody who speaks evenly for FLOOR seconds is louder, and must not become a floor
+# above which somebody far from the microphone (0.015) is not heard. A room of LOUDER times this keeps the model working.
+NO_ROOM = 0.008
 BEHIND = 1.2  # The model has heard everything but, at most, the newest so many seconds.
 BEFORE = 0.5  # Sound kept from before the first loud block. Without a moment before it the model loses the first words.
 AFTER = 3.0  # So much quiet after the last words and the stream is closed.

@@ -95,6 +95,13 @@ class QuietAndLoud(unittest.TestCase):
                 words, _ = listen([0.0] * 5 + between(low, high, 60), speech=low)
                 self.assertGreaterEqual(words, 118)
 
+    def test_somebody_far_away_is_heard_after_a_pause_in_a_loud_room_too(self):
+        far, room = between(0.015, 0.02, 30), [0.012] * 200
+        words, _ = listen([0.0] * 5 + far[:200] + room[:35] + far, speech=0.015)
+        self.assertGreaterEqual(words, 98)
+        words, _ = listen(room + far, speech=0.015)
+        self.assertGreaterEqual(words, 58)
+
     def test_speech_only_a_little_louder_than_a_loud_room_is_heard(self):
         words, _ = listen(between(0.03, 0.04, 30) + between(0.045, 0.06, 30), speech=0.045)
         self.assertGreaterEqual(words, 58)
