@@ -1,8 +1,9 @@
 # The first try on a Mac
 
 All of this builds on a Mac and passes its tests there (25 December 2026, macOS 26.4, Swift 6.2). But nobody has
-started the app or seen it on a screen, and no test uses a real microphone, call or calendar. So go step by step, the smallest thing that can fail first, and stop at the first step that does not do
-what "Good" says. Steps 1 to 6 take about half an hour. You need an Apple Silicon Mac with macOS 14.4 or newer.
+started the app or seen it on a screen, and no test uses a real microphone, call or calendar. So go step by step,
+the smallest thing that can fail first, and stop at the first step that does not do what "Good" says. Steps 1 to 6
+take about half an hour. You need an Apple Silicon Mac with macOS 14.4 or newer.
 
 Every block is one paste into Terminal and starts with `cd ~/GitHub/my-meeting-notetaker`. **Change this line if
 your copy is somewhere else.** If you use DropMemo, it knows where your copy is:
