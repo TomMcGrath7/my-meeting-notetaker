@@ -28,6 +28,8 @@ public final class MacCalendar: CalendarSource, @unchecked Sendable {
         observer = NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: nil, queue: nil) { _ in
             changed.send(())
         }
+        // Without a store EventKit tells of no change, and the first question may come long after the first listener.
+        Self.queue.async { _ = Self.store }
     }
 
     deinit {

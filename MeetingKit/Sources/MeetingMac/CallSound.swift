@@ -100,6 +100,8 @@ public final class CallSound: AudioSource, Sendable {
         return stream
     }
 
+    /// The stream ends at once, the devices are closed right after it. A new recording need not wait for that: macOS
+    /// keeps every reader of a device apart, and closing one does not take the device away from the other.
     public func stop() async {
         state.use { $0.stops += 1 }
         finish(nil)

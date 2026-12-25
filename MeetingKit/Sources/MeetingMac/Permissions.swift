@@ -92,12 +92,11 @@ extension Permission {
             let heard = UserDefaults.standard.object(forKey: Self.heardKey) as? Date
             return Self.isFresh(heard: heard, built: Self.built, now: Date()) ? .granted : .unknown
         case .calendar:
-            // macOS can go on saying "not determined" after a yes until the app is started again, so the
-            // answer to our own question counts more (amanu, measured in August 2026).
-            if MacCalendar.wasAllowed.use({ $0 }) { return .granted }
             switch EKEventStore.authorizationStatus(for: .event) {
             case .fullAccess: return .granted
-            case .notDetermined: return .notAsked
+            // macOS can go on saying this after a yes until the app is started again, so the answer to our own
+            // question counts more (amanu, measured in August 2026).
+            case .notDetermined: return MacCalendar.wasAllowed.use({ $0 }) ? .granted : .notAsked
             default: return .denied   // also "may only add events", which is of no use here
             }
         }
@@ -123,7 +122,8 @@ extension Permission {
                 Thread.detachNewThread { answer.resume(returning: systemSoundIsHeard()) }
             }
             guard let heard else { return .unknown }
-            if heard { Self.rememberSystemSound() }
+            // Heard once, but not now: the permission may have been taken back, so the old proof no longer counts.
+            if heard { Self.rememberSystemSound() } else { UserDefaults.standard.removeObject(forKey: Self.heardKey) }
             return heard ? .granted : .denied
         }
     }
