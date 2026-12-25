@@ -47,7 +47,8 @@ import Darwin
         let id = try #require(try b.store.ids().first), meeting = try b.store.load(id)
         #expect(meeting.title == "A trial" && meeting.state == .recorded && meeting.calendarEventID == nil)
         #expect(try WAVReader(b.store.files(id).audio(.me)).seconds == 3.5)
-        #expect(said.err.contains("Recording \"A trial\"") && said.err.contains("Saved in \(try b.store.files(id).folder.path)"))
+        let folder = try b.store.files(id).folder.path
+        #expect(said.err.contains("Recording \"A trial\"") && said.err.contains("Saved in \(folder)"))
         // No model is set, so it says how to get a summary.
         #expect(said.err.contains("meetings summarise last"))
         #expect(said.out == (try b.store.transcript(id)).map { Library.show($0) + "\n" }.joined())
