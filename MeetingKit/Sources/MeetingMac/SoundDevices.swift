@@ -50,6 +50,12 @@ private func openMicrophone(io: DispatchQueue, hear: @escaping (Sound) -> Void,
           let now = HAL.read(device, kAudioDevicePropertyNominalSampleRate, as: Float64(0)), now > 0 else {
         throw FileProblem(sentence: "The microphone (\(name)) is not ready.")
     }
+    // macOS turns what a microphone delivers into these numbers, unless a program has asked for something else.
+    if let stream = HAL.list(device, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput)?.first,
+       let format = HAL.read(stream, kAudioStreamPropertyVirtualFormat, as: AudioStreamBasicDescription()),
+       !isPlainFloat(format) {
+        throw FileProblem(sentence: "The microphone (\(name)) delivers its sound in a format this app does not know.")
+    }
     let rate = Locked(now)
     // Another program can change it to three raw channels at any time, so those are counted at every delivery.
     let transport = HAL.read(device, kAudioDevicePropertyTransportType, as: UInt32(0))
@@ -181,22 +187,21 @@ private func isPlainFloat(_ format: AudioStreamBasicDescription) -> Bool {
 }
 
 /// One channel out of what a device delivers, as a copy: the memory belongs to Core Audio. And how many there
-/// were, in all its streams.
-/// Two channels are mixed. Of more, the first is taken: the others may be echo references or empty inputs of
-/// an interface, and mixing them in makes the voice quieter or loses it.
+/// were, in all its streams. Each stream has a buffer of its own; one that is switched off has no memory.
 func oneChannel(_ list: UnsafePointer<AudioBufferList>) -> (samples: [Float], channels: Int) {
-    let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: list))
-    guard let buffer = buffers.first(where: { $0.mData != nil && $0.mDataByteSize > 0 }),
-          let data = buffer.mData else { return ([], 0) }
-    let channels = max(1, Int(buffer.mNumberChannels))
-    let frames = Int(buffer.mDataByteSize) / MemoryLayout<Float>.size / channels
-    let samples = data.assumingMemoryBound(to: Float.self)
-    let one = (0..<frames).map { frame -> Float in
-        let first = samples[frame * channels]
-        let value = channels == 2 ? (first + samples[frame * 2 + 1]) / 2 : first
-        return value.isFinite ? value : 0
+    func samples(_ buffer: AudioBuffer) -> UnsafeBufferPointer<Float>? {
+        guard let data = buffer.mData, buffer.mDataByteSize > 0 else { return nil }
+        return UnsafeBufferPointer(start: data.assumingMemoryBound(to: Float.self),
+                                   count: Int(buffer.mDataByteSize) / MemoryLayout<Float>.size)
     }
-    return (one, buffers.reduce(0) { $0 + Int($1.mNumberChannels) })
+    let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: list))
+    let channels = buffers.reduce(0) { $0 + Int($1.mNumberChannels) }
+    if channels == 2, buffers.count == 2, let left = samples(buffers[0]), let right = samples(buffers[1]) {
+        return (mixed(left, channels: 1, second: right), channels)
+    }
+    guard let buffer = buffers.first(where: { $0.mData != nil && $0.mDataByteSize > 0 }),
+          let first = samples(buffer) else { return ([], 0) }
+    return (mixed(first, channels: max(1, Int(buffer.mNumberChannels)), second: nil), channels)
 }
 
 /// Whether a program other than this one plays something, be it silence.

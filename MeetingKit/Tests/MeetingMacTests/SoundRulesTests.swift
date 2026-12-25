@@ -66,6 +66,23 @@ private func decibels(_ samples: [Float]) -> Double {
     }
 }
 
+@Suite struct MixingTests {
+    private func one(_ first: [Float], channels: Int, second: [Float]? = nil) -> [Float] {
+        first.withUnsafeBufferPointer { first in
+            guard let second else { return mixed(first, channels: channels, second: nil) }
+            return second.withUnsafeBufferPointer { mixed(first, channels: channels, second: $0) }
+        }
+    }
+
+    /// The voice can be on the second input of an interface, and that can come in the same piece or apart.
+    @Test func twoChannelsAreMixedAndOfMoreTheFirstIsTaken() {
+        #expect(one([0, 0.25, 0, 0.5], channels: 2) == [0.125, 0.25])
+        #expect(one([0, 0], channels: 1, second: [0.25, 0.5]) == [0.125, 0.25])
+        #expect(one([0.25, 9, 9, 0.5, 9, 9], channels: 3) == [0.25, 0.5])
+        #expect(one([.nan, 0.5], channels: 1) == [0, 0.5])
+    }
+}
+
 @Suite struct TimelineTests {
     private func feed(_ timeline: inout Timeline, from: Double, seconds: Double, rate: Double = 16_000) -> [AudioBlock] {
         stride(from: from, to: from + seconds - 0.001, by: 0.01).flatMap {

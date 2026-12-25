@@ -178,6 +178,20 @@ struct RawArrayGain {
 
 // MARK: - One clock, one format
 
+/// One channel, as a copy. `first` holds a sample of each of its `channels` in turn; `second` is the other half when a
+/// device delivers its two channels apart.
+/// Two channels are mixed. Of more, the first is taken: the others may be echo references or empty inputs of
+/// an interface, and mixing them in makes the voice quieter or loses it.
+func mixed(_ first: UnsafeBufferPointer<Float>, channels: Int, second: UnsafeBufferPointer<Float>?) -> [Float] {
+    let frames = min(first.count / channels, second?.count ?? Int.max)
+    return (0..<frames).map { frame -> Float in
+        var value = first[frame * channels]
+        if channels == 2 { value = (value + first[frame * 2 + 1]) / 2 }
+        if let second { value = (value + second[frame]) / 2 }
+        return value.isFinite ? value : 0
+    }
+}
+
 /// Puts what a device delivers in its place in the recording, at 16 kHz and 16 bit.
 struct Timeline {
     /// No device runs at exactly the rate it says. Up to here samples are placed by counting, so none is
