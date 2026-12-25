@@ -13,6 +13,8 @@ out-*/
 *.mp3
 *.caf
 pipeline.json
+config_used.json
+unfinished.json
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

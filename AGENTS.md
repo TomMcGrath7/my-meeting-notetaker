@@ -49,8 +49,9 @@ app on top of the same pipeline.
 - Python 3.10 or newer (llm-seam needs it; the macOS system python3 is 3.9). Stdlib plus PyYAML.
 - `llm-seam` is pinned to a release tag in both `pyproject.toml` and
   `requirements-llm-seam.txt`. Keep the two in step. Never commit a local path source.
-- Meeting content is private. `config.yaml`, `config.*.yaml`, `out/`, `out-*/`, audio files
-  and `pipeline.json` are gitignored: never commit them or copy their content anywhere.
+- Meeting content is private. `config.yaml`, `config.*.yaml`, `out/`, `out-*/`, audio files,
+  `pipeline.json`, `config_used.json` and `unfinished.json` are gitignored: never commit them
+  or copy their content anywhere.
   Only `config.example.yaml` is tracked.
 - Default models are chosen in `notetaker.py` alone (`DEFAULT_MODELS`). `process.sh` and the
   app never name one; a test holds them, and the table in the README, to that.

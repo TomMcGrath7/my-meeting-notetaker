@@ -155,8 +155,10 @@ app and a Shortcut both wrap this so you only ever drag in a file.
 The audio work takes the longest, so a failure after it does not cost it:
 
 - **Before it starts**, the run checks the config, the files and the LLM: a
-  missing API key, a server that is off or a model it does not have stops the
-  run right there. (The check sends no text and costs nothing.)
+  missing API key, a server that is off or a model that Ollama or the Anthropic
+  API does not have stops the run right there. Any other server only gets a
+  warning when it does not list the model, since some answer to every name.
+  (The check sends no text and costs nothing.)
 - **As soon as it is done**, the words and speakers are saved in
   `pipeline.json`, before any model is asked for anything.
 - **A step that fails stops no other step.** Without the translation you still
@@ -164,10 +166,15 @@ The audio work takes the longest, so a failure after it does not cost it:
   `SPEAKER_00`, `SPEAKER_01`. Translation batches that were done are kept, and
   the rest is marked `[untranslated]`.
 - **At the end** the run says what failed and why, prints the exact command that
-  makes only what is missing, and exits non-zero. (In DropMemo the command is in
-  the log. **Run again** there starts over from the recording.)
+  makes only what is missing, and exits non-zero. Batches of the translation or
+  of the judging that were done are not asked for again. The command uses the
+  participants and context of this run, from `config_used.json` in the out
+  folder, so it still works after DropMemo wrote `config.yaml` for the next memo.
+  (In DropMemo the command is in the log. **Run again** there starts over from
+  the recording.)
 
-An LLM answer that was cut off, refused or empty counts as a failure; it is
+An LLM answer that was cut off, refused or empty counts as a failure, and so does
+one that holds no notes, no translated line or no verdict at all; it is
 never saved as if it were finished. A paid API that is overloaded or rate-limited
 is asked again after 2, 8 and 30 seconds (or after the wait it names). A paid
 request that got no answer in time is not sent again, since the first one may
@@ -241,8 +248,9 @@ the second one with `--second`:
 ```bash
 python3 notetaker.py run phone-a.m4a --second phone-b.m4a --config config.yaml
 
-# both already processed on their own: no audio work at all
-python3 notetaker.py run --from-json out-a/pipeline.json --second out-b/pipeline.json
+# both already processed on their own: no audio work at all, and the names stay
+python3 notetaker.py run --from-json out-a/pipeline.json --keep-speakers \
+    --second out-b/pipeline.json
 ```
 
 - **The louder recording is the default** (`--primary louder`, measured with
@@ -291,12 +299,14 @@ python3 notetaker.py run meeting.m4a --transcript voice-memo.txt
 | file | what |
 |---|---|
 | `transcript_named.md` | speaker-attributed transcript; `⚠️ uncertain` marks flagged turns |
-| `transcript_en.md` | the same transcript in English, when the memo is in another language (`--no-translate` to skip; nothing is written for an English memo or `--language en`) |
+| `transcript_en.md` | the same transcript in English, when the memo is in another language (`--no-translate` to skip; nothing is written for an English memo or `--language en`). Lines that are plainly English are not sent to the model |
 | `notes.md` | summary, key decisions, action items, open questions |
 | `pipeline.json` | every intermediate — re-run the LLM steps without re-processing audio |
 | `transcript_merged.md` | with `--second`: both recordings as one transcript, times on the default recording's clock |
 | `disagreements.md` | with `--second`: where the two recordings disagree, ranked, phrase by phrase |
 | `previous-<time>/` | what an earlier run left in this folder, moved aside so that two meetings never mix |
+| `config_used.json` | the participants and context this run used |
+| `unfinished.json` | only after a failure: the batches that were done, for the run that goes on. Delete it to have them made again |
 | `merge.json`, `second.json` | with `--second`: the offset, drift and every window; and the second recording's words (reuse as `--second out/second.json`) |
 
 ## Tests
@@ -377,9 +387,9 @@ with `--no-notes --no-translate`, then run `--from-json out/pipeline.json
 binary, so they run on your **Claude Pro/Max subscription** instead of the
 pay-per-token API — no `ANTHROPIC_API_KEY`, no per-call cost (subscription rate
 limits apply). In DropMemo this is the **Claude (sub)** backend. It needs
-llm-seam. Each call is a bare one: no tools, no MCP servers, none of your own
-Claude Code settings, and no session file, so the meeting is not kept outside
-the out folder.
+llm-seam. Each call asks for a bare session: no tools, no MCP servers, none of
+your own Claude Code settings, and no session file on this machine. As with the
+API, the text itself goes to Anthropic.
 
 **This is the default** for `scripts/process.sh` and DropMemo (since
 2026-08-27). It is the best of the three on every axis that matters here: it is
