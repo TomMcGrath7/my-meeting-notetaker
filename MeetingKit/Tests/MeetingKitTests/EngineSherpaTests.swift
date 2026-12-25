@@ -51,7 +51,7 @@ struct EngineSherpaTests {
 
     /// One call: sound per channel, as fast as the engine takes it or as fast as it was spoken. Gives the
     /// words, and how many seconds were given up because the machine is too slow.
-    private func call(_ sound: [AudioChannel: [Int16]], _ language: String, realSpeed: Bool,
+    private func call(_ sound: [AudioChannel: [Int16]], _ language: String?, realSpeed: Bool,
                       _ what: String) async throws -> (text: [AudioChannel: [String]], missed: Double) {
         var limits = EngineLimits()
         if !realSpeed { limits.behind = 100_000; limits.finish = 600 }
@@ -128,6 +128,14 @@ struct EngineSherpaTests {
         let (text, missed) = try await call([.me: try sample.sound()], sample.language, realSpeed: false, "\(sample.testDescription), full speed")
         #expect(missed == 0)
         try check(sample, text[.me], "\(sample.testDescription), full speed")
+    }
+
+    /// What the app does when nobody chose a language: the model finds out by itself.
+    @Test(arguments: SetUp.samples) func speechWithoutANamedLanguage(_ sample: SpeechSample) async throws {
+        let what = "\(sample.testDescription), no language named"
+        let (text, missed) = try await call([.me: try sample.sound()], nil, realSpeed: false, what)
+        #expect(missed == 0)
+        try check(sample, text[.me], what)
     }
 
     /// The worst a call can ask: both sides speak all the time. A machine may be too slow for that; then the
