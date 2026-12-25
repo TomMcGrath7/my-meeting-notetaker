@@ -296,6 +296,8 @@ python3 notetaker.py run meeting.m4a --transcript voice-memo.txt
 
 ### Outputs (`./out/`)
 
+One run at a time writes in a folder; a second one stops at once and says so.
+
 | file | what |
 |---|---|
 | `transcript_named.md` | speaker-attributed transcript; `⚠️ uncertain` marks flagged turns |

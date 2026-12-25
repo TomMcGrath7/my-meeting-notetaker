@@ -87,6 +87,24 @@ def write_text(path: Path, text: str) -> None:
         tmp.unlink(missing_ok=True)
         raise
 
+@contextlib.contextmanager
+def alone_in(folder: Path):
+    """For one run at a time: two at once in one folder would write over each
+    other's files and put one meeting's notes beside the other's transcript."""
+    import fcntl
+    held = os.open(folder, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit(f"error: another run is writing into {folder}/ right now. Wait "
+                     f"until it is done, or name another folder with --out-dir.")
+        except OSError:
+            pass                       # a drive that knows no locks
+        yield
+    finally:
+        os.close(held)
+
 class OutDir:
     """The folder a run writes into. What an earlier run left there goes into
     previous-<time>/ before it could lie beside this run's files or be written
@@ -1013,9 +1031,8 @@ def llm(messages: list[dict], system: str, *, backend: str, model: str,
         if not result.envelope:
             raise LlmAnswerError("claude did not answer in the form it was asked "
                                  "for. Is the `claude` command up to date?")
-        stopped = result.envelope.get("stop_reason")
-        return _whole(result.text, stopped if stopped in _STOPPED else None,
-                      f"claude ({model})", (None,)).strip()
+        return _whole(result.text, result.envelope.get("stop_reason"), f"claude ({model})",
+                      (None, "end_turn", "stop_sequence")).strip()
     if backend == "anthropic":
         key = _need_anthropic_key()
         url = _server_root(base_url) + "/v1/messages"
@@ -1392,22 +1409,26 @@ Respond with ONLY a JSON object, no prose, no markdown fences:
                    "suggested_speaker": "Name or null" } ]
 }"""
 
-def _label_reply(raw: str) -> dict:
-    """The object with a `label_map` in the model's reply. Prose, a `[12]`, a
-    code fence or a thinking model's first draft may stand around it, so every
-    object in the reply is looked at and the last one that fits is the answer.
-    (_extract_json is for `speech` output and takes the first JSON it finds,
-    which in a cut-off reply is a piece from the middle.)"""
-    found, at = None, raw.find("{")
-    while at >= 0:
-        end = at + 1
+def _last_json(raw: str, fits):
+    """The last JSON object or list in a model's reply that `fits`, or None.
+    Prose, a `[12]`, a code fence or a thinking model's first draft may stand
+    around the answer, so everything in the reply is looked at. (_extract_json
+    is for `speech` output and takes the first JSON it finds.)"""
+    found, at = None, 0
+    while start := re.compile(r"[{\[]").search(raw, at):
+        at = start.start() + 1
         try:
-            obj, stop = json.JSONDecoder().raw_decode(raw, at)
-            if isinstance(obj, dict) and isinstance(obj.get("label_map"), dict):
-                found, end = obj, stop
-        except json.JSONDecodeError:
-            pass
-        at = raw.find("{", end)
+            value, stop = json.JSONDecoder().raw_decode(raw, start.start())
+        except (ValueError, RecursionError):
+            continue
+        if fits(value):
+            found, at = value, stop
+    return found
+
+def _label_reply(raw: str) -> dict:
+    """The object with a `label_map` in the model's reply."""
+    found = _last_json(raw, lambda value: isinstance(value, dict)
+                       and isinstance(value.get("label_map"), dict))
     if found is None:
         raise LlmAnswerError("the reply has no complete speaker list in it")
     return found
@@ -1624,7 +1645,13 @@ _NOT_ENGLISH = frozenset("""que el la los las una por para pero como muy porque 
     ook wel nee ja zijn voor nog je en ik van naar bij hij zij wij goed dus klopt tot morgen
     ich und ist nicht das ein eine mit auf aber wir der dem den die danke genau nein noch wenn
     zu gut bis vous nous dans mais oui les des est avec pas merci le che il sono anche grazie
-    non di uma isso com na jeg og det ikke er som til af jag och att vi""".split())
+    non di uma isso com na jeg og det ikke er som til af jag och att vi
+    ons onze jouw jullie ihr ihre ihren ihrem sie mein meine meinen unser unsere
+    maandag dinsdag woensdag donderdag vrijdag zaterdag zondag montag dienstag
+    mittwoch donnerstag freitag samstag sonntag lunes martes jueves viernes lundi
+    mardi mercredi jeudi vendredi samedi""".split())
+# With a capital these are parts of names: Los Angeles, Van Dijk, La Paz.
+_IN_NAMES = frozenset("el la los las de den der die van le les des".split())
 _WORD = re.compile(r"[^\W\d_]+(?:['-][^\W\d_]+)*")
 _CONTRACTED = re.compile(r"[a-z]+'(?:t|m|re|ve|ll|d)")
 
@@ -1639,9 +1666,11 @@ def _english_sentence(sentence: str) -> bool | None:
             ours += 1
         elif low in _SHARED or low.endswith(("ing", "'s")):
             shared += 1
+        elif low in _NOT_ENGLISH and not (i and word[0].isupper() and low in _IN_NAMES):
+            return False                       # Freitag as well: a capital is no excuse
         elif i and word[0].isupper():
             names += 1                         # which say nothing: San José
-        elif low in _NOT_ENGLISH or not low.isascii() or "'" in low:
+        elif not low.isascii() or "'" in low:
             return False
         elif word[0].isupper() and len(said) > 2:
             names += 1                         # the first word may be one too
@@ -1973,6 +2002,19 @@ Respond with ONLY a JSON array, one object per id, no prose, no markdown fences:
 
 _VERDICTS = ("same", "differ", "unclear")
 
+def _verdicts(data, batch: list[int]) -> dict[int, list[str]]:
+    """{window: [verdict, note]} from the judge's reply, for the windows of `batch`."""
+    if isinstance(data, dict):
+        data = _first(data, "results", "verdicts", "windows", default=[data])
+    out = {}
+    for item in data if isinstance(data, list) else []:
+        if not isinstance(item, dict):
+            continue
+        i, verdict = item.get("id"), str(item.get("verdict", "")).strip().lower()
+        if type(i) is int and i in batch and verdict in _VERDICTS:    # True is an int too
+            out[i] = [verdict, str(item.get("note") or "").strip()]
+    return out
+
 def judge_windows(windows: list[MergeWindow], done: dict[str, list] | None = None,
                   **llm_kw) -> int:
     """Ask the LLM, JUDGE_BATCH windows a call, whether the two recordings say
@@ -2003,22 +2045,9 @@ def judge_windows(windows: list[MergeWindow], done: dict[str, list] | None = Non
             if isinstance(e, LlmAnswerError):
                 continue
             break
-        try:
-            data = _extract_json(out)
-        except json.JSONDecodeError:
-            data = []
-        if isinstance(data, dict):
-            data = _first(data, "results", "verdicts", "windows", default=[data])
-        got = set()
-        for item in data if isinstance(data, list) else []:
-            if not isinstance(item, dict):
-                continue
-            i, verdict = item.get("id"), str(item.get("verdict", "")).strip().lower()
-            if isinstance(i, int) and i in batch and verdict in _VERDICTS:
-                windows[i].verdict = verdict
-                windows[i].note = str(item.get("note") or "").strip()
-                done[texts(windows[i])] = [verdict, windows[i].note]
-                got.add(i)
+        got = _verdicts(_last_json(out, lambda value: _verdicts(value, batch)), batch)
+        for i, said in got.items():
+            windows[i].verdict, windows[i].note = done[texts(windows[i])] = said
         if got:
             missing += len(batch) - len(got)
         else:
@@ -2075,8 +2104,11 @@ def render_merged(windows: list[MergeWindow], segs: list[Segment],
     fills the stretches A has nothing for, marked as B's, and is shown as a
     small "B heard:" line only where the judge said the two differ: showing
     both wherever they are not identical floods the page."""
-    # Turns that lead back to the segment: its speaker and its uncertain mark.
-    turns = [Turn(str(i), s.start, s.end) for i, s in enumerate(segs)]
+    # Turns that lead back to the segment: its speaker and its uncertain mark. A segment
+    # lasts from its first word to the first word of the next. Latest first, because a word
+    # right on that border (many have no length) begins the later one.
+    ends = [s.start for s in segs[1:]] + [math.inf]
+    turns = [Turn(str(i), s.start, end) for i, (s, end) in enumerate(zip(segs, ends))][::-1]
     lo, hi = _primary_span(windows)
     head = (f"_Merged from two recordings of one conversation. A = {a_name} "
             f"(the default), B = {b_name}. Times are A's clock. Text is A's; "
@@ -2087,7 +2119,9 @@ def render_merged(windows: list[MergeWindow], segs: list[Segment],
         if w.a:
             b_line = w.b if w.verdict == "differ" else ""
             # A window is cut at pauses, not where the speaker changes.
-            said = merge(w.words or [Word(w.a, w.a_at, w.a_at)], turns) if turns else []
+            starts = [Word(x.text, x.start, x.start)
+                      for x in w.words or [Word(w.a, w.a_at, w.a_at)]]
+            said = merge(starts, turns) if turns else []
             parts = [(segs[int(p.speaker)].speaker,
                       "  ⚠️ uncertain" if segs[int(p.speaker)].flagged else "",
                       p.start if n else w.start, p.text) for n, p in enumerate(said)]
@@ -2602,6 +2636,10 @@ def resume_command(args, out_dir: Path, failed: list[str], second: Path | None) 
     return shlex.join(cmd)
 
 def cmd_run(args):
+    with contextlib.ExitStack() as until_done:
+        _run(args, until_done)
+
+def _run(args, until_done: contextlib.ExitStack):
     cfg = load_config(Path(args.config))
     roster = read_roster(cfg)
     context = str(cfg.get("context") or "").strip()
@@ -2667,11 +2705,13 @@ def cmd_run(args):
                      f"run writes to, and would be written over while it is needed. "
                      f"Name another folder with --out-dir.")
     out_dir.mkdir(parents=True, exist_ok=True)
+    until_done.enter_context(alone_in(out_dir))
     out = OutDir(out_dir, [p for p in map(Path, filter(None, (
         args.from_json, None if saved else args.file, args.second, args.transcript)))
         if p.exists()])
-    # Making part of a run again, in its own folder: the rest still belongs to it.
-    same_run = saved and Path(args.from_json).resolve().parent == out_dir.resolve()
+    # Making part of a run again, in its own folder: the rest still belongs to it. Another
+    # saved run that only lies in this folder is another meeting.
+    same_run = saved and Path(args.from_json).resolve() == (out_dir / "pipeline.json").resolve()
     if not same_run:
         out.move_aside(RUN_FILES)
     used = {"participants": roster, "context": context}
@@ -2692,9 +2732,10 @@ def cmd_run(args):
         pipe = transcribe_primary(src, out_dir, args, transcript_text)
         # The hour of work, safe before any model is asked for anything.
         out.write("pipeline.json", pipe.to_json())
-    raw = merge(pipe.words, pipe.turns) if pipe.words and pipe.turns else pipe.segments
+    raw = [] if pipe.words and pipe.turns else pipe.segments
+    raw = raw or merge(pipe.words, pipe.turns)
     if not pipe.segments:
-        pipe.segments = raw or merge(pipe.words, pipe.turns)
+        pipe.segments = raw
 
     # From here on a step that fails is told about and the others go on. What
     # is missing is named at the end, with the command that makes it.
@@ -2765,6 +2806,7 @@ def cmd_run(args):
                 out.write("transcript_en.md", render_english(pipe.segments, english))
             elif problem is None:
                 print("  already English; no translation written")
+                out.move_aside(["transcript_en.md"])      # the half one of a failed run
             if problem is not None:
                 raise problem
             answers["translation"].clear()       # finished: next time it is made anew
@@ -2772,8 +2814,10 @@ def cmd_run(args):
     if b_words is not None:
         print("• merging the two recordings…")
         with step(MERGING):
-            merge_second(pipe, b_words, b_name, out, judging, answers["judge"], **llm_kw)
-            answers["judge"].clear()
+            merged = merge_second(pipe, b_words, b_name, out, judging, answers["judge"],
+                                  **llm_kw)
+            if merged and judging:
+                answers["judge"].clear()
 
     with step(KEEPING):
         if any(answers.values()):

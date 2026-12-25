@@ -1608,12 +1608,19 @@ class TestTranslate(unittest.TestCase):
         "Tiene mucho know-how.",
         "Thank you, tot morgen.",
         "Puedo mandar the informe temprano",
+        # a capital does not make a name of a German noun or of a day
+        "Actually, am Freitag war mein Termin.",
+        "Yeah, we should check Ihren Vertrag am Montag.",
+        "What about Änderung am Freitag?",
+        "We should check onze planning, betaling, rekening, opleiding.",
+        "Should we ship on Thursday? Vrijdag.",
     )
 
     def test_a_neighbouring_language_is_not_taken_for_english(self):
         for line in (*self.FOREIGN.values(), *self.LOOKS_ENGLISH):
             self.assertIs(N._plainly_english(line), False, line)
         for line, want in (("The trip to San José was more expensive than expected.", True),
+                           ("They moved the office from Los Angeles to La Paz.", True),
                            ("Marina is joining in a minute. That's fine.", True),
                            ("Mhm.", None), ("Marina.", None), ("", None)):
             self.assertIs(N._plainly_english(line), want, line)
@@ -1909,6 +1916,19 @@ class TestJudgeWindows(unittest.TestCase):
             self.assertIn(answer, str(cm.exception))
             self.assertTrue(all(w.verdict == "" for w in ws))
 
+    def test_the_verdicts_are_found_behind_prose_and_a_first_draft(self):
+        final = '[{"id": 0, "verdict": "differ", "note": "Monday vs Sunday"}]'
+        for before in ("Window [0] differs:\n", "In {short}: ",
+                       '<think>[{"id": 0, "verdict": "same"}] No, the day.</think>'):
+            ws = _windows()[:1]
+            with mock.patch.object(N, "llm", return_value=before + final):
+                self.assertEqual(N.judge_windows(ws, **self.KW), 0, before)
+            self.assertEqual((ws[0].verdict, ws[0].note), ("differ", "Monday vs Sunday"))
+        ws = _windows()[:1]
+        with mock.patch.object(N, "llm", return_value='[{"id": false, "verdict": "same"}]'), \
+                self.assertRaises(N.LlmAnswerError):
+            N.judge_windows(ws, **self.KW)        # False is not window 0
+
     def test_windows_go_out_in_batches_and_an_id_from_another_batch_is_refused(self):
         ws = [N.MergeWindow(i, i + 1, a=f"a{i}", b=f"b{i}", overlap=0.0)
               for i in range(N.JUDGE_BATCH + 5)]
@@ -2011,6 +2031,18 @@ class TestRankAndRender(unittest.TestCase):
         self.assertEqual(md.count("B heard, from"), 1)
         # the words are for this file only: merge.json has the text already
         self.assertNotIn("words", N.asdict(ws[0]) and N.window_json(ws[0]))
+
+    def test_a_word_on_the_border_of_two_speakers_begins_the_later_one(self):
+        # the aligner gives many words no length, and lets others run over the border
+        words = [N.Word("hello", 4.8, 5.0), N.Word("no", 5.0, 5.0), N.Word("way", 5.0, 5.4),
+                 N.Word("sorry", 5.4, 6.6), N.Word("what", 6.0, 6.2)]
+        segs = N.merge(words, [N.Turn("Tom", 0, 4.95), N.Turn("Ana", 4.96, 6.05),
+                               N.Turn("Tom", 6.06, 9)])
+        self.assertEqual([s.text for s in segs], ["hello", "no way sorry", "what"])
+        md = N.render_merged([N.MergeWindow(4.8, 6.6, a="hello no way sorry what", a_at=4.9,
+                                            words=words)], segs, "a", "b")
+        self.assertIn("**Tom** (0:04)\nhello\n\n**Ana** (0:05)\nno way sorry\n\n"
+                      "**Tom** (0:06)\nwhat\n", md)
 
     def test_disagreements_file_ranks_and_shows_phrases_and_both_clocks(self):
         ws = _windows()
@@ -2550,6 +2582,10 @@ class _Run(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("NOTETAKER_NUM_CTX_MAX", None)
         self.tmp = Path(d.name)
         self.out = self.tmp / "out"
         (self.tmp / "memo.m4a").write_bytes(b"")
@@ -2659,7 +2695,7 @@ class TestStepFailure(_Run):
         self.assertFalse((self.out / "transcript_en.md").exists())
         self.assertNotIn("✓", self.said)
         # everything has to be done again, so the command switches nothing off
-        self.assertIn(f"--from-json {self.out.resolve() / 'pipeline.json'}", ended)
+        self.assertIn(f"--from-json {shlex.quote(str(self.out.resolve() / 'pipeline.json'))}", ended)
         for flag in ("--keep-speakers", "--no-notes", "--no-translate"):
             self.assertNotIn(flag, ended)
 
@@ -2783,6 +2819,39 @@ class TestStepFailure(_Run):
         self.assertIsNone(self.go_on(ended, self.llm(translate=translate)))
         self.assertEqual(len(sent), 7)
 
+    def test_a_half_translation_does_not_stay_when_the_rest_was_english(self):
+        words = [N.Word(f"palabra{i}.", i * 0.5, i * 0.5 + 0.4) for i in range(4000)]
+        sent = []
+
+        def translate(user):
+            sent.append(user)
+            if len(sent) == 2:
+                raise self.DOWN
+            return N.ALREADY_ENGLISH
+        ended = self.run_it(llm=self.llm(translate=translate), words=words)
+        self.assertIn("[untranslated]", self.read("transcript_en.md"))
+        self.assertIsNone(self.go_on(ended, self.llm(translate=translate)))
+        self.assertIn("already English", self.said)
+        self.assertFalse((self.out / "transcript_en.md").exists())
+
+    def test_a_look_without_the_judge_keeps_the_finished_verdicts(self):
+        (self.tmp / "other.m4a").write_bytes(b"")
+        sent = []
+
+        def judge(user):
+            sent.append([w["id"] for w in json.loads(user)])
+            if len(sent) == 2:
+                raise self.DOWN
+            return json.dumps([{"id": i, "verdict": "same"} for i in sent[-1]])
+        ended = self.run_it("--second", str(self.tmp / "other.m4a"), "--primary", "first",
+                            llm=self.llm(judge=judge), JUDGE_BATCH=4)
+        self.assertIsNone(self.run_it(
+            "--from-json", str(self.out / "pipeline.json"), "--keep-speakers", "--no-notes",
+            "--no-translate", "--no-judge", "--second", str(self.out / "second.json"),
+            llm=self.llm(), audio=False))
+        self.assertIsNone(self.go_on(ended, self.llm(judge=judge), JUDGE_BATCH=4))
+        self.assertEqual(sent, [[0, 1, 2, 3], [4, 5], [4, 5]])
+
     def test_the_command_does_not_ask_again_for_finished_verdicts(self):
         (self.tmp / "other.m4a").write_bytes(b"")
         sent = []
@@ -2860,7 +2929,7 @@ class TestStepFailure(_Run):
         ended = self.run_it("--second", str(self.tmp / "other.m4a"), "--primary", "first",
                             llm=self.llm(), transcribe_speech=asr)
         self.assertIn("reading the second recording", ended)
-        self.assertIn(f"--second {self.tmp.resolve() / 'other.m4a'}", ended)
+        self.assertIn(f"--second {shlex.quote(str(self.tmp.resolve() / 'other.m4a'))}", ended)
         self.assertEqual(self.read("notes.md"), "## Summary")
         self.assertFalse((self.out / "transcript_merged.md").exists())
 
@@ -2872,7 +2941,7 @@ class TestStepFailure(_Run):
         self.assertIn("Tom", self.read("transcript_merged.md"))
         self.assertIn("Not judged on meaning", self.read("disagreements.md"))
         # the second recording's words are saved: no audio work next time
-        self.assertIn(f"--second {self.out.resolve() / 'second.json'}", ended)
+        self.assertIn(f"--second {shlex.quote(str(self.out.resolve() / 'second.json'))}", ended)
         self.assertIn("--no-notes", ended)
         # and that run still calls the recording by its own name
         self.assertIsNone(self.run_it(
@@ -2886,6 +2955,20 @@ class TestStepFailure(_Run):
         self.assertIn("palabra", self.read("transcript_named.md"))
         self.assertNotIn("label", self.asked)      # one block is not one person
         self.assertIn("one speaker", self.err)
+
+    def test_saved_words_without_speakers_reach_the_model_that_names_one_person(self):
+        self.config(participants=["Tom"])
+        f = self.tmp / "second.json"       # what is saved of a second recording
+        f.write_text(N.Pipeline("b.m4a", [], _talk(60, prefix="palabra")).to_json())
+        seen = []
+
+        def label(user):
+            seen.append(user)
+            return json.dumps({"label_map": {"SPEAKER_00": "Tom"}, "flagged": []})
+        self.assertIsNone(self.run_it("--from-json", str(f), "--no-notes", "--no-translate",
+                                      llm=self.llm(label=label), audio=False))
+        self.assertIn("palabra0", seen[0])
+        self.assertIn("**Tom**", self.read("transcript_named.md"))
 
     def test_a_recording_without_words_says_so(self):
         ended = self.run_it(llm=self.llm(), words=[])
@@ -3145,6 +3228,24 @@ class TestStaleOutputs(_Run):
         self.assertEqual([n for n, old in self.top().items() if old], ["my own list.txt"])
         self.assertTrue(f.exists())
 
+    def test_a_saved_run_that_only_lies_in_this_folder_is_another_meeting(self):
+        self.old_meeting()
+        f = self.out / "meeting-b.json"
+        f.write_text(N.Pipeline("b.m4a", self.TURNS, _talk(60, prefix="palabra")).to_json())
+        self.assertIsNone(self.run_it("--from-json", str(f), "--no-notes",
+                                      llm=self.llm(), audio=False))
+        self.assertEqual([n for n, old in self.top().items() if old], ["my own list.txt"])
+        self.assertTrue(f.exists())
+
+    def test_a_second_run_in_the_same_folder_waits_its_turn(self):
+        self.old_meeting()
+        with N.alone_in(self.out):                 # the first one, still at work
+            ended = self.run_it(llm=self.llm())
+        self.assertIn("another run is writing into", ended)
+        self.assertEqual(self.asked, [])
+        self.assertEqual((self.aside(), self.read("notes.md")), ([], "YESTERDAY"))
+        self.assertIsNone(self.run_it(llm=self.llm()))
+
     def test_new_names_take_the_old_notes_with_them(self):
         self.assertIsNone(self.run_it(llm=self.llm(notes="# old notes")))
         (self.out / "audio.wav").write_text("sound")
@@ -3249,6 +3350,7 @@ sys.stdout.write({answer!r})
                     self.seen = json.loads(seen.read_text())
 
     def test_no_tools_no_settings_no_history(self):
+        self.assertEqual(self._ask({"result": "x", "stop_reason": "end_turn"}), "x")
         self.assertEqual(self._ask({"result": " ## Summary\n"}, text="PRIVATE"), "## Summary")
         argv = self.seen["argv"]
         value = lambda flag: argv[argv.index(flag) + 1]
@@ -3272,6 +3374,7 @@ sys.stdout.write({answer!r})
         for answer, word in (({"result": "API Error: 529", "is_error": True}, "529"),
                              ({"result": "half of", "stop_reason": "max_tokens"}, "max_tokens"),
                              ({"result": "no", "stop_reason": "refusal"}, "refusal"),
+                             ({"result": "half", "stop_reason": "pause_turn"}, "pause_turn"),
                              ({"result": ""}, "empty"),
                              ("Update available! Run claude update", "claude")):
             with self.assertRaises(N.LlmAnswerError) as cm:
