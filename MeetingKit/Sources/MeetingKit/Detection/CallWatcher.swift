@@ -110,11 +110,12 @@ public struct CallWatcher: Sendable {
         switch input {
         case .tick: break
         case .micUsers(let users):
-            // First what was true until this moment: the tick before may be a second old.
-            advance(&out)
+            // First what was true until this moment: the tick before may be a second old. But nothing may begin
+            // yet, since the app that would have been next may be the one that lets go.
+            advance(&out, mayBegin: false)
             take(users)
         case .callEnded(let bundleID):
-            advance(&out)
+            advance(&out, mayBegin: false)
             let id = KnownApps.find(bundleID).id
             if let hold = holds[id], hold.overSince == nil { holds[id]?.overSince = hold.goneSince ?? now }
         case .calendar(let all): events = CalendarRules.meetings(all)
@@ -145,12 +146,12 @@ public struct CallWatcher: Sendable {
     }
 
     /// What time alone decides.
-    private mutating func advance(_ out: inout [Action]) {
+    private mutating func advance(_ out: inout [Action], mayBegin: Bool = true) {
         guard asleepSince == nil else { return }
         forgetHolds()
         if case .recording(let r) = phase { watch(r, &out) }
-        if case .asking(let ask) = phase { watch(ask, &out) }
-        if case .idle = phase { look(&out) }
+        if case .asking(let ask) = phase { watch(ask, mayBegin: mayBegin, &out) }
+        if mayBegin, case .idle = phase { look(&out) }
     }
 
     // MARK: - The microphone
@@ -333,7 +334,8 @@ public struct CallWatcher: Sendable {
         case .recording: return
         case .asking(let ask):
             out.append(.withdraw(ask.question.id))
-            start(ask.app, ask.event, byHand: true, &out)
+            // When its call has just ended, this recording is about something else.
+            start(ask.app.flatMap { holds[$0]?.isOn == true ? $0 : nil }, ask.event, byHand: true, &out)
         case .idle:
             // A call app before a browser, which may hold the microphone for something else; then the latest.
             let id = holds.filter { $0.value.isOn && $0.value.isCall }.min {
@@ -346,7 +348,7 @@ public struct CallWatcher: Sendable {
 
     // MARK: - A question is open
 
-    private mutating func watch(_ old: Ask, _ out: inout [Action]) {
+    private mutating func watch(_ old: Ask, mayBegin: Bool, _ out: inout [Action]) {
         var ask = old
         if let event = ask.event {
             ask.event = current(event)
@@ -355,7 +357,7 @@ public struct CallWatcher: Sendable {
         }
         if let id = ask.app, holds[id]?.overSince != nil || holds[id].map({ rule($0.app) == .never }) ?? true { ask.app = nil }
 
-        if let (id, event) = alwaysCall() {
+        if mayBegin, let (id, event) = alwaysCall() {
             out.append(.withdraw(ask.question.id))
             if let mine = ask.event { forget(mine) }
             return start(id, event, byHand: false, &out)

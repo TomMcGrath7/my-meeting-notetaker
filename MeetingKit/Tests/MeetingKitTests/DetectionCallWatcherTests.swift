@@ -108,6 +108,8 @@ import Testing
         play("0s whatsapp on\n20s expect ask WhatsApp")
         // A voice message.
         play("0s whatsapp on\n18s whatsapp off\n60s wait")
+        // One that ends in the second in which we would have asked.
+        play("0s wait\n0.6s whatsapp on\n20.7s whatsapp off\n60s wait")
     }
 
     @Test func dictationIsNeverAskedAbout() {
