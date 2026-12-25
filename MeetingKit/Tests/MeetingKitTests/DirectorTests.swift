@@ -299,6 +299,10 @@ import Glibc
         await s.director.startRecording()
         let id = try await s.recording()
         try await s.play(0..<2)
+        // macOS answers after all. Nothing comes of it.
+        let late = s.sources.all[0], stops = late.stops
+        never.advance(10)
+        try await eventually("the late sound is stopped") { late.stops > stops }
         await s.director.quit()
         #expect(try s.store.ids() == [id] && s.store.load(id).state == .recorded)
     }

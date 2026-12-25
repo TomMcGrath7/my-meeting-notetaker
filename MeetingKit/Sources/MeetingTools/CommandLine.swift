@@ -12,7 +12,7 @@ public struct Console: Sendable {
     public var err: @Sendable (String) -> Void
     /// Whether `out` is a terminal, so that matches may be shown in bold.
     public var isTerminal: Bool
-    /// Like `out`, but false when it could not be written, and the program goes on.
+    /// Like `out`, but false when it could not be written or nobody takes it, and the program goes on.
     var tryOut: @Sendable (String) -> Bool
     public init(out: @escaping @Sendable (String) -> Void, err: @escaping @Sendable (String) -> Void, isTerminal: Bool = false) {
         self.out = out
@@ -29,15 +29,26 @@ public struct Console: Sendable {
                 _ = put("meetings: the output could not be written: \(String(cString: strerror(errno))).\n", 2)
                 exit(1)
             }
-        }, err: { _ = put($0, 2) }, isTerminal: isatty(1) == 1)
-        console.tryOut = { put($0, 1) }
+        }, err: { _ = put($0, 2, patience: 5000) }, isTerminal: isatty(1) == 1)
+        console.tryOut = { put($0, 1, patience: 5000) }
         return console
     }
 
-    private static func put(_ text: String, _ file: Int32) -> Bool {
+    /// With `patience`, in milliseconds, it gives up on a reader who has stopped reading (`| less`, and nobody turns
+    /// the page). Without, it waits.
+    static func put(_ text: String, _ file: Int32, patience: Int32? = nil) -> Bool {
         var rest = Array(text.utf8)[...]
         while !rest.isEmpty {
-            let n = rest.withUnsafeBytes { write(file, $0.baseAddress, $0.count) }
+            var piece = rest
+            if let patience {
+                var p = pollfd(fd: file, events: Int16(POLLOUT), revents: 0)
+                let ready = poll(&p, 1, patience)
+                if ready == 0 { return false }
+                if ready < 0, errno == EINTR { continue }
+                // A pipe that is ready takes this much at once, on every system.
+                piece = rest.prefix(512)
+            }
+            let n = piece.withUnsafeBytes { write(file, $0.baseAddress, $0.count) }
             if n >= 0 { rest = rest.dropFirst(n); continue }
             if errno == EAGAIN {
                 // The other end made the pipe non-blocking and is slow.
