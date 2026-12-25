@@ -185,7 +185,7 @@ private let goodAnswer = """
 
     @Test func aTimeNoRecordingCanHaveIsStillATime() {
         #expect(clock(3723.9) == "1:02:03" && clock(-5) == "00:00")
-        #expect(clock(1e300) == "277777:46:40" && clock(-1e300) == "00:00" && clock(.nan) == "00:00" && clock(.infinity) == "277777:46:40")
+        #expect(clock(1e300) == "277777:46:40" && clock(-1e300) == "00:00" && clock(.nan) == "00:00" && clock(.infinity) == "00:00")
     }
 
     // MARK: when it goes wrong

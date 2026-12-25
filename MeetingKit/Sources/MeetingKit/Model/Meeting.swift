@@ -79,3 +79,19 @@ public struct Meeting: Codable, Equatable, Sendable {
         self.summaryOf = summaryOf
     }
 }
+
+extension Meeting {
+    /// Lists that are empty may be left out by whoever wrote the file.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(format: try c.decode(Int.self, forKey: .format), id: try c.decode(MeetingID.self, forKey: .id),
+                  title: try c.decode(String.self, forKey: .title), start: try c.decode(Date.self, forKey: .start),
+                  end: try c.decodeIfPresent(Date.self, forKey: .end), state: try c.decode(MeetingState.self, forKey: .state),
+                  app: try c.decodeIfPresent(String.self, forKey: .app),
+                  calendarEventID: try c.decodeIfPresent(String.self, forKey: .calendarEventID),
+                  people: try c.decodeIfPresent([Person].self, forKey: .people) ?? [],
+                  madeBy: try c.decodeIfPresent([String: String].self, forKey: .madeBy) ?? [:],
+                  problems: try c.decodeIfPresent([String].self, forKey: .problems) ?? [],
+                  summaryOf: try c.decodeIfPresent(String.self, forKey: .summaryOf))
+    }
+}
