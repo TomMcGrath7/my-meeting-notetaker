@@ -104,7 +104,9 @@ struct MCPServer {
         guard let id else { return [] }
         do {
             guard m["jsonrpc"] == "2.0" else { throw Failure.badRequest("The message must say \"jsonrpc\": \"2.0\".") }
-            let params = m["params"] ?? [:]
+            var params = m["params"] ?? [:]
+            // Some clients write out what they leave empty.
+            if params == .null { params = [:] }
             guard case .object = params else { throw Failure.badParams("params must be an object.") }
             return try await reply(id, method, params)
         } catch let failure as Failure {

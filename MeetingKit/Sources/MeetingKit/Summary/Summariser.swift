@@ -76,10 +76,13 @@ public struct Summariser: Sendable {
             do {
                 return try await Attempt(model: model, room: room, meeting: meeting, lines: lines, notes: notes,
                                          language: wanted ?? "the language most of the transcript is in", progress: progress).run()
-            } catch let problem as PromptTooLong {
+            } catch {
                 // The estimate was too low for this text, or the server gave less than it promised.
-                room /= 2
-                if room < 2048 { throw problem }
+                let whole = error as? RefusedWhole
+                guard let problem = whole?.problem ?? (error as? PromptTooLong) else { throw error }
+                guard room > 2048 else { throw problem }
+                // With more room than the refused text has tokens, the same text would go out once more.
+                room = max(2048, min(room / 2, whole?.tokens ?? room))
                 progress("The text did not fit. Trying again in smaller parts.")
             }
         }
@@ -89,6 +92,12 @@ public struct Summariser: Sendable {
         if let language { return MeetingLanguage.named(language) ?? .en }
         return MeetingLanguage.detect(lines.map(\.text)) ?? .en
     }
+}
+
+/// A meeting that was sent in one piece and did not fit.
+private struct RefusedWhole: Error {
+    let problem: PromptTooLong
+    let tokens: Int
 }
 
 /// One go at a summary, with a given number of tokens for each call.
@@ -104,6 +113,8 @@ private struct Attempt {
     private var answer: Int { min(2000, room / 8) }
 
     func run() async throws -> Summary {
+        // Not even the rules fit into less, and there would be nothing to cut the owner's notes to.
+        guard room >= 1000 else { throw SummaryError.windowTooSmall(model.name, room) }
         var notices: [String] = []
         // The owner's notes go in front of every part, so they may take a quarter of the room and no more.
         var ownNotes = notes
@@ -125,9 +136,15 @@ private struct Attempt {
         let pieces = SummaryPrompt.pieces(lines, largest: budget / 3)
         func text(_ part: Range<Int>) -> String { pieces[part].map { $0.text + "\n" }.joined() }
         var summary: Summary
-        if pieces.reduce(0, { $0 + $1.tokens }) <= budget {
+        let tokens = pieces.reduce(0) { $0 + $1.tokens }
+        if tokens <= budget {
             progress("Writing the summary.")
-            summary = reader(Set(spoken.map(\.id))).read(try await ask(prompt.whole(text(pieces.indices))))
+            // Not all lines: one without a word was not shown to the model.
+            do {
+                summary = try await ask(prompt.whole(text(pieces.indices)), reader(Set(pieces.compactMap(\.line))))
+            } catch let problem as PromptTooLong {
+                throw RefusedWhole(problem: problem, tokens: tokens)
+            }
         } else {
             let parts = SummaryPrompt.parts(pieces, budget: budget)
             var found: [Notes] = []
@@ -135,7 +152,7 @@ private struct Attempt {
                 progress("Reading part \(i + 1) of \(parts.count).")
                 let (from, to) = (pieces[part.lowerBound].start, pieces[part].map(\.end).max() ?? 0)
                 // A model that points outside of the part it was given has made the number up.
-                let read = reader(Set(pieces[part].compactMap(\.line))).read(try await ask(prompt.part(text(part), i + 1, of: parts.count)))
+                let read = try await ask(prompt.part(text(part), i + 1, of: parts.count), reader(Set(pieces[part].compactMap(\.line))))
                 found.append(Notes(title: "NOTES ON PART \(i + 1) (\(clock(from)) to \(clock(to)))", summary: read))
             }
             progress("Writing the summary from the notes on \(parts.count) parts.")
@@ -187,11 +204,12 @@ private struct Attempt {
     /// first, until the rest fits.
     private func merge(_ parts: [Notes], _ prompt: SummaryPrompt, _ budget: Int, _ reader: (Set<Int>) -> SummaryReply) async throws -> Summary {
         func join(_ notes: [Notes]) async throws -> Summary {
-            var out = reader(notes.reduce(into: Set()) { $0.formUnion($1.ids) }).read(try await ask(prompt.merge(notes.map(\.text).joined())))
+            var out = try await ask(prompt.merge(notes.map(\.text).joined()), reader(notes.reduce(into: Set()) { $0.formUnion($1.ids) }))
             // Counted over all steps: a doubtful part makes a doubtful whole.
             for one in notes {
                 out.removedPointers += one.summary.removedPointers
                 out.removedNames += one.summary.removedNames.filter { !out.removedNames.contains($0) }
+                out.doubts += one.summary.doubts.filter { !out.doubts.contains($0) }
             }
             return out
         }
@@ -226,7 +244,7 @@ private struct Attempt {
         return out
     }
 
-    private func ask(_ user: String) async throws -> String {
+    private func ask(_ user: String, _ reader: SummaryReply) async throws -> Summary {
         try Task.checkCancellation()
         var reply = try await model.complete(system: SummaryPrompt.system, user: user, maxTokens: answer)
         if reply.cutOff {
@@ -236,7 +254,9 @@ private struct Attempt {
         }
         let text = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { throw SummaryError.empty(model.name) }
-        return text
+        var out = reader.read(text)
+        if let doubt = reply.doubt { out.doubts = [doubt] }
+        return out
     }
 }
 

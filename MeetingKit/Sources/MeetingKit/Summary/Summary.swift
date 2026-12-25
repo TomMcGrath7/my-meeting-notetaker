@@ -32,6 +32,8 @@ public struct Summary: Equatable, Sendable {
     public var removedNames: [String] = []
     /// What looks like a name in the text and was never said. It stays where it is, and the reader is told.
     public var unheardNames: [String] = []
+    /// Why it is not certain that the model read all of the meeting: see `ModelReply.doubt`.
+    public var doubts: [String] = []
     /// What the reader must know about how this was made, in plain sentences.
     public var notices: [String] = []
     /// The whole transcript, when it was too short to summarise.
@@ -117,7 +119,7 @@ public struct Summary: Equatable, Sendable {
     }
 
     private var ownNotices: [String] {
-        var out: [String] = []
+        var out = doubts
         if plain != nil { out.append("The model did not keep to the form it was asked for. This is what it wrote, unsorted.") }
         if removedPointers > 0 {
             out.append("The model pointed to transcript lines that do not exist (\(removedPointers) time\(removedPointers == 1 ? "" : "s")). Those pointers were removed.")

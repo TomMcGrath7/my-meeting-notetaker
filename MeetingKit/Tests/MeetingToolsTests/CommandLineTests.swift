@@ -64,6 +64,9 @@ import MeetingKit
             #expect(said.code == 1 && said.err.contains("No meeting fits"), "\(name): \(said.err)")
         }
         #expect(await Bench().run("show", "last").err.contains("There are no meetings yet"))
+        // For the disk this is a slash with an accent behind it, so a name in another folder.
+        let odd = "2026-12-23 14.00 a/\u{301}b"
+        #expect(throws: StoreError.badID(odd)) { try b.store.files(MeetingID(odd)) }
     }
 
     // MARK: reading
@@ -171,7 +174,7 @@ import MeetingKit
 
     @Test(arguments: [
         (["list", "--limt", "3"], "no option --limt"), (["list", "--limit", "0"], "--limit must be"), (["list", "--limit"], "--limit needs a value"),
-        (["list", "--from", "2026-02-31"], "is not a date"), (["list", "--from", "soon"], "is not a date"), (["list", "extra"], "one word too many"),
+        (["list", "--from", "2026-02-31"], "is not a date"), (["list", "--from", "soon"], "is not a date"), (["list", "extra"], "one word too many"), (["doctor", "typo"], "one word too many"),
         (["show"], "Which meeting?"), (["show", "office", "move"], "one word too many"), (["transcript", "office", "--lines", "3-1"], "--lines must"),
         (["transcript", "office", "--from", "noon"], "is not a time"), (["search"], "What should be searched for?"), (["fly"], "no command \"fly\""),
         (["path", "office", "secrets"], "is not one of"), (["summarise", "office"], "--model"), (["-x"], "no option -x"), (["help", "fly"], "no command \"fly\""),

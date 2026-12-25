@@ -233,6 +233,19 @@ private let goodAnswer = """
         #expect(try t.store.text(at: t.store.files(m.id).summary) == nil)
     }
 
+    /// This server has a window of 4096, whatever is asked for, and does not say when it drops text.
+    @Test func aMeetingThatWasPerhapsNotReadWholeSaysSoAtTheTop() async throws {
+        let fake = FakeOllama.server { r, _ in FakeOllama.stream(.init(text: goodAnswer, read: min(4096, (FakeOllama.prompt(r).count / 4) | 1)), to: r) }
+        let model = try await OllamaModel.open("small:4b", on: OllamaServer(fake.address))
+        let long = try await Summariser(model: model).summarise(facts(), longTalk).markdown(facts(), longTalk, .en)
+        // Every part has the same doubt. It is said once, before the first heading.
+        let top = long.components(separatedBy: "\n## ")[0].components(separatedBy: "\n").filter { $0.hasPrefix("> Note: ") }
+        #expect(top.filter { $0.contains("counted only 4096 tokens") }.count == 1, "\(top)")
+        #expect(try await Summariser(model: model).summarise(facts(), talk).doubts.isEmpty)
+        let unsure = ScriptedModel { _, _ in ModelReply(text: goodAnswer, doubt: "Perhaps not all of it.") }
+        #expect(try await Summariser(model: unsure).summarise(facts(), talk).markdown(facts(), talk, .en).hasPrefix("# New office\n\n> Note: Perhaps not all of it.\n\nThe team"))
+    }
+
     // MARK: long meetings
 
     /// 1,200 lines of 12 words. Every hundredth line holds a promise.
@@ -360,11 +373,40 @@ private let goodAnswer = """
         #expect(await sentence { try await Summariser(model: tiny).summarise(self.facts(), talk) }.contains("too small for this meeting"))
     }
 
+    /// The server gives less than it promised, and the whole meeting would fit into half of the promise too.
+    @Test func aPromptThatWasRefusedIsNotSentASecondTime() async throws {
+        let model = ScriptedModel { call, n in
+            if estimatedTokens(call.user) > 3000 { throw PromptTooLong("too long") }
+            return Self.honest(call, n)
+        }
+        let summary = try await Summariser(model: model).summarise(facts(), Array(longTalk.prefix(200)))
+        let first = model.calls[0].user
+        #expect(first.contains("[200]") && model.calls.filter { $0.user == first }.count == 1)
+        #expect(summary.actions.count == 2)
+        // And the smallest parts are tried before it gives up.
+        let never = ScriptedModel { _, _ in throw PromptTooLong("too long") }
+        #expect(await sentence { try await Summariser(model: never).summarise(self.facts(), Array(self.longTalk.prefix(200))) } == "too long")
+        #expect(never.calls.count < 10 && never.calls.last.map { estimatedTokens($0.user) < 1200 } == true)
+    }
+
     @Test func endlessNotesOfTheOwnerDoNotCrowdOutTheMeeting() async throws {
         let model = ScriptedModel(contextTokens: 8192) { _, _ in ModelReply(text: goodAnswer) }
         let summary = try await Summariser(model: model).summarise(facts(), talk, notes: String(repeating: "remember this. ", count: 5000))
         #expect(summary.notices.first?.contains("Your notes are too long") == true)
         #expect(model.calls[0].user.contains("[5] 00:30 Bob"))
+    }
+
+    /// An invoice pasted into the notes: every digit is a token.
+    @Test func aTextFullOfNumbersIsCutToItsSizeToo() async throws {
+        let numbers = String(repeating: "4711 ", count: 1500)
+        let pieces = SummaryPrompt.cut(numbers, tokens: 500)
+        #expect(pieces.allSatisfy { estimatedTokens($0) <= 500 })
+        #expect(pieces.joined(separator: " ") == numbers.trimmingCharacters(in: .whitespaces))
+        let model = ScriptedModel(contextTokens: 8192) { _, _ in ModelReply(text: goodAnswer) }
+        #expect(try await Summariser(model: model).summarise(facts(), talk, notes: numbers).decisions.count == 1)
+        // A window that thinking has used up: no room for notes of any length.
+        let none = ScriptedModel(contextTokens: 0) { _, _ in ModelReply(text: goodAnswer) }
+        #expect(await sentence { try await Summariser(model: none).summarise(self.facts(), talk, notes: numbers) }.contains("too small for this meeting: 0 tokens"))
     }
 
     // MARK: sloppy models
@@ -428,6 +470,13 @@ private let goodAnswer = """
         let text = s.markdown(facts(), talk, .en)
         #expect(text.contains("lines that do not exist (4 times)") && text.contains("nor on the guest list: Charlotte"))
         #expect(text.contains("> Note: 1 item marked [?] names no line") && text.contains("- Rent nothing [?]\n"))
+    }
+
+    @Test func aLineTheModelWasNotShownIsNoSource() async throws {
+        var lines = talk
+        lines[3].text = " "
+        let summary = try await Summariser(model: ScriptedModel { _, _ in ModelReply(text: goodAnswer) }).summarise(facts(), lines)
+        #expect(summary.actions.map(\.lines) == [[]] && summary.removedPointers == 1)
     }
 
     /// Small models put in all kinds of things for "nothing". One of these once ended the whole program.

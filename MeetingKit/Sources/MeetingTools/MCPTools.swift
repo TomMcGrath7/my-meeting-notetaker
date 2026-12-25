@@ -130,11 +130,11 @@ struct MCPTools: Sendable {
     private func meeting(_ given: Given) throws -> Result {
         struct Out: Encodable { var meeting: Library.Info; var transcriptLines: Int; var speakers: [String]; var notes: String? }
         let m = try library.meeting(given.texts["id"] ?? "")
-        var info = try library.info(m), lines: [TranscriptLine] = []
+        var info = try library.info(m), lines: [TranscriptLine] = [], notes: String?
         if let doubt = library.store.summaryDoubt(m) { info.problems.append(doubt) }
-        // The facts are worth having, also when the transcript is damaged.
+        // The facts are worth having, also when the transcript is damaged or the notes cannot be opened.
         do { lines = try library.store.transcript(m.id) } catch { info.problems.append(SafeText.sentence(error)) }
-        var notes = try library.store.text(at: library.store.files(m.id).notes)
+        do { notes = try library.store.text(at: library.store.files(m.id).notes) } catch { info.problems.append(SafeText.sentence(error)) }
         if let long = notes, long.count > 20_000 { notes = long.prefix(20_000) + "\n[The notes go on. The rest is in \(info.folder)/notes.md]" }
         var speakers: [String] = []
         for line in lines where !speakers.contains(line.speaker) { speakers.append(line.speaker) }
@@ -170,7 +170,8 @@ struct MCPTools: Sendable {
             }
             lines = lines[i...]
         }
-        if let from = try given.texts["fromTime"].map(Clockwork.seconds) { lines = lines.drop { $0.end < from } }
+        // Every line by itself: they are in order of their start, and a long one hides short ones that ended before.
+        if let from = try given.texts["fromTime"].map(Clockwork.seconds) { lines = lines.filter { $0.end >= from }[...] }
         if let to = try given.texts["toTime"].map(Clockwork.seconds) { lines = lines.prefix { $0.start <= to } }
         var page: [TranscriptLine] = [], size = 0
         for line in lines.prefix(given.numbers["limit"] ?? 200) {
