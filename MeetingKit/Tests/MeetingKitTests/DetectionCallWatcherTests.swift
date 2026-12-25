@@ -338,6 +338,7 @@ import Testing
         5s expect start Zoom
         5m zoom off
         5m3s facetime on
+        5m5s expect update FaceTime
         9m facetime off
         9m5s expect stop callEnded 9m
         """)
@@ -832,6 +833,261 @@ import Testing
         """)
     }
 
+    // MARK: no meeting is lost without a word
+
+    static let teams = "https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0"
+    /// 14:00 to 14:30 and 14:30 to 15:00, in the same browser.
+    let first = CalendarRulesTests.event("First", link: "https://meet.google.com/abc-defg-hij")
+    let second = CalendarRulesTests.event("Second", at: 30, link: "https://meet.google.com/xyz-defg-hij")
+    /// 14:30 to 15:00 on Teams.
+    let budget = CalendarRulesTests.event("Budget", at: 30, link: teams)
+
+    @Test(arguments: [CallWatcher.Rule.ask, .always]) func theEndOfOneCallIsNoNoToTheNextInAnotherApp(rule: CallWatcher.Rule) {
+        play([first, Calendar.event("Second", at: 30, link: Self.zoom)], rules: ["us.zoom.xos": rule], """
+        1m calendar First Second
+        1m expect ask First
+        1m chrome on
+        1m20s yes
+        1m20s expect start Google Meet / First
+        29m50s zoom on
+        29m55s chrome off
+        30m expect ask to stop: microphoneFree 30s
+        30m2s it is over
+        30m2s expect stop owner 29m55s
+        30m2s expect \(rule == .ask ? "ask" : "start") Zoom / Second
+        """)
+    }
+
+    @Test func pressingStopIsNoNoToTheNextCallInAnotherApp() {
+        play([standup, budget], """
+        1m calendar Standup Budget
+        1m expect ask Standup
+        1m zoom on
+        2m yes
+        2m expect start Zoom / Standup
+        29m55s teams on
+        30m press stop
+        30m expect stop owner 30m
+        30m expect ask Microsoft Teams / Budget
+        """)
+    }
+
+    @Test func theNextCallMayBeJoinedEarly() {
+        play([standup, budget], """
+        1m calendar Standup Budget
+        1m expect ask Standup
+        1m zoom on
+        2m yes
+        2m expect start Zoom / Standup
+        27m teams on
+        27m5s zoom off
+        27m10s expect stop nextCall 27m5s
+        27m10s expect ask Microsoft Teams / Budget
+        """)
+        // Also after a call the calendar knows nothing of.
+        play([budget], """
+        1m calendar Budget
+        1m zoom on
+        1m3s expect ask Zoom
+        1m5s yes
+        1m5s expect start Zoom
+        27m teams on
+        27m5s zoom off
+        27m10s expect stop nextCall 27m5s
+        27m10s expect ask Microsoft Teams / Budget
+        """)
+    }
+
+    @Test func aPageThatTriesTheMicrophoneDoesNotTakeTheQuestionWithIt() {
+        let talk = Calendar.event("Talk", guests: 2)
+        play([talk], """
+        -10m calendar Talk
+        -61s chrome on
+        -1m expect ask Talk
+        -59.5s chrome off
+        4m expect withdraw
+        """)
+        // It held the microphone long enough to be asked about: then the meeting is still ahead when it lets go.
+        play([talk], """
+        -10m calendar Talk
+        -80s chrome on
+        -65s expect ask Google Chrome / Talk
+        -50s chrome off
+        3m55s expect withdraw
+        """)
+        // The app only seemed to be in the call still when the Mac woke up.
+        play([standup], """
+        0s calendar Standup
+        0s expect ask Standup
+        0s zoom on
+        3s yes
+        3s expect start Zoom / Standup
+        10m sleep
+        10m expect stop sleep 10m
+        20m wake
+        20m expect ask Standup
+        20m0.2s zoom off
+        25m expect withdraw
+        """)
+    }
+
+    @Test func aNoLongBeforeTheMeetingIsNotOneToTheMeeting() {
+        let sync = Calendar.event("Sync", link: Self.teams)
+        play([sync], """
+        -15m calendar Sync
+        -10m chrome on
+        -9m45s expect ask Microsoft Teams / Sync
+        -9m40s not now
+        -2m30s chrome off
+        -1m expect ask Sync
+        """)
+        // The page still listens when the meeting begins in the app.
+        play([sync], """
+        -15m calendar Sync
+        -10m chrome on
+        -9m45s expect ask Microsoft Teams / Sync
+        -9m40s not now
+        0s teams on
+        3s expect ask Microsoft Teams / Sync
+        """)
+        // A recording stopped long before the start, while the call goes on.
+        play([standup], """
+        -15m calendar Standup
+        -10m zoom on
+        -9m57s expect ask Zoom / Standup
+        -9m50s yes
+        -9m50s expect start Zoom / Standup
+        -8m press stop
+        -8m expect stop owner -8m
+        -1m expect ask Standup
+        """)
+    }
+
+    @Test func aNoJustBeforeTheMeetingHoldsWhenThePageIsMuted() {
+        play([first], """
+        -10m calendar First
+        -2m chrome on
+        -1m45s expect ask Google Meet / First
+        -1m40s not now
+        -1m30s chrome off
+        -1m20s chrome on
+        5m wait
+        """)
+        play([standup], """
+        -10m calendar Standup
+        -3m zoom on
+        -2m57s expect ask Zoom / Standup
+        -2m50s not now
+        -2m40s zoom off
+        -2m30s zoom on
+        5m wait
+        """)
+    }
+
+    @Test func theQuestionAboutTheNextCallComesBeforeTheOneAboutSilence() {
+        play([first, second], """
+        1m calendar First Second
+        1m expect ask First
+        1m chrome on
+        1m20s yes
+        1m20s expect start Google Meet / First
+        18m chrome off
+        18m5s expect ask to stop: microphoneFree 30s
+        18m10s go on
+        28m quiet 10m 10m
+        28m expect ask to stop: silence
+        29m50s chrome on
+        29m50s expect withdraw stop
+        29m50s expect ask to stop: nextCall
+        30m it is over
+        30m expect stop nextCall 30m
+        30m expect ask Google Meet / Second
+        """)
+    }
+
+    @Test func pressingStopIsNoAnswerToTheQuestionAboutTheNextCall() {
+        let begin = """
+        1m calendar First Second
+        1m expect ask First
+        1m chrome on
+        1m20s yes
+        1m20s expect start Google Meet / First
+        33m chrome off
+        33m5s expect ask to stop: microphoneFree 30s
+        33m10s chrome on
+        33m10s expect withdraw stop
+        33m10s expect ask to stop: nextCall
+
+        """
+        play([first, second], begin + """
+        44m press stop
+        44m expect withdraw stop
+        44m expect stop owner 44m
+        44m expect ask Google Meet / Second
+        """)
+        // He said that it is the same call, and then ended it. The calendar has not asked about the other one yet.
+        play([first, second], begin + """
+        34m go on
+        36m press stop
+        36m expect stop owner 36m
+        36m expect ask Second
+        """)
+    }
+
+    @Test func aWordThatComesLateDoesNotMoveTheClock() {
+        play("""
+        0s zoom on
+        3s expect ask Zoom
+        5s yes
+        5s expect start Zoom
+        5m zoom off
+        5m1s clock -5s
+        5m1.2s quiet 0s 0s       # said five seconds ago
+        5m1.2s clock 5s
+        5m2s zoom on             # away for two seconds, not for seven
+        10m wait
+        """)
+    }
+
+    @Test func aQuestionDoesNotRunOutWhileTheMacSleeps() {
+        play([standup], """
+        -10m calendar Standup
+        -1m expect ask Standup
+        0s zoom on
+        10s doze
+        15m stir                 # nobody has said yet that it slept
+        15m0.5s wake
+        15m0.5s expect withdraw
+        15m0.5s expect ask Standup
+        """)
+    }
+
+    @Test func aQuestionPushedAsideByARecordingComesBack() {
+        play(rules: ["us.zoom.xos": .always], """
+        0s other on
+        15s expect ask org.example.Other
+        16s zoom on
+        19s expect withdraw
+        19s expect start Zoom
+        5m zoom off
+        5m5s expect stop callEnded 5m
+        5m5s expect ask org.example.Other
+        """)
+    }
+
+    @Test func anAppThatTriesTheMicrophoneDoesNotMoveTheEnd() {
+        play("""
+        0s zoom on
+        3s expect ask Zoom
+        5s yes
+        5s expect start Zoom
+        5m zoom off
+        5m3s facetime on
+        5m4s facetime off
+        5m5s expect stop callEnded 5m
+        """)
+    }
+
     // MARK: awkward cases
 
     @Test func twoCallsAtOnceAreOneRecording() {
@@ -844,7 +1100,7 @@ import Testing
         2m teams off
         3m facetime on
         5m zoom off
-        5m5s wait
+        5m5s expect update FaceTime
         6m facetime off
         6m5s expect stop callEnded 6m
         """)

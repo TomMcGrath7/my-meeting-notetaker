@@ -30,6 +30,8 @@ public struct CallWatcher: Sendable {
         /// It may have begun before `since`: it was there when we first looked.
         var isOlder: Bool
         var standing = Standing.open
+        /// The owner told us that it is in a call, so there is nothing to wait for.
+        var isSure = false
 
         var isOn: Bool { goneSince == nil && overSince == nil }
         /// Apps that make calls, not ones that merely listen.
@@ -74,13 +76,16 @@ public struct CallWatcher: Sendable {
     private struct Asked {
         var event: CalendarEvent
         var outcome: Outcome
+        /// Whose call the no was about, when it came before its time; nil when it was about the event itself.
+        var app: String?
         /// How far a no reaches: a call that begins later is another one, even with the same link.
         var until = Date.distantPast
     }
 
     /// What became of the question about an event. `unanswered`: nobody was there to answer, so the call may
-    /// be asked about once more when it really begins.
-    private enum Outcome { case unanswered, refused, recorded }
+    /// be asked about once more when it really begins. `refusedEarly`: a no from before it was time to ask holds
+    /// for the call in that app, and the calendar still asks.
+    private enum Outcome { case unanswered, refused, refusedEarly, recorded }
 
     private var phase = Phase.idle
     private var holds: [String: Hold] = [:]
@@ -119,8 +124,11 @@ public struct CallWatcher: Sendable {
     public mutating func handle(_ input: Input, at time: Date) -> [Action] {
         var out: [Action] = []
         let previous = (wall: wall, now: now)
-        wall = time
-        if time.addingTimeInterval(shift) < now { shift = now.timeIntervalSince(time) }
+        // The ticks are our clock: one that lies behind says that it was set back. Anything else that lies behind is
+        // only late, and counts from the last time we know.
+        let isBehind = time.addingTimeInterval(shift) < now
+        if isBehind, input == .tick { shift = now.timeIntervalSince(time) }
+        if !isBehind || input == .tick { wall = time }
         now = max(now, time.addingTimeInterval(shift))
         if previous.now != .distantPast, wait(previous.now) >= 10 { gap = (previous.wall, previous.now, now) }
 
@@ -153,7 +161,7 @@ public struct CallWatcher: Sendable {
         case .didWake:
             // Nobody told us that it went to sleep: then it was when we heard nothing. A tick may have come before
             // this word. Without such a gap it did not sleep at all, or we were told twice.
-            if asleepSince == nil, let gap, wait(gap.to) < 10 {
+            if asleepSince == nil, mayHaveSlept, let gap {
                 if let begun = phaseSince, begun > gap.from { asleepSince = gap.wall } else { fallAsleep(at: gap.wall, &out) }
             }
             if asleepSince != nil { wakeUp() }
@@ -191,7 +199,11 @@ public struct CallWatcher: Sendable {
             var hold = holds[id] ?? Hold(app: use.app, since: now, isOlder: !hasSeenMicrophone)
             if let gone = hold.goneSince {
                 // Back again. After a real break it may be another call.
-                if hold.overSince != nil || wait(gone) >= settings.letGo { hold.since = now; hold.isOlder = false }
+                if hold.overSince != nil || wait(gone) >= settings.letGo {
+                    hold.since = now
+                    hold.isOlder = false
+                    hold.isSure = false
+                }
                 hold.goneSince = nil
                 hold.overSince = nil
             }
@@ -222,12 +234,19 @@ public struct CallWatcher: Sendable {
 
     private func isRipe(_ hold: Hold) -> Bool {
         guard hold.isOn else { return false }
+        if hold.isSure { return true }
         switch hold.app.kind {
         case .call: return wait(hold.since) >= settings.holdCallApp
         case .messenger:
             return wait(hold.since) >= settings.holdMessenger || hold.playingSince.map { wait($0) >= settings.holdCallApp } == true
         case .browser, .unknown, .never: return wait(hold.since) >= settings.holdOther
         }
+    }
+
+    /// The app is in another call than the one that was recorded: that gets a question of its own, at once.
+    private mutating func reopen(_ id: String) {
+        holds[id]?.standing = .open
+        holds[id]?.isSure = true
     }
 
     private func rule(_ app: KnownApp) -> Rule {
@@ -256,31 +275,34 @@ public struct CallWatcher: Sendable {
         return now.flatMap { $0.start < event.start.addingTimeInterval(60) ? $0 : nil }
     }
 
-    /// What became of the question about this event; nil when it was not asked, or was moved to a later time since.
-    private func outcome(_ event: CalendarEvent) -> Outcome? { place(event).map { asked[$0].outcome } }
-
+    /// Where it stands in `asked`; nil when it was not asked about, or was moved to a later time since.
     private func place(_ event: CalendarEvent) -> Int? {
         asked.lastIndex {
             ($0.event.id == event.id && event.start < $0.event.start.addingTimeInterval(60)) || CalendarRules.isSame($0.event, event)
         }
     }
 
-    private mutating func remember(_ event: CalendarEvent, _ outcome: Outcome, until: Date = .distantPast) {
+    private mutating func remember(_ event: CalendarEvent, _ outcome: Outcome, by app: String? = nil, until: Date = .distantPast) {
         asked.removeAll { $0.event.end < wall.addingTimeInterval(-86_400) }
         forget(event)
-        asked.append(Asked(event: event, outcome: outcome, until: until))
+        asked.append(Asked(event: event, outcome: outcome, app: app, until: until))
     }
 
     /// The owner wants no notes of this event. Said before it is time to ask, that was about something else: a
-    /// recording to try it out, a page that listened, a look into an empty room. Then the calendar still asks.
-    private mutating func refuse(_ event: CalendarEvent, isOver: Bool = false) {
-        if isEarly(event) { return forget(event) }
+    /// recording to try it out, a page that listened, a look into an empty room. Then the calendar still asks, and
+    /// only the call in `app` is not asked about again.
+    private mutating func refuse(_ event: CalendarEvent, by app: String? = nil, isOver: Bool = false) {
+        if isEarly(event) {
+            guard let app else { return forget(event) }
+            return remember(event, .refusedEarly, by: app, until: wall.addingTimeInterval(Self.rejoin))
+        }
         remember(event, .refused, until: isOver ? wall : max(wall, event.start.addingTimeInterval(EventMatcher.late)))
     }
 
     /// Whether the no to this event is also one to the call in this app.
     private func isRefused(_ event: CalendarEvent, by id: String) -> Bool {
-        guard let i = place(event), asked[i].outcome == .refused, let hold = holds[id] else { return false }
+        guard let i = place(event), let hold = holds[id], asked[i].app == nil || asked[i].app == id,
+              asked[i].outcome == .refused || asked[i].outcome == .refusedEarly else { return false }
         return onWall(hold.since) <= asked[i].until
     }
 
@@ -318,16 +340,20 @@ public struct CallWatcher: Sendable {
             if let event, isRefused(event, by: id) { holds[id]?.standing = .refused; continue }
             return ask(id, event, &out)
         }
-        for event in events where isDue(event) && outcome(event) == nil {
+        for event in events where isDue(event) {
+            if let i = place(event) {
+                guard asked[i].outcome == .refusedEarly, let app = asked[i].app else { continue }
+                // The call he said no to before its time still runs: this is the same question.
+                if holds[app]?.isOn == true, isRefused(event, by: app) { asked[i].outcome = .refused; continue }
+            }
             // An app that is always or never recorded needs no question from the calendar either.
             if let app = service(event).flatMap(KnownApps.app(for:)), rule(app) != .ask { continue }
-            // A page in a browser that is never recorded says nothing about the call that is about to begin.
-            guard let id = holds.keys.sorted().first(where: {
-                holds[$0].map { ($0.isOn || $0.standing == .refused) && $0.isCall && rule($0.app) != .never } == true && self.event(of: $0) == event
-            }), let hold = holds[id] else { return ask(nil, event, &out) }
-            // Already joined. If the owner said no to that call, this is the same question.
-            if rule(hold.app) == .always { continue }
-            if hold.standing == .refused { refuse(event); continue }
+            let joined = holds.filter { $0.value.isOn && $0.value.isCall && self.event(of: $0.key) == event }.sorted { $0.key < $1.key }
+            // It is recorded without a question once it has held the microphone for long enough.
+            if joined.contains(where: { $0.value.standing == .open && rule($0.value.app) == .always }) { continue }
+            // One that has only just taken the microphone may let go again, and must not take the question with it. It
+            // joins the question later.
+            let id = joined.first { $0.value.standing != .refused && isRipe($0.value) && rule($0.value.app) == .ask }?.key
             return ask(id, event, &out)
         }
     }
@@ -406,7 +432,9 @@ public struct CallWatcher: Sendable {
 
         if mayBegin, let (id, event) = alwaysCall() {
             out.append(.withdraw(ask.question.id))
+            // Nobody has answered this question, so it may come back.
             if let mine = ask.event { forget(mine) }
+            if let mine = ask.app, mine != id { holds[mine]?.standing = .open }
             return start(id, event, byHand: false, &out)
         }
         // The call that the calendar announced has begun: still the same question.
@@ -419,13 +447,14 @@ public struct CallWatcher: Sendable {
 
         let isOver: Bool
         if ask.app != nil { isOver = false } else if let event = ask.event {
-            // A question about a call that runs ends with the call; one from the calendar waits for the call.
-            isOver = ask.question.app != nil || wall >= CalendarRules.end(of: event)
+            // One from the calendar waits for the call. One about a call that has ended, or was none, stays for as
+            // long as the calendar would ask.
+            isOver = ask.question.app == nil ? wall >= CalendarRules.end(of: event) : !isDue(event)
         } else { isOver = true }
         if isOver {
             // Joined early and left again: the calendar may still ask when it is time.
             if let event = ask.event, isEarly(event) { forget(event) }
-        } else if wait(ask.since) >= ask.question.showFor {
+        } else if wait(ask.since) >= ask.question.showFor, !mayHaveSlept {
             // During the call the owner saw it and let it pass. Who joined early may be away from the desk until it begins.
             if let app = ask.app {
                 let isEarlyBird = ask.event.map { isEarly($0) } == true
@@ -446,7 +475,7 @@ public struct CallWatcher: Sendable {
         }
         // Also the app that stands in the question, when another one has taken its place since.
         for id in [ask.app, ask.question.app?.id].compactMap({ $0 }) { holds[id]?.standing = .refused }
-        if let event = ask.event { refuse(event) }
+        if let event = ask.event { refuse(event, by: ask.app ?? ask.question.app?.id) }
         phase = .idle
     }
 
@@ -463,7 +492,11 @@ public struct CallWatcher: Sendable {
             : r.next != nil && !r.goOnBeforeNext ? .nextCall
             : (r.quiet ?? 0) >= settings.silence && !r.goOnInSilence ? .silence
             : isPastEnd(r) && !r.goOnPastEnd ? .eventOver : nil
-        if let question = r.question, cause == nil || (question.cause == .microphoneFree) != (cause == .microphoneFree) {
+        // "Nobody speaks" and "the meeting should be over" ask the same thing. What the microphone says does not: the
+        // owner must see which of the two he answers.
+        func isFromMicrophone(_ cause: StopQuestion.Cause?) -> Bool { cause == .microphoneFree || cause == .nextCall }
+        if let question = r.question,
+           cause == nil || (question.cause != cause && (isFromMicrophone(question.cause) || isFromMicrophone(cause))) {
             out.append(.withdraw(question.id))
             r.question = nil
         }
@@ -531,13 +564,16 @@ public struct CallWatcher: Sendable {
         }
         let other = newcomer(r), isNext = other.flatMap { nextCall($0, after: r) } != nil
         if let other, !isNext {
-            // The owner moved the call to another app.
-            r.lastUse = now
+            // The owner moves the call to another app. Until the old one is gone for good, the new one may be nothing.
             guard hold.overSince != nil || wait(hold.goneSince ?? now) >= settings.letGo else { return true }
+            let before = r.context
             r.app = other
-            holds[other]?.standing = .settled
+            r.context = context(other, before.event)
+            r.lastUse = now
             r.freeSince = nil
             r.goOnWithoutMicrophone = false
+            holds[other]?.standing = .settled
+            if r.context != before { out.append(.update(r.id, r.context)) }
             return true
         }
         guard hold.overSince != nil || wait(r.lastUse) >= settings.letGo else { return true }
@@ -566,9 +602,14 @@ public struct CallWatcher: Sendable {
 
     /// The event that has begun, when the calendar says that this is no longer the recorded call but the one after it.
     private func nextCall(_ id: String, after r: Recording) -> CalendarEvent? {
-        guard let next = event(of: id), isStarting(next) else { return nil }
-        guard let old = r.context.event else { return next }
-        if old.id == next.id || CalendarRules.isSame(old, next) { return nil }
+        guard let next = event(of: id), let app = holds[id]?.app else { return nil }
+        let recorded = r.context.event
+        if let recorded, recorded.id == next.id || CalendarRules.isSame(recorded, next) { return nil }
+        // Another app than before, and its link says which meeting it is in: then it does not matter how early.
+        let fit = EventMatcher.fit(app, next)
+        if id != r.app, fit >= 2, recorded.map({ EventMatcher.fit(app, $0) < fit }) ?? true { return next }
+        guard isStarting(next) else { return nil }
+        guard let old = recorded else { return next }
         return wall >= CalendarRules.end(of: current(old) ?? old).addingTimeInterval(-10 * 60) ? next : nil
     }
 
@@ -603,8 +644,7 @@ public struct CallWatcher: Sendable {
         r.question = nil
         if stop {
             if question.cause == .nextCall {
-                // The app is in the next call already, which gets a question of its own.
-                if let app = r.app { holds[app]?.standing = .open }
+                if let app = r.app { reopen(app) }
                 return end(r, .nextCall, at: wall, &out)
             }
             // Only a call that let go of the microphone a moment ago ended then. In a room, or after a "go on", the
@@ -624,14 +664,16 @@ public struct CallWatcher: Sendable {
         phase = .recording(r)
     }
 
-    /// The owner wants no more notes of whatever runs now. What an app does after it has let go is a new call.
+    /// The owner wants no more notes of this call. He said nothing about another app, which may be in the next one,
+    /// nor about the next call in the same app when he has not answered yet whether it has begun.
     private mutating func endForOwner(_ r: Recording, at time: Date, _ out: inout [Action]) {
-        for id in holds.keys where holds[id]?.isOn == true { holds[id]?.standing = .refused }
+        let isOn = r.app.map { holds[$0]?.isOn == true }
+        if let app = r.app, isOn == true {
+            if r.next != nil, !r.goOnBeforeNext { reopen(app) } else { holds[app]?.standing = .refused }
+        }
         if let event = r.context.event {
             // It has not begun yet, so nothing says that he does not want it: when it does, the microphone may ask.
-            if wall < event.start { remember(event, .unanswered) } else {
-                refuse(event, isOver: r.app.map { holds[$0]?.isOn != true } == true)
-            }
+            if wall < event.start { remember(event, .unanswered) } else { refuse(event, isOver: isOn == false) }
         }
         end(r, .owner, at: time, &out)
     }
@@ -649,6 +691,9 @@ public struct CallWatcher: Sendable {
     }
 
     // MARK: - Sleep
+
+    /// We heard nothing for a while, and only just hear something again. Whether the Mac slept we may be told next.
+    private var mayHaveSlept: Bool { gap.map { wait($0.to) < 10 } == true }
 
     /// Since when a question is open or a recording runs.
     private var phaseSince: Date? {
@@ -685,6 +730,7 @@ public struct CallWatcher: Sendable {
         for (id, hold) in holds where hold.standing == .open && hold.goneSince == nil {
             holds[id]?.since = now
             holds[id]?.isOlder = true
+            holds[id]?.isSure = false
             if hold.playingSince != nil { holds[id]?.playingSince = now }
         }
     }
