@@ -57,11 +57,14 @@ public struct Meeting: Codable, Equatable, Sendable {
     /// Plain sentences about what went wrong or is missing ("The other side was not recorded: ...").
     /// Never empty the list silently: a reader must be able to see that a transcript is not whole.
     public var problems: [String]
+    /// Which transcript the line numbers in `summary.md` belong to: a short sum of `transcript.jsonl` as it was
+    /// then. Nil without a summary, and when a program that does not know this wrote it.
+    public var summaryOf: String?
 
     public init(format: Int = Meeting.currentFormat, id: MeetingID, title: String, start: Date,
                 end: Date? = nil, state: MeetingState = .recording, app: String? = nil,
                 calendarEventID: String? = nil, people: [Person] = [],
-                madeBy: [String: String] = [:], problems: [String] = []) {
+                madeBy: [String: String] = [:], problems: [String] = [], summaryOf: String? = nil) {
         self.format = format
         self.id = id
         self.title = title
@@ -72,6 +75,7 @@ public struct Meeting: Codable, Equatable, Sendable {
         self.calendarEventID = calendarEventID
         self.people = people
         self.madeBy = madeBy
+        self.summaryOf = summaryOf
         self.problems = problems
     }
 }
@@ -87,6 +91,7 @@ extension Meeting {
                   calendarEventID: try c.decodeIfPresent(String.self, forKey: .calendarEventID),
                   people: try c.decodeIfPresent([Person].self, forKey: .people) ?? [],
                   madeBy: try c.decodeIfPresent([String: String].self, forKey: .madeBy) ?? [:],
-                  problems: try c.decodeIfPresent([String].self, forKey: .problems) ?? [])
+                  problems: try c.decodeIfPresent([String].self, forKey: .problems) ?? [],
+                  summaryOf: try c.decodeIfPresent(String.self, forKey: .summaryOf))
     }
 }
