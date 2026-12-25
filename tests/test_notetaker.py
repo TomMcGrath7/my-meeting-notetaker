@@ -410,7 +410,7 @@ class TestAlignWords(unittest.TestCase):
                 words = N.align_words(Path("x.wav"), "1.7B", "en", transcript=transcript)
             self.assertEqual([w.text for w in words], list("abcdefgh"))
             self.assertIn("chunk 1/1", err.getvalue())
-            self.assertIn("last 5 words", err.getvalue())
+            self.assertIn("no time for 5 of the words", err.getvalue())
             # in the time that was left, in order, and known to be a guess
             times = [t for w in words for t in (w.start, w.end)]
             self.assertEqual(times, sorted(times))
@@ -425,7 +425,7 @@ class TestLostWords(unittest.TestCase):
     """`speech align` gives up on the end of a chunk without saying so."""
 
     def _lost(self, said, *got):
-        return " ".join(N.lost_words(said, [N.Word(w, 0, 1) for w in got]))
+        return " ".join(N.every_word(said, [N.Word(w, 0, 1) for w in got], 1)[1])
 
     def test_the_end_that_did_not_come_back(self):
         self.assertEqual(self._lost("We go home. Now!", "We", "go"), "home. Now!")
@@ -442,6 +442,31 @@ class TestLostWords(unittest.TestCase):
                                     *"one two three four two three four five".split()),
                          "six seven eight")
 
+    def test_every_word_is_there_once(self):
+        """Whatever a new try gives twice or passes over, the text is the measure."""
+        for said, got, lost, twice in (
+                ("the team met and talked about budget and roof",
+                 "the team met and talked about budget the", "and roof", 1),
+                ("one two three four five six", "one two three four five six one two three", "", 3),
+                ("one two three four five six seven", "one two four five six seven", "three", 0),
+                # more than one of these in a chunk, also right at its start
+                ("a b c d e f g h i j", "b d e d e f i", "a c g h j", 2),
+                # the short word is not found in the long one
+                ("budget the and then we go", "budget the and the", "then we go", 1)):
+            words = [N.Word(w, i, i + 0.8) for i, w in enumerate(got.split())]
+            err = io.StringIO()
+            with self.subTest(said=said, got=got), redirect_stderr(err):
+                chunk, = N.checked([N.AlignChunk(0, 20, words, said=said)], "--x", 20, False)
+                self.assertEqual(" ".join(w.text for w in chunk.words), said)
+                times = [t for w in chunk.words for t in (w.start, w.end)]
+                self.assertEqual(times, sorted(times))
+                self.assertEqual(" ".join(N.every_word(said, words, 20)[1]), lost)
+                self.assertEqual(f"gave {twice} of the words twice" in err.getvalue(), twice > 0)
+        # a word that the text does not have is no reason to lose one that it has
+        words = [N.Word(w, i, i + 0.8) for i, w in enumerate(("one", "20", "three"))]
+        self.assertEqual([w.text for w in N.every_word("one twenty three", words, 20)[0]],
+                         ["one", "20", "twenty", "three"])
+
     def test_a_script_without_spaces_comes_back_by_the_character(self):
         self.assertEqual(self._lost("\u6211\u4eec\u4e0b\u5468\u5f00\u4f1a\u3002", "\u6211", "\u4eec", "\u4e0b"),
                          "\u5468 \u5f00 \u4f1a\u3002")
@@ -457,7 +482,7 @@ class TestLostWords(unittest.TestCase):
     def test_a_long_loop_does_not_take_long(self):
         words = [N.Word(w, 0, 1) for w in ["Sisa", "sasi"] * 2000]
         started = time.monotonic()
-        self.assertEqual(len(N.lost_words("Sisa sasi " * 4000, words)), 4000)
+        self.assertEqual(len(N.every_word("Sisa sasi " * 4000, words, 60)[1]), 4000)
         self.assertLess(time.monotonic() - started, 2)
 
 

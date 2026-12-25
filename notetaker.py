@@ -503,28 +503,56 @@ def parse_transcription(raw: str) -> str:
 _ASIAN = "\u3040-\u30ff\u3400-\u9fff"
 _UNIT = re.compile(rf"[{_ASIAN}][^\w\s]*|[^\s{_ASIAN}]+")
 
-def lost_words(said: str, words: list[Word]) -> list[str]:
-    """The end of `said` that did not come back. `speech align` gives up without a
-    word when it cannot time the rest of a chunk: too little sound left, or ten
-    tries. Compared by letters, since words may be cut in another way, and followed
-    from the start, since some may come back twice: a count would hide the loss."""
+def every_word(said: str, words: list[Word], length: float) -> tuple[list[Word], list[str]]:
+    """The words of `said`, each of them once, and those among them without a time.
+
+    `speech align` is silent about what goes wrong. When it cannot time the rest of a
+    chunk (too little sound left, or ten tries) it gives up. And each new try may begin
+    a few words too early, which come back twice, or too late, which leaves a gap. So
+    `said` leads: a word that is behind the last one is left out, and what was passed
+    over is put back where it was said, with a guessed time. Compared by letters, since
+    words may be cut in another way. A word that `said` does not have is kept."""
     units = _UNIT.findall(said)
-    sent = "".join(map(_word_key, units))
-    got = "".join(_word_key(w.text) for w in words)
-    i = j = 0
-    while j < len(got):
-        same = len(os.path.commonprefix((sent[i:], got[j:])))
-        i, j = i + same, j + same
-        # At a second try the aligner may begin a few words back.
-        again = got[j:j + 8]
-        back = sent.rfind(again, 0, i + len(again) - 1) if again else -1
-        if back < 0:
-            break
-        i = back
-    timed = i + len(got) - j
-    starts = itertools.accumulate((len(_word_key(u)) for u in units), initial=0)
-    lost = [u for u, at in zip(units, starts) if at >= timed]
-    return lost if any(map(_word_key, lost)) else []
+    keys = [_word_key(u) for u in units]
+    edges = list(itertools.accumulate(map(len, keys), initial=0))
+    sent, cuts = "".join(keys), set(edges)
+    whole: list[Word] = []
+    lost: list[str] = []
+    at = done = 0        # letters: where the next word should be, how far `whole` is
+
+    def put_back(to: int, until: float) -> None:
+        if to > done:
+            # A word of which only a part came back is put back as a whole.
+            gone = [u for u, a, b in zip(units, edges, edges[1:]) if b > done and a < to]
+            since = min(max((w.end for w in whole), default=0.0), until)
+            whole.extend(spread(gone, since, until))
+            lost.extend(gone)
+
+    got = [_word_key(w.text) for w in words]
+
+    def fits(n: int, p: int) -> bool:
+        # "the" is not the first half of "then", but "3" may be that of "3.5"
+        return sent.startswith(got[n], p) and (
+            p + len(got[n]) in cuts or n + 1 < len(got) and sent.startswith(got[n] + got[n + 1], p))
+
+    for n, w in enumerate(words):
+        if not fits(n, at):
+            # A new try: go to where the next words fit best, and to the nearest such place.
+            ahead = "".join(got[n:n + 12])
+            places = [p for p in cuts if fits(n, p)]
+            if not places:
+                whole.append(w)
+                continue
+            at = max(places, key=lambda p: (len(os.path.commonprefix(
+                (sent[p:p + len(ahead)], ahead))), -abs(p - at)))
+        end = at + len(got[n])
+        if at >= done:
+            put_back(at, w.start)
+            whole.append(w)
+            done = end
+        at = end
+    put_back(len(sent), length)
+    return whole, lost
 
 def spread(texts: list[str], start: float, end: float) -> list[Word]:
     """Words of which only the stretch is known, each with its share by letters."""
@@ -565,14 +593,15 @@ def checked(chunks: list[AlignChunk], option: str, seconds: float,
         if _is_hole(c):
             bad["have no words"] += 1
             tell(i, f"no words in {c.length:.0f}s of what sounds like speech")
-        lost = lost_words(c.said, c.words)
+        words, lost = every_word(c.said, c.words, c.length)
+        twice = len(c.words) + len(lost) - len(words)
+        if twice:
+            tell(i, f"the aligner gave {twice} of the words twice. The first time counts")
         if lost:
             bad["lost words"] += 1
-            tell(i, f"the aligner gave no time for the last {len(lost)} words. They are "
+            tell(i, f"the aligner gave no time for {len(lost)} of the words. They are "
                     f"kept, with guessed times, so their speaker may be wrong")
-            after = min(max((w.end for w in c.words), default=0.0), c.length)
-            c = replace(c, words=c.words + spread(lost, after, c.length))
-        out.append(c)
+        out.append(replace(c, words=words))
     found = ", ".join(f"{k}/{n} chunks {what}" for what, k in bad.items() if k)
     if found:
         print(f"  ⚠️  {found} — try a smaller {option} (current {seconds:.0f}s)",
@@ -2840,7 +2869,8 @@ def cmd_check(args):
     print(raw_a[:800])
     words = parse_align(raw_a)
     print(f"\n--> parsed {len(words)} words (this chunk), "
-          f"{len(lost_words(parse_transcription(raw_a), words))} without a time; first 10:")
+          f"{len(every_word(parse_transcription(raw_a), words, 0.0)[1])} without a time; "
+          f"first 10:")
     print("    " + " ".join(w.text for w in words[:10]))
     if raw_a == NO_TEXT:
         print("\n*** The recogniser heard no words in this file. Try one with speech. ***")

@@ -232,11 +232,12 @@ stderr names the chunk and its time in the recording when
 
 - its words all sit in the front of the window (`collapsed`): their times, and so
   their speakers, cannot be trusted;
-- the aligner gave no time for the last words of the text (it stops without saying
-  so). They are kept, spread over the rest of the chunk;
+- the aligner gave no time for some words of the text (it stops, or passes over a few,
+  without saying so). They are kept where they were said, with a guessed time;
 - ten seconds or more sounded like speech and not one word came out.
 
-`--strict` makes each of these a hard failure (non-zero exit).
+`--strict` makes each of these a hard failure (non-zero exit). Words that the aligner
+gave twice are left out the second time, and a line says how many.
 
 A provided transcript is untimed, so it is first split across chunks by time.
 Where a chunk got more text than its audio holds, the aligner crushes the
