@@ -24,9 +24,17 @@ public protocol LiveTranscriber: Sendable {
     /// and what cannot be kept up with is reported as `missed`.
     func feed(_ block: AudioBlock) async
     /// No more sound. Every open line is finished as `final`, then `events` ends. An engine that broke
-    /// down for good reports everything after that as `missed`; the recording goes on without it.
+    /// down for good reports everything after that as `missed`; the recording goes on without it. This may
+    /// also come while `prepare` is still loading: a call that is over waits for no model.
     func finish() async
     var events: AsyncStream<LiveEvent> { get }
+    /// Why the engine broke down for good, as a sentence; nil while it works or can be started again.
+    var failure: String? { get async }
+}
+
+extension LiveTranscriber {
+    /// For an engine that cannot break down on its own.
+    public var failure: String? { nil }
 }
 
 // MARK: - Careful transcript after the call
