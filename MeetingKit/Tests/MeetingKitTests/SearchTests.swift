@@ -69,12 +69,14 @@ final class SearchBench {
         ("financiën", true), ("financien", true), ("mañana", true), ("MANANA", true), ("reunión mañana", true), ("nino", true), ("niño", true),
         ("don't", true), ("dont", false), ("C++", true), ("3.5", true), ("35", false), ("x-ray", true),
         // Decomposed letters, as some keyboards send them.
-        ("mu\u{308}nchen", true), ("man\u{303}ana", true),
+        ("mu\u{308}nchen", true), ("man\u{303}ana", true), ("reunio\u{301}", true),
+        // "ss" and "ß" stand for each other, one by one and in capitals too.
+        ("STRASSE", true), ("STRA\u{1E9E}E", true), ("Wasserstrasse", true), ("wa\u{DF}erstra\u{DF}e", true),
     ])
     func wordsAreFoundTheWayPeopleTypeThem(query: String, found: Bool) async throws {
         let b = SearchBench()
         try b.add("Mixed", [("Me", "Wir fahren über die Straße nach München"), ("Me", "De financiën zijn rond"), ("Me", "La reunión es mañana con el niño"),
-                            ("Me", "I don't know, C++ version 3.5 and the x-ray")])
+                            ("Me", "I don't know, C++ version 3.5 and the x-ray"), ("Me", "Das Büro in der Wasserstraße")])
         let results = try await b.index.search(SearchQuery(query))
         #expect((results.hasAllWords && !results.hits.isEmpty) == found)
     }
@@ -325,10 +327,48 @@ final class SearchBench {
         let fd = open(b.file.path + ".lock", O_RDWR)
         #expect(flock(fd, LOCK_EX) == 0)
         let results = try await SearchIndex(store: b.store, file: b.file, patience: 0.05).search(SearchQuery("needle"))
+        let update = try await SearchIndex(store: b.store, file: b.file, patience: 0.05).update()
         close(fd)
+        #expect(update.meetings == 1 && update.problems == results.problems)
         #expect(results.hits.map(\.title) == ["Call"])
         #expect(results.problems.first?.contains("holds 1 of 2 meetings so far. Some text may be missing.") == true)
         #expect(try await b.find("needle").count == 2)
+    }
+
+    /// The other program is at the very beginning, or throws an old index away. Whoever has no lock makes nothing
+    /// and changes nothing, and says what is not there instead of failing.
+    @Test(arguments: [nil, 0, 99] as [Int?])
+    func anIndexThatIsBeingMadeIsLeftAlone(version: Int?) async throws {
+        let b = SearchBench()
+        try b.add("Call", [("Me", "needle")])
+        try SafeFile.makeFolder(b.file.deletingLastPathComponent())
+        if let version { try SQLite(b.file).run("PRAGMA user_version = \(version)") }
+        let before = try? Data(contentsOf: b.file)
+        let fd = open(b.file.path + ".lock", O_RDWR | O_CREAT, 0o600)
+        #expect(flock(fd, LOCK_EX) == 0)
+        let results = try await SearchIndex(store: b.store, file: b.file, patience: 0.05).search(SearchQuery("needle"))
+        close(fd)
+        #expect(results.hits.isEmpty && results.problems.first?.contains("holds 0 of 1 meetings so far") == true, "\(results)")
+        #expect((try? Data(contentsOf: b.file)) == before)
+        #expect(try await b.find("needle").count == 1)
+    }
+
+    /// SQLite makes its helper files by their name, so those of a reader of the old index would land beside the new one.
+    @Test func anOldIndexIsNotThrownAwayWhileSomebodyReadsIt() async throws {
+        let b = SearchBench()
+        try b.add("Call", [("Me", "needle")])
+        _ = try await b.index.update()
+        try SQLite(b.file).run("PRAGMA user_version = 99")
+        let fd = open(b.file.path + ".reading", O_RDWR | O_CREAT, 0o600)
+        #expect(flock(fd, LOCK_SH) == 0)
+        let store = b.store, file = b.file
+        async let found = SearchIndex(store: store, file: file).search(SearchQuery("needle")).hits.count
+        do {
+            defer { close(fd) }   // Whatever happens here, or the search would be waited for without end.
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(try SQLite(file, readOnly: true).rows("PRAGMA user_version") { $0.int(0) } == [99])
+        }
+        #expect(try await found == 1)
     }
 
     @Test func aPlaceThatCannotBeWrittenIsSaid() async throws {

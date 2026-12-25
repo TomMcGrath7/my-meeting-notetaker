@@ -69,13 +69,18 @@ public struct OllamaServer: Sendable, Equatable {
     private let http: PlainHTTP
     private let path: String
 
-    /// Takes what people write: `localhost`, `:11434`, `127.0.0.1:11434`, `http://mac.local:11434/`, also with `/v1`.
+    /// Takes what people write: `localhost`, `:11434`, `127.0.0.1:11434`, `::1`, `http://mac.local:11434/`, also with `/v1`.
     public init(_ text: String = "127.0.0.1:11434") throws {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasScheme = text.contains("://")
         // Ollama itself takes an address that is only a port.
         let isPort = text.hasPrefix(":") && !text.hasPrefix("::")
-        guard let parts = URLComponents(string: hasScheme ? text : "http://\(isPort ? "127.0.0.1" : "")\(text)"), let host = parts.host, !host.isEmpty else {
+        // An address like ::1 needs brackets in a URL. Nothing else has two colons and only these characters.
+        let isIPv6 = text.filter { $0 == ":" }.count > 1 && text.allSatisfy { $0.isHexDigit || ":.".contains($0) }
+        let url = hasScheme ? text : isPort ? "http://127.0.0.1\(text)" : isIPv6 ? "http://[\(text)]" : "http://\(text)"
+        // A URL can hide control characters as %1b, and this name goes into the request and onto the screen.
+        guard let parts = URLComponents(string: url), let host = parts.host, !host.isEmpty,
+              !host.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else {
             throw OllamaError.badAddress("\"\(text)\" is not an address of an Ollama server. It should look like http://127.0.0.1:11434.")
         }
         // Said without repeating the address: it may hold a password.
@@ -140,7 +145,7 @@ public struct OllamaServer: Sendable, Equatable {
     static func errorText(_ reply: HTTPReply) -> String {
         struct Problem: Decodable { var error: ErrorText }
         if let p = try? JSONDecoder().decode(Problem.self, from: reply.body) { return p.error.text }
-        let body = TranscriptText.oneLine(String(decoding: reply.body.prefix(300), as: UTF8.self))
+        let body = one(String(decoding: reply.body.prefix(300), as: UTF8.self))
         return body.isEmpty ? "status \(reply.status)" : "status \(reply.status), \(body)"
     }
 }
@@ -152,7 +157,7 @@ private struct ErrorText: Decodable {
         struct Long: Decodable { var message: String }
         let c = try decoder.singleValueContainer()
         let raw = try (try? c.decode(String.self)) ?? c.decode(Long.self).message
-        text = String(TranscriptText.oneLine(raw).prefix(300))
+        text = String(one(raw).prefix(300))
     }
 }
 
@@ -163,7 +168,7 @@ public struct OllamaModel: TextModel {
     public var name: String { server.isThisMachine ? "ollama \(model)" : "ollama \(model) at \(server.address)" }
     /// What a prompt and its answer may take together. Room for thinking that cannot be switched off is
     /// already taken off.
-    public var contextTokens: Int { window - thinking.room }
+    public var contextTokens: Int { max(0, window - thinking.room) }
 
     private let window: Int
     private let thinking: Thinking
@@ -255,7 +260,7 @@ public struct OllamaModel: TextModel {
         /// again soon after the last.
         var keep_alive = "30s"
         /// Refuse a prompt that does not fit instead of quietly dropping its beginning. Servers from
-        /// before these two existed ignore them; `check` catches those.
+        /// before these two existed ignore them; `doubt` is for those.
         var truncate = false
         var shift = false
         var options: Options
@@ -297,21 +302,32 @@ public struct OllamaModel: TextModel {
             if piece.done == true { last = piece }
         }
         guard let last else { throw OllamaError.failed(model, detail: "the answer stopped half way") }
-        try check(sent: system.unicodeScalars.count + user.unicodeScalars.count, read: last.prompt_eval_count, window: size)
+        let unsure = try doubt(sent: need - answer, read: last.prompt_eval_count, full: size - min(64, answer))
         let whole = Self.withoutThoughts(text)
         if whole.isEmpty, !thoughts.isEmpty || !text.isEmpty { throw OllamaError.onlyThought(model) }
-        return ModelReply(text: whole, promptTokens: last.prompt_eval_count, cutOff: last.done_reason == "length")
+        return ModelReply(text: whole, promptTokens: last.prompt_eval_count, cutOff: last.done_reason == "length", doubt: unsure)
     }
 
     /// A server that gives a smaller window than asked for drops the beginning of a prompt and answers
-    /// from the rest as if nothing had happened. The number of tokens it read gives it away: no language
-    /// runs at more than 6 characters a token over a long text.
-    private func check(sent: Int, read: Int?, window: Int) throws {
-        guard let read, read > 0 else { return }
-        if read >= window || (sent >= 8000 && Double(sent) / Double(read) > 6) {
-            throw PromptTooLong("\(model) read only \(read) tokens of a text of \(sent) characters, so part of it was cut away. "
-                + "Its window may be smaller than the \(window) tokens asked for.")
+    /// from the rest as if nothing had happened. Only the number of tokens it read can give it away.
+    ///
+    /// Proof is a prompt that filled the window but for a few tokens, `full`: there was more of it, or there is
+    /// no room for an answer. That is thrown, and the summariser takes smaller parts. All else is said to the
+    /// reader and is no error: old versions of Ollama count only what was not in their cache, so a good answer
+    /// can come with a low number.
+    private func doubt(sent: Int, read: Int?, full: Int) throws -> String? {
+        guard let read, read > 0 else {
+            return "Ollama did not say how much of the text \(model) read, so a part of the meeting may be missing in this summary."
         }
+        if read >= full {
+            throw PromptTooLong("The text filled the whole window of \(model) (\(read) tokens), so a part of it was cut away.")
+        }
+        // `sent` is estimated on the high side, for plain English up to 1.7 times too high. And what is left of
+        // a prompt that was cut is as long as the server's window, a multiple of 1024, or up to 4 less where it keeps
+        // room to go on. By chance that is one in two hundred.
+        guard Double(sent) > 1.8 * Double(read) || (read + 4) % 1024 <= 4 else { return nil }
+        return "Ollama counted only \(read) tokens in a text that should have more, so \(model) may have read only a part of the meeting. "
+            + "Make the summary again with a smaller window to be sure."
     }
 
     /// Some models write their thinking into the answer, and some of those only close it.

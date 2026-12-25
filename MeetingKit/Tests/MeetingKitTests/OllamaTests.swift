@@ -50,14 +50,28 @@ func sentence(_ call: () async throws -> Any) async -> String {
         #expect(!fake.requests.contains { $0.path == "/api/chat" })
     }
 
-    /// 30,000 characters cannot be 2,000 tokens: an old server cut the prompt to its own window.
-    @Test func aClippedPromptIsNoticed() async throws {
-        let fake = FakeOllama.server { r, n in FakeOllama.stream(.init(text: "ok", read: n == 0 ? 2000 : 9000), to: r) }
+    /// 20,000 characters, 4,000 tokens for most models. A server with a window of 4096 drops the beginning and says 4096, or
+    /// 4092 when it keeps room to go on; one that has read the text before may say 700. The answer stays, and the reader is told.
+    @Test(arguments: [(4000, nil), (4096, "counted only 4096 tokens"), (4092, "counted only 4092 tokens"), (4091, nil), (700, "counted only 700 tokens"), (0, "did not say how much"), (nil, "did not say how much")] as [(Int?, String?)])
+    func aCountThatDoesNotFitIsADoubtAndNoError(read: Int?, doubt: String?) async throws {
+        let fake = FakeOllama.server { r, _ in
+            guard let read else { return FakeServer.reply(#"{"message":{"content":"ok"},"done":true}"# + "\n") }
+            return FakeOllama.stream(.init(text: "ok", read: read), to: r)
+        }
+        let reply = try await open(fake).complete(system: "", user: String(repeating: "word ", count: 4000), maxTokens: 100)
+        #expect(reply.text == "ok" && reply.promptTokens == read)
+        if let doubt { #expect(reply.doubt?.contains(doubt) == true, "\(reply)") } else { #expect(reply.doubt == nil) }
+    }
+
+    /// Nothing is left for the answer then, so the prompt was longer. Some servers cut it a little shorter than the window.
+    @Test(arguments: [0, 1, 4, 64])
+    func aPromptThatFillsTheWindowWasCut(left: Int) async throws {
+        let fake = FakeOllama.server { r, _ in
+            let window = (r.json["options"] as? [String: Any])?["num_ctx"] as? Int
+            return FakeOllama.stream(.init(text: "ok", read: window.map { $0 - left }), to: r)
+        }
         let model = try await open(fake)
-        let long = String(repeating: "word ", count: 6000)
-        await #expect(throws: PromptTooLong.self) { try await model.complete(system: "", user: long, maxTokens: 100) }
-        // The same call with an honest count passes.
-        #expect(try await model.complete(system: "", user: long, maxTokens: 100).promptTokens == 9000)
+        await #expect(throws: PromptTooLong.self) { try await model.complete(system: "", user: "u", maxTokens: 100) }
     }
 
     @Test func aCutOffAnswerIsMarked() async throws {
@@ -79,6 +93,7 @@ func sentence(_ call: () async throws -> Any) async -> String {
         #expect((sent["think"] as? String ?? (sent["think"] as? Bool).map { "\($0)" } ?? "nothing") == think)
         #expect((sent["options"] as! [String: Any])["num_predict"] as? Int == 100 + room)
         #expect(model.contextTokens == 32_768 - room)
+        #expect(try await open(fake, contextLimit: 2048).contextTokens == max(0, 2048 - room))
     }
 
     @Test func thinkingThatAteTheAnswerIsNoticed() async throws {
@@ -167,20 +182,20 @@ func sentence(_ call: () async throws -> Any) async -> String {
     @Test(arguments: [
         ("localhost", "http://localhost:11434"), ("0.0.0.0:1234", "http://0.0.0.0:1234"), ("http://mac.local:11434/", "http://mac.local:11434"),
         ("http://127.0.0.1:11434/v1", "http://127.0.0.1:11434"), ("[::1]:11434", "http://[::1]:11434"), (" http://box ", "http://box:80"),
-        (":1234", "http://127.0.0.1:1234"),
+        (":1234", "http://127.0.0.1:1234"), ("::1", "http://[::1]:11434"), ("::", "http://[::]:11434"), ("fe80::1", "http://[fe80::1]:11434"),
     ])
     func addressesAreTakenAsPeopleWriteThem(text: String, address: String) throws {
         #expect(try OllamaServer(text).address == address)
     }
 
     /// What leaves this machine is said, so a name must not pass for this machine by looking like it.
-    @Test(arguments: [("localhost", true), (":1234", true), ("127.0.0.1", true), ("127.0.1.1:80", true), ("[::1]:11434", true), ("0.0.0.0", true), ("http://mac.local:11434", false),
+    @Test(arguments: [("localhost", true), (":1234", true), ("127.0.0.1", true), ("127.0.1.1:80", true), ("[::1]:11434", true), ("::1", true), ("fe80::1", false), ("0.0.0.0", true), ("http://mac.local:11434", false),
                       ("192.168.1.5", false), ("127.example.com", false), ("localhost.example.com", false)])
     func anotherComputerIsKnownAsOne(text: String, isHere: Bool) throws {
         #expect(try OllamaServer(text).isThisMachine == isHere)
     }
 
-    @Test(arguments: ["", "https://ollama.com", "http://tom:secret@127.0.0.1", "ftp://x", "http://"])
+    @Test(arguments: ["", "https://ollama.com", "http://tom:secret@127.0.0.1", "tom:secret@127.0.0.1:11434", "ftp://x", "http://", "http://evil%1b%5b2J.invalid:11434", "http://a%0d%0aX-Y.invalid"])
     func otherAddressesAreRefused(text: String) {
         #expect { try OllamaServer(text) } throws: { !"\($0)".contains("secret") }
     }
@@ -194,7 +209,7 @@ func sentence(_ call: () async throws -> Any) async -> String {
         }
         #expect(reply == HTTPReply(status: 200, body: Data("ab\r\nc!d".utf8)))
         for bad in ["HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
-                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7fffffffffffffff\r\n"] {
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7fffffffffffffff\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcdXX0\r\n\r\n"] {
             #expect(throws: HTTPFailure.self) { var r = HTTPReplyReader(); _ = try r.add(Array(bad.utf8)) }
         }
     }

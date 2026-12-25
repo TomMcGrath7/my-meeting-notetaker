@@ -132,6 +132,8 @@ func code(_ answer: [String: Any]) -> Int? { (answer["error"] as? [String: Any])
         #expect(code(try await c.ask("tools/call", ["name": "list_meetings", "arguments": "x", "_meta": Client.meta], id: 14)) == -32602)
         #expect(code(try await c.ask("tools/list", ["cursor": "2", "_meta": Client.meta], id: 15)) == -32602)
         #expect(try await c.ask("ping", id: 16)["result"] != nil)
+        c.talk.send(#"{"jsonrpc":"2.0","id":17,"method":"ping","params":null}"#)
+        #expect(try await c.next()["result"] != nil)
         c.talk.close()
         #expect(await c.talk.rest() == "")
         #expect(await c.talk.end() == 0)
@@ -234,6 +236,25 @@ func code(_ answer: [String: Any]) -> Int? { (answer["error"] as? [String: Any])
         #expect(try await ids(["fromTime": "3:00:00"]) == [])
         let wrong = try await c.call("get_transcript", ["id": "last", "fromLine": 999])
         #expect(wrong.isError && wrong.text == "This transcript has no line 999. It has 450 lines, from 1 to 450.")
+    }
+
+    /// Somebody tells a long story while the others say yes. What they said before the wanted time is not wanted.
+    @Test func aLongLineDoesNotBringBackTheShortOnesBeforeTheTime() async throws {
+        let b = Bench()
+        var story = line(1, "Me", 0, "A long story")
+        story.end = 60
+        try b.add("Story", [story, line(2, "Them", 5, "Yes"), line(3, "Them", 20, "Really"), line(4, "Them", 50, "Good")])
+        let page = try await Client(b).call("get_transcript", ["id": "last", "fromTime": "00:30"])
+        #expect((page.data["lines"] as? [[String: Any]])?.compactMap { $0["id"] as? Int } == [1, 4], "\(page.text)")
+    }
+
+    @Test(.enabled(if: geteuid() != 0, "root may read everything"))
+    func notesThatCannotBeOpenedDoNotHideTheMeeting() async throws {
+        let (b, id) = try CommandLineTests.filled(), notes = try b.store.files(id).notes.path
+        #expect(chmod(notes, 0) == 0)
+        let facts = try await Client(b).call("get_meeting", ["id": "office"])
+        #expect(!facts.isError && facts.data["transcriptLines"] as? Int == 5 && facts.data["notes"] == nil, "\(facts.text)")
+        #expect(((facts.data["meeting"] as? [String: Any])?["problems"] as? [String])?.contains { $0.contains("notes.md") } == true, "\(facts.data)")
     }
 
     @Test func aMeetingWithItsSummaryAndNotesAndSearch() async throws {

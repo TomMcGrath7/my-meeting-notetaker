@@ -27,7 +27,9 @@ struct Command {
         case "record": return try await record()
         case "watch": try await watch()
         case "import": return try importOldRuns()
-        case "doctor": return try await Doctor(library: library, environment: environment).report(typed.json, console)
+        case "doctor":
+            try nothingMore(0)
+            return try await Doctor(library: library, environment: environment).report(typed.json, console)
         case "mcp":
             try nothingMore(0)
             return await MCPServer(library: library).serve(console)
@@ -218,7 +220,7 @@ struct Command {
         }
         let window = try typed.number("window", 2048...1_048_576) ?? 32_768
         let server = try (typed.values["server"] ?? settings.summaryServer).map { try OllamaServer($0) } ?? OllamaServer.fromEnvironment(environment)
-        if !server.isThisMachine { console.err("The transcript goes to \(server.address), over a connection that is not encrypted.\n") }
+        if !server.isThisMachine { console.err("The transcript goes to \(SafeText.line(server.address)), over a connection that is not encrypted.\n") }
         let model = try await OllamaModel.open(name, on: server, contextLimit: window)
         let console = console
         let text = try await Summariser(model: model, language: typed.values["language"] ?? settings.summaryLanguage).summarise(m.id, in: store) { console.err(SafeText.line($0) + "\n") }

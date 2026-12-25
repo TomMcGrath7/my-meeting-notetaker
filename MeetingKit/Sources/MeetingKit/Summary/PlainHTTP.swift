@@ -226,6 +226,8 @@ struct HTTPReplyReader {
             next = size == 0 ? .trailer : .chunk(size)
         case .chunk(let n):
             guard waiting.count >= n + 2 else { return false }
+            // A piece that is longer than it said would lose its end without a word.
+            guard waiting[n] == 13, waiting[n + 1] == 10 else { throw HTTPFailure.broken("the answer is not valid HTTP") }
             body += waiting[..<n]
             waiting.removeSubrange(..<(n + 2))
             next = .chunkSize

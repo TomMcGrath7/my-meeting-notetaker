@@ -41,10 +41,19 @@ public struct SearchQuery: Equatable, Sendable {
             let clean = String(String.UnicodeScalarView(words.unicodeScalars.filter { $0 != "\"" && $0.properties.generalCategory != .control }))
             guard clean.unicodeScalars.contains(where: Self.isIndexed) else { return }
             var forms = [clean]
-            // The index folds "ü" to "u" by itself, but not "ß", which half of the keyboards do not have.
-            if clean.contains("ß") { forms.append(clean.replacingOccurrences(of: "ß", with: "ss")) }
-            if clean.contains("ss") { forms.append(clean.replacingOccurrences(of: "ss", with: "ß")) }
-            let last = clean.unicodeScalars.last.map(Self.isIndexed) ?? false
+            // The index folds "ü" to "u" by itself, but not "ß", which half of the keyboards do not have. So every
+            // "ss" may be one: of the two in "Wasserstrasse" only the second is. The first three are tried both ways.
+            let parts = clean.lowercased().replacingOccurrences(of: "ß", with: "ss").components(separatedBy: "ss")
+            if parts.count > 1 {
+                var spelled = [parts[0]]
+                for (i, part) in parts.dropFirst().enumerated() {
+                    let signs = i < 3 ? ["ss", "ß"] : ["ss"]
+                    spelled = signs.flatMap { sign in spelled.map { "\($0)\(sign)\(part)" } }
+                }
+                forms += spelled.filter { $0 != clean }
+            }
+            // An accent may be a character of its own behind its letter.
+            let last = clean.unicodeScalars.last { $0.properties.generalCategory != .nonspacingMark }.map(Self.isIndexed) ?? false
             let quoted = forms.map { "\"\($0)\"\(open && last ? "*" : "")" }
             let term = quoted.count == 1 ? quoted[0] : "(\(quoted.joined(separator: " OR ")))"
             if !out.contains(term) { out.append(term) }

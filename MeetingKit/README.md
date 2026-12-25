@@ -89,8 +89,9 @@ meetings doctor                             # what is there and what is missing
   to other computers is refused. A number like `[12]` in a summary is the `id` of the line it came from. When the
   transcript is replaced later, `summary` and `show` say that these numbers no longer fit.
 - **Check a summary before you rely on it.** What is missing or doubtful stands at its top: holes in the transcript,
-  points without a line, things the model noted on the way and then left out, and names that nobody said. That last
-  one is a guess from capital letters. It misses some, mostly in German, where every noun has one.
+  a server that does not show that the model read the whole text, points without a line, things the model noted on
+  the way and then left out, and names that nobody said. That last one is a guess from capital letters. It misses
+  some, mostly in German, where every noun has one.
 - **Search** keeps a copy of the text in one SQLite file in `~/Library/Caches/MeetingKit` (on Linux
   `~/.cache/MeetingKit`), or in the folder in `MEETINGS_CACHE`. It holds what people said, so treat it like the
   meetings. It may be deleted at any time: the next search builds it again.
