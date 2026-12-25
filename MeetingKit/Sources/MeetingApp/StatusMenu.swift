@@ -7,12 +7,14 @@ import MeetingKit
 final class StatusMenu: NSObject, NSMenuDelegate {
     private let model: AppModel
     private let item: NSStatusItem
+    private let showWindow: @MainActor () -> Void
     /// Kept, because the time in it goes on while the menu is open.
     private var stateLine: NSMenuItem?
     private var symbol = ""
 
-    init(model: AppModel) {
+    init(model: AppModel, showWindow: @escaping @MainActor () -> Void) {
         self.model = model
+        self.showWindow = showWindow
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
         let menu = NSMenu()
@@ -65,7 +67,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         }
         if !state.troubles.isEmpty {
             let count = state.troubles.count
-            add(menu, count == 1 ? "Show the Problem\u{2026}" : "Show \(count) Problems\u{2026}") { [weak self] in self?.showTroubles() }
+            add(menu, count == 1 ? "Show the Problem\u{2026}" : "Show \(count) Problems\u{2026}", showWindow)
         }
         menu.addItem(.separator())
 
@@ -83,6 +85,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
                 add(menu, "Start Recording", key: "r") { model.startRecording() }
             }
         }
+        add(menu, "Show the Live Window", key: "l", showWindow)
         menu.addItem(.separator())
 
         addMeetings(menu, state)
@@ -106,16 +109,6 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             add(menu, "Write the Summary of \(quoted(title))") { model.summarise(missing.id) }
         }
         menu.addItem(.separator())
-    }
-
-    private func showTroubles() {
-        let alert = NSAlert()
-        alert.messageText = "This went wrong"
-        alert.informativeText = model.state.troubles.joined(separator: "\n\n")
-        alert.addButton(withTitle: "Remove from the Menu")
-        alert.addButton(withTitle: "Keep")
-        NSApplication.shared.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn { model.dismissTroubles() }
     }
 
     // MARK: items that run a closure

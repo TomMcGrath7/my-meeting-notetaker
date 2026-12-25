@@ -10,18 +10,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let model = AppModel()
     private var menu: StatusMenu?
     private var question: QuestionPanel?
+    private var live: LiveWindow?
     private var isQuitting = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.mainMenu = Self.mainMenu()
-        menu = StatusMenu(model: model)
+        let live = LiveWindow(model: model)
+        self.live = live
+        menu = StatusMenu(model: model, showWindow: { live.show() })
         question = QuestionPanel(model: model)
-        model.changed = { [weak self] _ in self?.changed() }
+        model.changed = { [weak self] old in self?.changed(from: old) }
         model.start()
     }
 
-    private func changed() {
+    private func changed(from old: DirectorState) {
         menu?.update()
+        live?.update(from: old)
         question?.update()
     }
 
@@ -37,6 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
         }
         isQuitting = true
+        model.notes.save()
         let director = model.director
         Task {
             // Up to half a minute, for the last words.

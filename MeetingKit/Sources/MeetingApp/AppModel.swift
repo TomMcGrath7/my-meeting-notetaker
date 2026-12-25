@@ -8,6 +8,9 @@ import MeetingMac
 @MainActor
 final class AppModel: ObservableObject {
     @Published private(set) var state = DirectorState()
+    /// What the live window shows: the recording that runs, and after its end the last one until the next begins.
+    @Published private(set) var recording = RecordingState()
+    let notes = Notes()
     /// Called after each change of `state`, with the state before it.
     var changed: ((DirectorState) -> Void)?
 
@@ -43,6 +46,12 @@ final class AppModel: ObservableObject {
     private func take(_ new: DirectorState) {
         let old = state
         state = new
+        if let now = new.recording {
+            recording = now
+            if let id = now.meeting, let files = try? director.store.files(id) { notes.open(files.notes) }
+        } else if recording.phase != .idle, recording.phase != .stopped {
+            recording.phase = .stopped
+        }
         if new.isRecording || new.work != nil {
             power.keepAwake("A meeting is being recorded or summarised")
         } else {
