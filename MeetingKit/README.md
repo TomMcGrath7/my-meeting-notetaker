@@ -128,9 +128,9 @@ for action in watcher.handle(.micUsers(users), at: now) { ... }   // also .tick 
   event, which may be joined up to 15 minutes early, or the calendar has a next event for it. If a browser is gone
   for 5 s and comes back when the next event begins, it asks whether this is the next call, and records on until
   there is an answer. It asks the same when a call that belongs to the next event joins the recording of a meeting
-  in a room, or of one that went on without its app. That app is not named as part of the recording before the owner
-  says "go on". The question goes when the next event is over or cancelled. A browser that never lets go stays one
-  recording, and so do two calls that run at the same time.
+  in a room, or of one that went on without its app. That app is not named as part of the recording until the owner
+  says "go on" or the question goes, which it does when the next event is over or cancelled. A browser that never
+  lets go stays one recording, and so do two calls that run at the same time.
 - **The ticks are its clock.** Only a tick can set the time back. Anything else that comes with an earlier time is
   taken as late news and counts from the last tick.
 - `CallWatcher.Settings` holds all these times, and `rules`: `ask`, `always` or `never` for each app, by the
