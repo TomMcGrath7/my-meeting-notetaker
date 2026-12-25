@@ -25,8 +25,8 @@ LANGUAGES = {k: k for k in "en nl de es fr it pt tr ru ar hi ko uk pl sv cs no d
 LANGUAGES.update(ja="ja-JP", vi="vi-VN", zh="zh-CN")
 
 QUIET = 0.0004  # Below this nothing is speech.
-LOUDER = 1.8  # Speech is so many times louder than the quietest moment of the last FLOOR blocks.
-FLOOR = 150
+LOUDER = 1.8  # Speech is so many times louder than the quietest tenth of a second in the last FLOOR seconds.
+FLOOR = 15.0
 BEHIND = 1.2  # The model has heard everything but, at most, the newest so many seconds.
 BEFORE = 0.5  # Sound kept from before the first loud block. Without a moment before it the model loses the first words.
 AFTER = 3.0  # So much quiet after the last words and the stream is closed.
@@ -83,7 +83,7 @@ class Side:
         self.cut = 0  # So many pieces of what the stream heard were already said in a line.
         self.end = 0.0  # Everything up to here was given to this object.
         self.loud_until = 0.0
-        self.levels = deque([QUIET / LOUDER] * FLOOR, maxlen=FLOOR)
+        self.levels = deque([(0.0, QUIET / LOUDER)])  # The time and level of quiet moments.
         self.before = self.nothing = numpy.zeros(int(BEFORE * RATE), numpy.float32)
         self.shown = ""
         self.said_until = 0.0  # The end of the last line or `heard`.
@@ -95,6 +95,7 @@ class Side:
             self.close()  # Sound is missing: what comes now does not belong to the line before.
             self.end = self.said_until = start
             self.before = self.nothing
+            self.levels = deque([(start, QUIET / LOUDER)])
         self.end = start + len(sound) / RATE
         if self.loud(sound):
             self.loud_until = self.end
@@ -106,8 +107,7 @@ class Side:
             sound = self.np.concatenate([self.before, sound])
             self.base = self.end - len(sound) / RATE
             self.stream, self.cut = self.model.create_stream(), 0
-            if self.language:
-                self.stream.set_option("language", LANGUAGES.get(self.language, self.language))
+            self.stream.set_option("language", LANGUAGES.get(self.language, self.language or "auto"))
         self.stream.accept_waveform(RATE, sound)
         self.listen()
         if self.end - self.loud_until > AFTER and not self.shown:
@@ -115,9 +115,12 @@ class Side:
 
     def loud(self, sound):
         """Louder than the room has been at its quietest lately. A side that only hums costs no work this way."""
-        level = float(self.np.sqrt(self.np.mean(sound * sound)))
-        loud = level >= LOUDER * min(self.levels)
-        self.levels.append(max(level, QUIET / LOUDER))
+        tenth = RATE // 10
+        levels = [float(self.np.sqrt(self.np.mean(p * p))) for p in (sound[i:i + tenth] for i in range(0, len(sound), tenth))]
+        loud = max(levels) >= LOUDER * min(level for _, level in self.levels)
+        self.levels.append((self.end, max(min(levels), QUIET / LOUDER)))
+        while self.levels[0][0] < self.end - FLOOR:
+            self.levels.popleft()
         return loud
 
     def listen(self):
@@ -274,7 +277,7 @@ def self_test(options):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", required=True, help="the unpacked folder of " + MODEL)
-    p.add_argument("--language", help="en, nl, de, es, ...; without it the model finds out")
+    p.add_argument("--language", choices=sorted(LANGUAGES), help="when the app names none; without it the model finds out")
     p.add_argument("--threads", type=int, default=2, help="processor cores to use; more than 2 gains little and takes them from the call")
     p.add_argument("--self-test", action="store_true")
     options = p.parse_args()
