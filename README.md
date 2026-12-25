@@ -198,7 +198,9 @@ silence is what breaks it: on an 80-minute, one-sided Spanish call, 5-minute
 chunks that were mostly silence came back as hundreds of "Sisa. SISA. Sasi…"
 and an invented dialogue about a market crash, while the same audio in short
 chunks came back as what was said. A filter then replaces any decoder loop
-that still gets through with `[…]`.
+that still gets through with `[…]`. Talk that goes on for longer than a chunk is
+cut in a pause between two words; only talk without any pause is cut at the full
+length.
 
 **Never run `speech transcribe` on a whole long file** (checked 2026-11-13 on a 14-minute,
 noisy, multi-person room recording). Whisper looped on one phrase and kept about 1160 of
@@ -217,12 +219,21 @@ the ones a provided transcript uses, differ by mode:
   longer chunks (feeding it ~700 words / 300s makes it dump the whole chunk into
   the first ~140s), so it needs a tighter window.
 
-Pass `--align-chunk N` to override. If a chunk still collapses, notetaker prints
-a `⚠️ … collapsed` warning to stderr; add `--strict` to make that a hard failure
-(non-zero exit) instead of continuing with unreliable timestamps.
+Pass `--align-chunk N` to override.
 
-A provided transcript is untimed, so it is first split across chunks by word
-count. Where a chunk got more text than its audio holds, the aligner crushes the
+**What came back is checked**, in whichever way the words were made. A `⚠️` line on
+stderr names the chunk and its time in the recording when
+
+- its words all sit in the front of the window (`collapsed`): their times, and so
+  their speakers, cannot be trusted;
+- the aligner gave no time for the last words of the text (it stops without saying
+  so). They are kept, spread over the rest of the chunk;
+- ten seconds or more sounded like speech and not one word came out.
+
+`--strict` makes each of these a hard failure (non-zero exit).
+
+A provided transcript is untimed, so it is first split across chunks by time.
+Where a chunk got more text than its audio holds, the aligner crushes the
 excess into a tail of zero-length words; a second pass moves that tail into the
 next chunk's text and re-aligns just those two chunks, at most twice
 (`--realign-passes N`, `0` turns it off; chunks already covering 90% of their

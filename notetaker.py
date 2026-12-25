@@ -212,6 +212,7 @@ class Word:
     text: str
     start: float
     end: float
+    blur: float = 0.0  # how far off the times may be, when they are guessed
 
 @dataclass
 class Segment:
@@ -234,7 +235,9 @@ class Pipeline:
         return json.dumps({
             "audio": self.audio,
             "turns": [asdict(t) for t in self.turns],
-            "words": [asdict(w) for w in self.words],
+            # what is not set stays out: there are thousands of these
+            "words": [{k: v for k, v in asdict(w).items()
+                       if v or k in ("text", "start", "end")} for w in self.words],
             "segments": [asdict(s) for s in self.segments],
             "label_map": self.label_map,
         }, indent=2)
@@ -393,12 +396,11 @@ def run_align(wav: Path, model: str, language: str | None,
         return NO_TEXT
 
 class AlignmentCollapse(RuntimeError):
-    """Raised (only under strict mode) when one or more align chunks collapse —
-    i.e. the aligner piled a chunk's words into the front of its window, so the
-    timestamps there can't be trusted for speaker attribution."""
+    """Raised (only under strict mode) when what came back for one or more chunks
+    can't be trusted: see checked()."""
 
 # Second pass for force-align (plan 321). A pasted transcript is untimed, so the
-# first pass splits it by word COUNT; where the speaking rate drifts, a chunk
+# first pass splits it by TIME; where the speaking rate drifts, a chunk
 # gets more text than its audio holds and the aligner crushes the excess into a
 # tail of zero-length words (the timestamp quantum is 0.08s, so "under 0.05s"
 # means zero). Those words were really spoken in the next chunk: the second pass
@@ -422,6 +424,8 @@ class AlignChunk:
     length: float
     words: list[Word]          # chunk-local times, as the aligner returned them
     text: list[str] | None = None   # transcript words sent (force-align only)
+    said: str = ""             # the text the aligner had to find the times for
+    pieces: list[Piece] | None = None   # for a chunk of spliced speech: what is in it
 
     @property
     def coverage(self) -> float:
@@ -449,8 +453,112 @@ def collapsed_tail(words: list[Word]) -> int | None:
     return None
 
 def _stitch(chunks: list[AlignChunk]) -> list[Word]:
-    return [Word(text=w.text, start=w.start + c.start, end=w.end + c.start)
-            for c in chunks for w in c.words]
+    """The words of all chunks, at their time in the recording."""
+    out = []
+    for c in chunks:
+        for w in c.words:
+            if c.pieces:
+                # The whole word goes where its middle is: one that runs over a splice
+                # would otherwise last as long as the silence that was cut out there.
+                mid = (w.start + w.end) / 2.0
+                start, end = (unsplice_time(t, c.pieces, mid) for t in (w.start, w.end))
+            else:
+                start, end = w.start + c.start, w.end + c.start
+            out.append(replace(w, start=start, end=end))
+    return out
+
+# `speech align` prints the text it heard on this line, and then looks for the time
+# of each word in it. The text may have line ends of its own.
+_TRANSCRIPTION = re.compile(r"^Transcription: (.*?)(?=\n(?:Loading |Aligning|Alignment took"
+                            r"|\[[\d.]+s - )|\Z)", re.M | re.S)
+
+def parse_transcription(raw: str) -> str:
+    m = _TRANSCRIPTION.search(raw)
+    return m.group(1).strip() if m else ""
+
+# A word as the aligner counts them: between spaces, and in a script without spaces
+# every character.
+_ASIAN = "\u3040-\u30ff\u3400-\u9fff"
+_UNIT = re.compile(rf"[{_ASIAN}][^\w\s]*|[^\s{_ASIAN}]+")
+
+def lost_words(said: str, words: list[Word]) -> list[str]:
+    """The end of `said` that did not come back. `speech align` gives up without a
+    word when it cannot time the rest of a chunk: too little sound left, or ten
+    tries. Compared by letters, since words may be cut in another way, and followed
+    from the start, since some may come back twice: a count would hide the loss."""
+    units = _UNIT.findall(said)
+    sent = "".join(map(_word_key, units))
+    got = "".join(_word_key(w.text) for w in words)
+    i = j = 0
+    while j < len(got):
+        same = len(os.path.commonprefix((sent[i:], got[j:])))
+        i, j = i + same, j + same
+        # At a second try the aligner may begin a few words back.
+        again = got[j:j + 8]
+        back = sent.rfind(again, 0, i + len(again) - 1) if again else -1
+        if back < 0:
+            break
+        i = back
+    timed = i + len(got) - j
+    starts = itertools.accumulate((len(_word_key(u)) for u in units), initial=0)
+    lost = [u for u, at in zip(units, starts) if at >= timed]
+    return lost if any(map(_word_key, lost)) else []
+
+def spread(texts: list[str], start: float, end: float) -> list[Word]:
+    """Words of which only the stretch is known, each with its share by letters."""
+    letters = [len(_word_key(t)) for t in texts]
+    ends = [start + max(0.0, end - start) * n / max(1, sum(letters))
+            for n in itertools.accumulate(letters, initial=0)]
+    return [Word(t, a, b, blur=min(2.0, max(0.0, end - start) * 0.15))
+            for t, a, b in zip(texts, ends, ends[1:])]
+
+EMPTY_SPEECH = 10.0      # so many seconds of speech without one word is worth a line
+
+def _is_hole(c: AlignChunk) -> bool:
+    """Speech was heard, and the recogniser made nothing of it."""
+    return bool(c.pieces and not c.words and not _word_key(c.said)
+                and sum(p.length for p in c.pieces) >= EMPTY_SPEECH)
+
+def checked(chunks: list[AlignChunk], option: str, seconds: float,
+            strict: bool) -> list[AlignChunk]:
+    """Looks at what came back before anybody believes it, and tells about it:
+    words that were lost (they are put back, with guessed times), words that all
+    sit in the front of the window, speech without any words. `strict` makes that
+    an error. `option` is the flag that makes the chunks smaller."""
+    n, out = len(chunks), []
+    bad = dict.fromkeys(("collapsed", "lost words", "have no words"), 0)
+    def tell(i: int, what: str) -> None:
+        print(f"  ⚠️  chunk {i + 1}/{n}, from {hhmmss(chunks[i].start)}: {what}",
+              file=sys.stderr)
+    for i, c in enumerate(chunks):
+        # A healthy chunk spreads its words across the window. When the aligner
+        # overloads it dumps everything into the front, leaving the tail empty,
+        # which scrambles speaker attribution.
+        if c.words and c.length > 30 and c.coverage < 0.6:
+            bad["collapsed"] += 1
+            tell(i, f"{len(c.words)} words collapsed into "
+                    f"{max(w.end for w in c.words):.0f}s of a {c.length:.0f}s window "
+                    f"— timestamps unreliable here"
+                    + ("" if c.pieces else " (unless nobody speaks in the rest)"))
+        if _is_hole(c):
+            bad["have no words"] += 1
+            tell(i, f"no words in {c.length:.0f}s of what sounds like speech")
+        lost = lost_words(c.said, c.words)
+        if lost:
+            bad["lost words"] += 1
+            tell(i, f"the aligner gave no time for the last {len(lost)} words. They are "
+                    f"kept, with guessed times, so their speaker may be wrong")
+            after = min(max((w.end for w in c.words), default=0.0), c.length)
+            c = replace(c, words=c.words + spread(lost, after, c.length))
+        out.append(c)
+    found = ", ".join(f"{k}/{n} chunks {what}" for what, k in bad.items() if k)
+    if found:
+        print(f"  ⚠️  {found} — try a smaller {option} (current {seconds:.0f}s)",
+              file=sys.stderr)
+        if strict:
+            raise AlignmentCollapse(f"{found} at {seconds:.0f}s. Re-run with a smaller "
+                                    f"{option}, or drop --strict to accept that")
+    return out
 
 def align_words(wav: Path, model: str, language: str | None,
                 transcript: str | None = None,
@@ -471,12 +579,13 @@ def align_words(wav: Path, model: str, language: str | None,
     """
     dur = _wav_duration(wav)
     if dur <= chunk_seconds + 1.0:
-        words = parse_align(run_align(wav, model, language, transcript))
+        raw = run_align(wav, model, language, transcript)
+        one = [AlignChunk(0.0, dur, parse_align(raw),
+                          transcript.split() if transcript else None,
+                          transcript or parse_transcription(raw))]
         if trace is not None:
-            one = AlignChunk(0.0, dur, words,
-                             transcript.split() if transcript else None)
-            trace.update(first=[one], final=[one], passes=[])
-        return words
+            trace.update(first=one, final=one, passes=[])
+        return _stitch(checked(one, "--align-chunk", chunk_seconds, strict))
 
     n = int(dur // chunk_seconds) + (1 if dur % chunk_seconds else 0)
     text_words = transcript.split() if transcript else None
@@ -485,14 +594,19 @@ def align_words(wav: Path, model: str, language: str | None,
     def align_chunk(i: int, a: int = 0, b: int = 0) -> AlignChunk:
         start = i * chunk_seconds
         length = min(chunk_seconds, dur - start)
-        _cut_wav(wav, start, length, tmp)
         sent = text_words[a:b] if text_words is not None else None
-        local = parse_align(run_align(tmp, model, language,
-                                      " ".join(sent) if sent else None))
-        return AlignChunk(start, length, local, sent)
+        if sent == []:        # without a text it would be transcribed instead
+            return AlignChunk(start, length, [], sent)
+        _cut_wav(wav, start, length, tmp)
+        text = " ".join(sent) if sent else None
+        raw = run_align(tmp, model, language, text)
+        return AlignChunk(start, length, parse_align(raw), sent,
+                          text or parse_transcription(raw))
 
-    bounds = ([(i * len(text_words)) // n for i in range(n + 1)]
-              if text_words is not None else None)
+    # By time and not by chunk: the last one is shorter, and an equal share of the
+    # text would move all words before it.
+    bounds = ([round(len(text_words) * min(i * chunk_seconds, dur) / dur)
+               for i in range(n + 1)] if text_words is not None else None)
     chunks: list[AlignChunk] = []
     total = 0
     for i in range(n):
@@ -525,29 +639,13 @@ def align_words(wav: Path, model: str, language: str | None,
         for j in redo:
             chunks[j] = align_chunk(j, bounds[j], bounds[j + 1])
 
-    # Collapse guard: a healthy chunk spreads its words across the window.
-    # When the aligner overloads it dumps everything into the front, leaving
-    # the tail empty — that scrambles speaker attribution, so flag it loudly.
-    squashed = 0
-    for i, c in enumerate(chunks):
-        if c.words and c.length > 30 and c.coverage < 0.6:
-            squashed += 1
-            print(f"  ⚠️  chunk {i + 1}/{n}: {len(c.words)} words collapsed into "
-                  f"{max(w.end for w in c.words):.0f}s of a {c.length:.0f}s window "
-                  f"— timestamps unreliable here", file=sys.stderr)
     if trace is not None:
         trace.update(first=first, final=chunks, passes=passes)
     try:
         tmp.unlink()
     except OSError:
         pass
-    if squashed:
-        print(f"  ⚠️  {squashed}/{n} chunks collapsed — try a smaller "
-              f"--align-chunk (current {chunk_seconds:.0f}s)", file=sys.stderr)
-        if strict:
-            raise AlignmentCollapse(
-                f"{squashed}/{n} align chunks collapsed at {chunk_seconds:.0f}s")
-    return _stitch(chunks)
+    return _stitch(checked(chunks, "--align-chunk", chunk_seconds, strict))
 
 def chunks_from_words(words: list[Word], dur: float,
                       chunk_seconds: float) -> list[AlignChunk]:
@@ -640,6 +738,7 @@ VAD_CHUNK_SECONDS = 60.0
 VAD_PAD = 0.5           # seconds kept either side of each detected stretch
 VAD_MERGE_GAP = 1.5     # stretches closer than this are one stretch
 SPLICE_GAP = 0.4        # silence put between spliced stretches in a chunk
+MIN_PIECE = 2.0         # a cut leaves no piece shorter than this: too short to be heard well
 VAD_NORMALISE = "dynaudnorm=f=250:g=15:m=30"
 
 def run_vad(wav: Path) -> str:
@@ -685,26 +784,49 @@ class Piece:
     start: float       # where it starts in the recording
     length: float
 
+def _pauses(heard: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """The silences between the stretches the VAD found."""
+    out, last = [], math.inf
+    for s, e in sorted(heard):
+        if s > last:
+            out.append((last, s))
+        last = e if last == math.inf else max(last, e)
+    return out
+
+def _cut_at(s: float, e: float, longest: float,
+            pauses: list[tuple[float, float]]) -> float:
+    """Where the stretch s..e, longer than a chunk, is cut: in the middle of the
+    longest pause in the last third of the chunk. A word that is cut in two is heard
+    twice or not at all. Only talk without any pause is cut at the full length."""
+    last = min(s + longest, e - min(MIN_PIECE, longest / 3))
+    middles = [(b - a, (a + b) / 2) for a, b in pauses
+               if s + longest * 2 / 3 <= (a + b) / 2 <= last]
+    return max(middles)[1] if middles else last
+
 def plan_splices(regions: list[tuple[float, float]],
                  chunk_seconds: float = VAD_CHUNK_SECONDS,
-                 gap: float = SPLICE_GAP) -> list[list[Piece]]:
+                 gap: float = SPLICE_GAP,
+                 heard: list[tuple[float, float]] = ()) -> list[list[Piece]]:
     """Pack speech stretches into chunks of at most ~chunk_seconds of audio.
-    A stretch longer than a chunk is cut into chunk-sized pieces."""
+    A stretch longer than a chunk is cut at a pause in `heard`, the stretches as
+    the VAD found them (`regions` are those widened and joined)."""
     if chunk_seconds <= 0:
         raise ValueError(f"chunk_seconds must be positive, got {chunk_seconds}")
     chunks: list[list[Piece]] = []
     cur: list[Piece] = []
     used = 0.0
+    pauses = _pauses(heard)
     for s, e in regions:
         while e - s > 1e-6:
-            length = min(e - s, chunk_seconds)
+            stop = e if e - s <= chunk_seconds else _cut_at(s, e, chunk_seconds, pauses)
+            length = stop - s
             need = length + (gap if cur else 0.0)
             if cur and used + need > chunk_seconds:
                 chunks.append(cur)
                 cur, used, need = [], 0.0, length
             cur.append(Piece(at=used + (need - length), start=s, length=length))
             used += need
-            s += length
+            s = stop
     if cur:
         chunks.append(cur)
     return chunks
@@ -727,12 +849,14 @@ def write_splice(wav: Path, pieces: list[Piece], out: Path) -> Path:
             written += len(frames) // (width * ch)
     return out
 
-def unsplice_time(t: float, pieces: list[Piece]) -> float:
+def unsplice_time(t: float, pieces: list[Piece], by: float | None = None) -> float:
     """Chunk time → recording time. A time in the silence between two pieces
-    belongs to the piece before it (clamped to that piece's end)."""
+    belongs to the piece before it (clamped to that piece's end). `by` is the time
+    that says which piece it is, when that is not `t` itself."""
+    by = t if by is None else by
     best = pieces[0]
     for p in pieces:
-        if p.at <= t:
+        if p.at <= by:
             best = p
         else:
             break
@@ -740,7 +864,7 @@ def unsplice_time(t: float, pieces: list[Piece]) -> float:
 
 def transcribe_speech(wav: Path, model: str, language: str | None,
                       chunk_seconds: float = VAD_CHUNK_SECONDS,
-                      progress=None) -> list[Word] | None:
+                      progress=None, strict: bool = False) -> list[Word] | None:
     """Transcribe only the speech in `wav`. Returns None when the VAD finds no
     speech at all, so the caller can fall back to plain chunking rather than
     return an empty transcript for a recording that is merely very quiet."""
@@ -749,38 +873,36 @@ def transcribe_speech(wav: Path, model: str, language: str | None,
     try:
         sh(["ffmpeg", "-y", "-i", str(wav), "-af", VAD_NORMALISE,
             "-ac", "1", "-ar", "16000", "-f", "wav", str(norm)], capture=True)
-        regions = pad_regions(parse_vad(run_vad(norm)), dur)
+        heard = parse_vad(run_vad(norm))
     finally:
         try:
             norm.unlink()
         except OSError:
             pass
+    regions = pad_regions(heard, dur)
     if not regions:
         return None
-    chunks = plan_splices(regions, chunk_seconds)
+    plan = plan_splices(regions, chunk_seconds, heard=heard)
     speech = sum(e - s for s, e in regions)
     print(f"  speech: {speech/60:.1f} of {dur/60:.0f} min "
-          f"→ {len(chunks)} chunks of ≤{chunk_seconds:.0f}s")
-    words: list[Word] = []
+          f"→ {len(plan)} chunks of ≤{chunk_seconds:.0f}s")
+    chunks: list[AlignChunk] = []
     tmp = wav.parent / "_speech_chunk.wav"
     try:
-        for i, pieces in enumerate(chunks):
+        for i, pieces in enumerate(plan):
             write_splice(wav, pieces, tmp)
-            for w in parse_align(run_align(tmp, model, language)):
-                mid = (w.start + w.end) / 2.0
-                start = unsplice_time(w.start, pieces)
-                end = unsplice_time(w.end, pieces)
-                if end < start:   # a word straddling a splice: keep it where its middle is
-                    start = end = unsplice_time(mid, pieces)
-                words.append(Word(text=w.text, start=start, end=end))
+            raw = run_align(tmp, model, language)
+            chunks.append(AlignChunk(pieces[0].start, pieces[-1].at + pieces[-1].length,
+                                     parse_align(raw), said=parse_transcription(raw),
+                                     pieces=pieces))
             if progress:
-                progress(i + 1, len(chunks), len(words))
+                progress(i + 1, len(plan), sum(len(c.words) for c in chunks))
     finally:
         try:
             tmp.unlink()
         except OSError:
             pass
-    return words
+    return _stitch(checked(chunks, "--vad-chunk", chunk_seconds, strict))
 
 # A backstop for the loops that still get through: a long run of short words
 # made of a handful of letters, most of them different ("Sisa. SISA. Sasi.
@@ -2370,11 +2492,18 @@ def cmd_check(args):
         raw_a = run_align(wav, args.model, args.language)
     print(raw_a[:800])
     words = parse_align(raw_a)
-    print(f"\n--> parsed {len(words)} words (this chunk); first 10:")
+    print(f"\n--> parsed {len(words)} words (this chunk), "
+          f"{len(lost_words(parse_transcription(raw_a), words))} without a time; first 10:")
     print("    " + " ".join(w.text for w in words[:10]))
-    if not turns or not words:
+    if raw_a == NO_TEXT:
+        print("\n*** The recogniser heard no words in this file. Try one with speech. ***")
+    elif not turns or not words:
         print("\n*** A parser returned nothing. Adjust parse_diarize/parse_align "
               "to match the raw output above. ***")
+    elif not parse_transcription(raw_a):
+        print("\n*** The recogniser's own text (`Transcription: ...`) is not in the raw "
+              "output above, so `run` cannot notice words that the aligner loses. "
+              "Adjust _TRANSCRIPTION. ***")
 
 # The default models, and the only place that chooses them: process.sh and
 # DropMemo send a model when a person picked one and nothing otherwise, and
@@ -2563,10 +2692,19 @@ def transcribe_primary(src: Path, out_dir: Path, args,
     # is split across chunks by duration, which only holds on the plain
     # timeline, so --transcript (and --no-vad) keep the fixed chunks.
     if not fixed_chunks:
+        idle = [flag for flag, given in (
+            ("--align-chunk", args.align_chunk), ("--align-report", args.align_report),
+            ("--realign-passes", args.realign_passes != REALIGN_PASSES)) if given]
+        if idle:
+            print(f"note: {', '.join(idle)} only counts for fixed windows (--transcript or "
+                  f"--no-vad). Here --vad-chunk sets the size.", file=sys.stderr)
         print("• finding speech…")
-        words = transcribe_speech(wav, args.model, args.language,
-                                  chunk_seconds=args.vad_chunk,
-                                  progress=progress)
+        try:
+            words = transcribe_speech(wav, args.model, args.language,
+                                      chunk_seconds=args.vad_chunk,
+                                      progress=progress, strict=args.strict)
+        except AlignmentCollapse as e:
+            sys.exit(f"error: {e}.")
         if words is None:
             print("  no speech found by the VAD; transcribing the whole file")
     if words is None:
@@ -2582,8 +2720,7 @@ def transcribe_primary(src: Path, out_dir: Path, args,
         except AlignmentCollapse as e:
             if args.align_report:
                 print_align_trace(trace, turns)
-            sys.exit(f"error: {e}. Re-run with a smaller --align-chunk, or drop "
-                     f"--strict to accept the unreliable timestamps.")
+            sys.exit(f"error: {e}.")
         if args.align_report:
             print_align_trace(trace, turns)
     if not transcript_text:
@@ -2964,9 +3101,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "meaning, where the two recordings disagree, and rank "
                         "by word overlap alone (a poor test)")
     r.add_argument("--align-chunk", type=float, default=None,
-                   help=f"seconds of audio per alignment chunk (default "
-                        f"{int(ALIGN_CHUNK_SECONDS)} transcribing, "
-                        f"{int(ALIGN_CHUNK_SECONDS_FORCED)} with --transcript, since "
+                   help=f"seconds of audio per fixed window: with --no-vad (default "
+                        f"{int(ALIGN_CHUNK_SECONDS)}) or --transcript (default "
+                        f"{int(ALIGN_CHUNK_SECONDS_FORCED)}, since "
                         f"the forced aligner overloads on longer chunks). speech "
                         f"align only handles a few minutes per call, so long files "
                         f"are chunked + stitched.")
@@ -2982,8 +3119,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="skip transcript_en.md, the English translation written "
                         "when the memo is not in English")
     r.add_argument("--strict", action="store_true",
-                   help="fail the run (non-zero exit) if any alignment chunk "
-                        "collapses, instead of emitting a warning and continuing")
+                   help="fail the run (non-zero exit) if any chunk of the main "
+                        "recording collapses, loses words or has speech without "
+                        "words, instead of emitting a warning and continuing")
     r.add_argument("--realign-passes", type=int, default=REALIGN_PASSES,
                    help=f"with --transcript: times a chunk whose tail collapsed "
                         f"gets its text boundary moved and is re-aligned with its "

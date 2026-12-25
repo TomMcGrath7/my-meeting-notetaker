@@ -54,6 +54,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import warnings
@@ -373,6 +374,89 @@ class TestAlignWords(unittest.TestCase):
         err = io.StringIO()
         with redirect_stderr(err), self.assertRaises(N.AlignmentCollapse):
             N.align_words(Path("x.wav"), "1.7B", "en", chunk_seconds=100, strict=True)
+
+    def _shares(self, words, dur, chunk):
+        """How many words of a transcript each chunk gets."""
+        self._install(dur=dur, per_chunk=lambda txt: [(i, i + 1, w) for i, w in
+                                                      enumerate((txt or "HEARD").split())])
+        with redirect_stderr(io.StringIO()):
+            got = N.align_words(Path("x.wav"), "1.7B", "en", chunk_seconds=chunk,
+                                transcript=" ".join(f"w{i}" for i in range(words)),
+                                realign_passes=0)
+        self.assertEqual([w.text for w in got], [f"w{i}" for i in range(words)])
+        return [len((sent or "").split()) for sent in self.seen_text]
+
+    def test_transcript_split_follows_duration(self):
+        """Every chunk used to get the same share, also a last one of ten seconds."""
+        self.assertEqual(self._shares(130, dur=130, chunk=120), [120, 10])
+        self.assertEqual(self._shares(100, dur=300, chunk=120), [40, 40, 20])
+
+    def test_a_chunk_without_a_share_of_the_text_is_not_transcribed(self):
+        # The last chunk is 1.5s long: no word falls into it, and without a text the
+        # tool would write down what it hears there. The words would be there twice.
+        self.assertEqual(self._shares(12, dur=241.5, chunk=120), [6, 6])
+
+    def test_words_the_aligner_dropped_are_kept(self):
+        for transcript in ("a b c d e f g h", None):     # ours, or what it heard itself
+            def per_chunk(txt):
+                return [(10.0 * i, 10.0 * i + 5, w) for i, w in enumerate("abc")]
+            self._install(dur=80, per_chunk=per_chunk)
+            align = N.run_align
+            N.run_align = lambda *a: "Transcription: a b c d e f g h\n" + align(*a)
+            err = io.StringIO()
+            with redirect_stderr(err):
+                words = N.align_words(Path("x.wav"), "1.7B", "en", transcript=transcript)
+            self.assertEqual([w.text for w in words], list("abcdefgh"))
+            self.assertIn("chunk 1/1", err.getvalue())
+            self.assertIn("last 5 words", err.getvalue())
+            # in the time that was left, in order, and known to be a guess
+            times = [t for w in words for t in (w.start, w.end)]
+            self.assertEqual(times, sorted(times))
+            self.assertEqual((words[3].start, words[-1].end), (25.0, 80.0))
+            self.assertEqual([bool(w.blur) for w in words], [False] * 3 + [True] * 5)
+            with redirect_stderr(io.StringIO()), self.assertRaises(N.AlignmentCollapse) as cm:
+                N.align_words(Path("x.wav"), "1.7B", "en", transcript=transcript, strict=True)
+            self.assertIn("lost words", str(cm.exception))
+
+
+class TestLostWords(unittest.TestCase):
+    """`speech align` gives up on the end of a chunk without saying so."""
+
+    def _lost(self, said, *got):
+        return " ".join(N.lost_words(said, [N.Word(w, 0, 1) for w in got]))
+
+    def test_the_end_that_did_not_come_back(self):
+        self.assertEqual(self._lost("We go home. Now!", "We", "go"), "home. Now!")
+        self.assertEqual(self._lost("We go home."), "We go home.")
+
+    def test_nothing_is_lost_when_only_the_marks_or_the_cuts_differ(self):
+        self.assertEqual(self._lost("Well - it is 3.5, now …", "well-", "it", "is", "3", "5", "now"), "")
+        self.assertEqual(self._lost("", "a"), "")
+        self.assertEqual(self._lost("...",), "")
+
+    def test_words_that_come_back_twice_do_not_hide_the_loss(self):
+        # eight words sent, eight back, and three are missing all the same
+        self.assertEqual(self._lost("one two three four five six seven eight",
+                                    *"one two three four two three four five".split()),
+                         "six seven eight")
+
+    def test_a_script_without_spaces_comes_back_by_the_character(self):
+        self.assertEqual(self._lost("\u6211\u4eec\u4e0b\u5468\u5f00\u4f1a\u3002", "\u6211", "\u4eec", "\u4e0b"),
+                         "\u5468 \u5f00 \u4f1a\u3002")
+
+    def test_the_text_is_found_between_the_progress_lines(self):
+        raw = ("Loading ASR model (1.7B): x\n  [100%] Ready\nTranscribing...\n"
+               "Transcription: first line\nand a second\nLoading MLX aligner: y\n"
+               "Aligning (MLX)...\n[0.00s - 0.50s] first\nAlignment took 1.16s\n")
+        self.assertEqual(N.parse_transcription(raw), "first line\nand a second")
+        # a text we gave is not printed, so there is nothing to find in the capture
+        self.assertEqual(N.parse_transcription((FIX / "align_sample.txt").read_text()), "")
+
+    def test_a_long_loop_does_not_take_long(self):
+        words = [N.Word(w, 0, 1) for w in ["Sisa", "sasi"] * 2000]
+        started = time.monotonic()
+        self.assertEqual(len(N.lost_words("Sisa sasi " * 4000, words)), 4000)
+        self.assertLess(time.monotonic() - started, 2)
 
 
 class TestRealignPass(unittest.TestCase):
@@ -1451,12 +1535,41 @@ class TestSpeechOnly(unittest.TestCase):
         for c in N.plan_splices(regions, chunk_seconds=60.0):
             self.assertLessEqual(c[-1].at + c[-1].length, 60.0 + 1e-6)
 
+    def test_a_long_stretch_is_cut_at_a_pause(self):
+        """It used to be cut every 60 seconds, in the middle of a word."""
+        # the longest pause of the last third counts, not the longer one before it
+        heard = [(0.5, 20.0), (22.0, 45.0), (45.2, 52.0), (52.6, 57.0), (57.1, 149.5)]
+        regions = N.pad_regions(heard, dur=150.0)
+        self.assertEqual(regions, [(0.0, 150.0)])
+        pieces = [p for c in N.plan_splices(regions, 60.0, heard=heard) for p in c]
+        self.assertAlmostEqual(pieces[0].length, 52.3)
+        # nothing is left out and nothing is there twice
+        self.assertEqual(pieces[0].start, 0.0)
+        for a, b in zip(pieces, pieces[1:]):
+            self.assertAlmostEqual(a.start + a.length, b.start)
+        self.assertAlmostEqual(pieces[-1].start + pieces[-1].length, 150.0)
+
+    def test_a_cut_leaves_no_sliver(self):
+        self.assertEqual([[(p.start, round(p.length, 3)) for p in c]
+                          for c in N.plan_splices([(0.0, 60.3)], chunk_seconds=60.0)],
+                         [[(0.0, 58.3)], [(58.3, 2.0)]])
+        # chunks as short as a sliver still come to an end
+        self.assertEqual(len(N.plan_splices([(0.0, 5.0)], chunk_seconds=1.0)), 5)
+
     def test_unsplice_time_maps_back_and_clamps_the_gap(self):
         pieces = [N.Piece(0.0, 100.0, 20.0), N.Piece(20.4, 300.0, 30.0)]
         self.assertAlmostEqual(N.unsplice_time(5.0, pieces), 105.0)
         self.assertAlmostEqual(N.unsplice_time(25.4, pieces), 305.0)
         # inside the 0.4s of spliced silence: the end of the piece before it
         self.assertAlmostEqual(N.unsplice_time(20.2, pieces), 120.0)
+
+    def test_a_word_stays_in_one_piece(self):
+        """One that ran over a splice lasted as long as the silence cut out there."""
+        pieces = [N.Piece(0.0, 100.0, 20.0), N.Piece(20.4, 700.0, 30.0)]
+        words = N._stitch([N.AlignChunk(100.0, 50.4, [N.Word("a", 19.0, 20.6),
+                                                      N.Word("b", 20.2, 21.0)], pieces=pieces)])
+        self.assertEqual([(w.text, round(w.start, 3), round(w.end, 3)) for w in words],
+                         [("a", 119.0, 120.0), ("b", 700.0, 700.6)])
 
     def test_pad_regions_drops_a_stretch_timed_past_the_end(self):
         # VAD said 20-21s of a 12s file; clamping made it (19.5, 12.0)
@@ -1483,21 +1596,23 @@ class TestSpeechOnly(unittest.TestCase):
             self.assertEqual(vals[50:90], [0] * 40)                # the gap
             self.assertEqual(vals[90:], list(range(500, 520)))     # 5.0-5.2s
 
-    def _run(self, vad_raw, align_rows):
+    def _run(self, vad_raw, align_rows, said=None, **kw):
         """transcribe_speech with the binaries stubbed;
-        align_rows(i) -> [(start, end, text)] for chunk i, in chunk time."""
+        align_rows(i) -> [(start, end, text)] for chunk i, in chunk time, and
+        said[i] the text that was heard in it."""
         calls = {"n": 0}
         def fake_align(wav, model, language, transcript=None):
             rows = align_rows(calls["n"])
             calls["n"] += 1
-            return "\n".join(f"[{s:.2f}s - {e:.2f}s] {t}" for s, e, t in rows)
+            heard = f"Transcription: {said[calls['n'] - 1]}\n" if said else ""
+            return heard + "\n".join(f"[{s:.2f}s - {e:.2f}s] {t}" for s, e, t in rows)
         with mock.patch.object(N, "sh", return_value=""), \
                 mock.patch.object(N, "run_vad", return_value=vad_raw), \
                 mock.patch.object(N, "run_align", side_effect=fake_align), \
                 mock.patch.object(N, "write_splice", side_effect=lambda w, p, o: o), \
                 mock.patch.object(N, "_wav_duration", return_value=4800.0), \
                 contextlib.redirect_stdout(io.StringIO()):
-            return N.transcribe_speech(Path("/x/audio.wav"), "1.7B", "es")
+            return N.transcribe_speech(Path("/x/audio.wav"), "1.7B", "es", **kw)
 
     def test_transcribe_speech_puts_words_back_on_the_real_timeline(self):
         # padded, the two stretches are 19.653-24.422 and 29.5-32.0, spliced
@@ -1510,6 +1625,51 @@ class TestSpeechOnly(unittest.TestCase):
 
     def test_no_speech_found_returns_none_for_the_fallback(self):
         self.assertIsNone(self._run("Detecting speech segments...\n[]\n", lambda i: []))
+
+    # two chunks of 41 seconds
+    TWO = '[{"start": 10, "end": 50}, {"start": 100, "end": 140}]'
+
+    def test_strict_covers_the_speech_only_path(self):
+        """The path every run takes had no check at all, and --strict did nothing."""
+        full, said = [(0, 1, "a"), (39, 40, "b")], ["a b", "a b"]
+        cases = ((lambda i: [(0, 1, "a"), (9, 10, "b")] if i else full, said, "collapsed"),
+                 (lambda i: [] if i else full, ["a b", ""], "have no words"),
+                 (lambda i: full, ["a b", "a b c d"], "lost words"))
+        for rows, heard, what in cases:
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertTrue(self._run(self.TWO, rows, heard))
+            self.assertIn(f"1/2 chunks {what}", err.getvalue())
+            self.assertIn("chunk 2/2, from 1:39", err.getvalue())
+            with redirect_stderr(io.StringIO()), self.assertRaises(N.AlignmentCollapse) as cm:
+                self._run(self.TWO, rows, heard, strict=True)
+            self.assertIn(what, str(cm.exception))
+            self.assertIn("--vad-chunk", str(cm.exception))
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self._run(self.TWO, lambda i: full, said, strict=True)
+        self.assertEqual(err.getvalue(), "")
+
+    def test_an_empty_chunk_does_not_end_the_run(self):
+        real = N.sh
+
+        def speech(cmd, **kw):
+            if cmd[1] != "align":
+                return ""
+            speech.n += 1
+            if speech.n == 2:
+                return real([sys.executable, "-c",
+                             "print('Error: no text to ' + 'align'); raise SystemExit(1)"])
+            return "[0.00s - 1.00s] a\n[39.00s - 40.00s] b"
+        speech.n = 0
+        vad = '[{"start": 10, "end": 50}, {"start": 100, "end": 140}, {"start": 200, "end": 240}]'
+        with mock.patch.object(N, "sh", speech), \
+                mock.patch.object(N, "run_vad", return_value=vad), \
+                mock.patch.object(N, "write_splice", side_effect=lambda w, p, o: o), \
+                mock.patch.object(N, "_wav_duration", return_value=4800.0), \
+                contextlib.redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            words = N.transcribe_speech(Path("/x/audio.wav"), "1.7B", "es")
+        self.assertEqual([round(w.start) for w in words], [10, 48, 200, 238])
 
 
 class TestDropLoops(unittest.TestCase):
