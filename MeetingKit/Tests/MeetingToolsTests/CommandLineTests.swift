@@ -247,6 +247,45 @@ import MeetingKit
         #expect(Set(checks.map { $0["text"]! }).count == checks.count, "\(checks)")
     }
 
+    /// Writing waits here until somebody turns the page.
+    private final class Page: @unchecked Sendable {  // `isTurned` is only touched under the lock.
+        private let change = NSCondition()
+        private var isTurned = false
+        func wait() {
+            change.lock(); defer { change.unlock() }
+            while !isTurned { change.wait() }
+        }
+        func turn() {
+            change.lock(); defer { change.unlock() }
+            isTurned = true
+            change.broadcast()
+        }
+    }
+
+    /// As behind `| less`: a full pipe, and nobody closes it.
+    @Test func aReaderWhoStopsReadingHoldsUpNothing() {
+        let page = Page(), read = Kept()
+        var stuck = Console(out: { _ in }, err: { page.wait(); read.add($0) })
+        stuck.tryOut = { _ in page.wait(); return true }
+        let (console, finish) = stuck.inBackground()
+        console.err("Ending.\n")
+        var taken = 0
+        while taken < 10_000, console.tryOut("a line\n") { taken += 1 }
+        #expect(taken == 1000)
+        #expect(read.text == "")
+        page.turn()
+        finish()
+        #expect(read.text == "Ending.\n")
+        #expect(!console.tryOut("a line\n"))
+    }
+
+    @Test func theDoctorLooksForOllamaWhereTheSettingsSay() async throws {
+        let ollama = FakeOllama.server { _, _ in [] }, address = ollama.address, b = Bench()
+        try SettingsFile(in: b.store.root).change { $0.summaryServer = address }
+        let said = await b.run("doctor")
+        #expect(said.out.contains("small:4b"), "\(said.out)")
+    }
+
     // MARK: the real program
 
     @Test func theRealProgramGivesResultsOnStdoutAndCodes() async throws {

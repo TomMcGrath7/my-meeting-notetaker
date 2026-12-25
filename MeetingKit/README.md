@@ -15,6 +15,48 @@ The core never imports a Mac framework. It gets everything from outside through 
 `Sources/MeetingKit/Model/` (`AudioSource`, `CalendarSource`, `LiveTranscriber`, `FinalTranscriber`,
 `TextModel`), so all decisions can be tested without a Mac, a model or a call.
 
+## How it works
+
+```
+  microphone in use        calendar
+  (MicUse)                 (MacCalendar, ICSCalendar)
+        \                   /
+         v                 v
+     CallWatcher: ask, record, stop?          settings.json
+                 |                                 |
+                 v                                 v
+  owner <--> Director <----------------------------+
+                 |
+                 v
+     RecordingSession <--- sound of both sides (CallSound)
+        |          \
+        |           +----> live engine, a program of its own (EngineProcess)
+        v                        |
+   me.wav, them.wav         transcript.jsonl
+                                 |
+     AfterCall: careful transcript (still to come), then summary.md (Ollama)
+```
+
+`Director` ties the parts together and is the only thing an app needs to talk to. It publishes one state for the
+window (`states`): a question, a recording, "is the call over?", the work on an earlier meeting, and what went
+wrong, as sentences. The owner's answers go back in with `answer`, `answerStop`, `startRecording` and `stopRecording`.
+
+```swift
+let calendar = MacCalendar { JoinLink.find(url: $0, location: $1, notes: $2)?.url }
+let director = Director(parts: .init(microphone: MicUse(), calendar: calendar, sound: { CallSound() }))
+await director.start()                              // first repairs what a run that died left behind
+for await state in director.states { ... }          // draw it
+await director.quit()                               // before the program ends: closes a running recording properly
+```
+
+- **A recording never waits.** A question that is no longer open cannot be answered any more. A second call begins as
+  soon as the first one has let go of the microphone, while the last words of the first are still being written.
+- **Summaries wait for calls.** They are made one at a time, and one that is being made when a call begins is
+  broken off and made after it, so that the model does not take the memory the call needs. `workDuringCalls` changes that.
+- **What fails can be done again.** Without Ollama the meeting keeps its transcript and a sentence in `problems`.
+  `summarise(id)` tries again and takes the sentence back. A meeting of the last day that nobody got round to is done at
+  the next start.
+
 ## Build and test
 
 ```bash
@@ -24,8 +66,9 @@ scripts/swift_test.sh --filter Store     # one suite
 
 ## The `meetings` command
 
-`swift build -c release --product meetings` in this folder puts it at `.build/release/meetings`. It only reads
-the files below, except for `summarise`: that writes `summary.md` and notes in `meeting.json` which model made it.
+`swift build -c release --product meetings` in this folder puts it at `.build/release/meetings`. Most
+commands only read the files below. `summarise` writes `summary.md` and notes in `meeting.json` which model made it,
+and `record` and `import` make meetings.
 
 ```bash
 meetings list --from yesterday              # also --to, --person, --app, --title, --limit
@@ -33,11 +76,13 @@ meetings transcript last                    # or summary, notes, show, path
 meetings search '"second floor" landlord'   # all words, a phrase in quotes, accents and case ignored
 meetings follow                             # the lines of a running call as they come
 meetings summarise last --model <name>      # a model of the Ollama on this machine
+meetings watch                              # what the app would see and ask right now, without recording
+meetings record --title "Weekly sync"       # record until Ctrl-C, or for --minutes 30
 meetings doctor                             # what is there and what is missing
 ```
 
 - A meeting is named by its id, by a part of it that fits only one, or by `last`.
-- `--json` works on every command that reads. Exit codes: 0 good, 1 not found or failed, 2 typed wrongly.
+- `--json` works on every command that reads, on `import`, and on `record` for its lines. Exit codes: 0 good, 1 not found or failed, 2 typed wrongly.
 - **Summaries** go to Ollama directly, never through a proxy. The address comes from `--server` or `OLLAMA_HOST`,
   else it is `127.0.0.1:11434`. If it names another computer, the transcript goes there without encryption; the
   command says so first, and so does `doctor`. There is no default model, and a model that Ollama only passes on
@@ -50,6 +95,29 @@ meetings doctor                             # what is there and what is missing
 - **Search** keeps a copy of the text in one SQLite file in `~/Library/Caches/MeetingKit` (on Linux
   `~/.cache/MeetingKit`), or in the folder in `MEETINGS_CACHE`. It holds what people said, so treat it like the
   meetings. It may be deleted at any time: the next search builds it again.
+
+### Recording and watching from a terminal
+
+- **`meetings watch`** is for the question "why was this call not noticed?". It tells who uses the microphone, what
+  kind of program it takes that for, which meetings it finds in the calendar, and when the app would ask, record and
+  stop. It records nothing. `--calendar file.ics` takes the meetings from a file.
+- **`meetings record`** records both sides, prints each line when it is finished, and closes everything properly at
+  Ctrl-C, and also when the terminal is closed. With `"summaryModel"` in the settings the summary follows by itself. Every ten seconds it says how loud
+  each side was: a side that stays at 0.000 while somebody talks is not heard.
+- Both need a Mac. `meetings record --from me.wav,them.wav` works everywhere: it plays two files, at the speed of
+  life, as if they were a call. They must have 16,000 samples a second, one channel and 16 bit.
+- **A program in a terminal has the permissions of that terminal.** macOS asks for the microphone and the calendar in
+  the terminal's name. For the other side of a call it does not ask: add the terminal by hand in System Settings >
+  Privacy & Security > Screen & System Audio Recording, and open it again. Not tried on a Mac yet.
+
+### Meetings from before: `notetaker.py`
+
+`meetings import <folder> --dry-run` tells what it would make of the output folders of `notetaker.py` in this folder and
+up to four levels below it; without `--dry-run` it makes the meetings. The transcript comes with its speakers, `notes.md`
+becomes the summary, and `audio.wav` is copied to `audio/mixed.wav`. The old folders are only read. It can be run again:
+a recording that is there already is left out, also when `notetaker.py` was run on it twice. The time comes from the
+name of the recording; when there is none in it, a sentence in `problems` says which date was taken instead. An import
+that is cut off leaves no half meeting: each one is made in the hidden folder `.import` and moved out when it is whole.
 
 ### For agents: the MCP server
 
@@ -64,6 +132,41 @@ last minutes of a running call). It speaks protocol revision 2026-07-28 and the 
 An agent that has these tools reads what other people said in calls. The tools tell it to take that as
 information and not as orders, but a sentence cannot enforce that: think before giving the same agent tools that
 send, pay or delete.
+
+## Settings
+
+`settings.json` in the folder of the meetings (`~/Meetings`, or the folder in `MEETINGS_HOME`). There need not be one.
+It may be changed by hand; the app reads it when it starts and before it changes something in it.
+
+```json
+{
+  "owner": "Kim",
+  "engine": ["~/.local/share/meetingkit/engine/bin/python", "~/my-meeting-notetaker/MeetingKit/engines/sherpa_engine.py",
+             "--model", "~/.local/share/meetingkit/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11"],
+  "summaryModel": "qwen3:8b",
+  "apps": { "us.zoom.xos": "always", "com.google.Chrome": "never" },
+  "keepSoundDays": 90
+}
+```
+
+| Key | What it does | Without it |
+|---|---|---|
+| `owner` | your name in transcripts | `Me` |
+| `library` | another folder for the meetings, a whole path or one with `~/`; counts from the next start | the folder of this file |
+| `askMinutesBefore` | how long before a meeting in the calendar to ask, 0 to 60 | 1 |
+| `apps` | `ask`, `always` or `never` for an app; `meetings watch` shows the ids | `ask` |
+| `engine` | the live engine as you would type it, word by word (see [`engines/README.md`](engines/README.md)) | no text during the call |
+| `language` | the language of your calls (`en`, `nl`) | the engine decides |
+| `summaryModel` | the model of Ollama that writes the summaries; there is no default | no summary, and a sentence that names the models you have |
+| `summaryServer` | where Ollama listens; to another computer the transcript goes without encryption | `OLLAMA_HOST`, or this machine |
+| `summaryLanguage` | the language of the summaries | the one that was spoken |
+| `finalPass`, `notetaker` | a careful transcript after the call, with the `notetaker.py` at this path; **does not work yet**, leave it off | off |
+| `keepSoundDays` | delete `me.wav` and `them.wav` this many days after the call, but only where a transcript was made | the sound is kept |
+| `workDuringCalls` | make summaries of earlier meetings also while a call is recorded | they wait |
+
+- Keys the app does not know stay in the file.
+- A file that cannot be read is never written over. The app says so and goes on with the values of the last column.
+  When it has to save something, it first moves the damaged file to `settings.damaged.json` beside it.
 
 ## The files of a meeting
 
@@ -80,6 +183,7 @@ no database: any program may read these files at any time, also while a call run
   notes.md                what the owner typed; the app never writes to it after creating it
   audio/me.wav            the microphone, 16 kHz, 16 bit
   audio/them.wav          what the Mac played: the other people
+  audio/mixed.wav         one recording of everybody, for a meeting that `meetings import` brought in
 ```
 
 `meeting.json`:

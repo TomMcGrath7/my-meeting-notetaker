@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 import MeetingKit
 #if canImport(Glibc)
@@ -12,21 +13,37 @@ public struct Console: Sendable {
     public var err: @Sendable (String) -> Void
     /// Whether `out` is a terminal, so that matches may be shown in bold.
     public var isTerminal: Bool
+    /// Like `out`, but false when it could not be written, and the program goes on.
+    var tryOut: @Sendable (String) -> Bool
     public init(out: @escaping @Sendable (String) -> Void, err: @escaping @Sendable (String) -> Void, isTerminal: Bool = false) {
         self.out = out
         self.err = err
         self.isTerminal = isTerminal
+        tryOut = { out($0); return true }
     }
 
     /// The real one. Nothing is held back: `follow` and the MCP server are read while they run.
     public static var standard: Console {
-        Console(out: { text in
+        var console = Console(out: { text in
             guard put(text, 1) else {
                 // A full disk behind `meetings transcript last > file` must not look like a short meeting.
                 _ = put("meetings: the output could not be written: \(String(cString: strerror(errno))).\n", 2)
                 exit(1)
             }
         }, err: { _ = put($0, 2) }, isTerminal: isatty(1) == 1)
+        console.tryOut = { put($0, 1) }
+        return console
+    }
+
+    /// The same for a command that must not wait: a reader who has stopped reading (`| less`, and nobody turns the
+    /// page) holds up nothing then. `finish` gives what is still on its way a moment.
+    func inBackground() -> (console: Console, finish: @Sendable () -> Void) {
+        let write = tryOut, tell = err
+        let lines = Backlog(write), said = Backlog { tell($0); return true }
+        var console = self
+        console.tryOut = { lines.add($0) }
+        console.err = { _ = said.add($0) }
+        return (console, { lines.finish(); said.finish() })
     }
 
     private static func put(_ text: String, _ file: Int32) -> Bool {
@@ -44,6 +61,42 @@ public struct Console: Sendable {
     }
 }
 
+/// Texts that are written one after the other on a thread of their own.
+///
+/// `@unchecked Sendable`: `waiting` and `works` are only touched under the lock of `change`.
+final class Backlog: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "meetings.output")
+    private let change = NSCondition()
+    private let write: @Sendable (String) -> Bool
+    private var waiting = 0
+    private var works = true
+
+    init(_ write: @escaping @Sendable (String) -> Bool) { self.write = write }
+
+    /// False from the moment that a text could not be written, or that a thousand of them wait for a reader.
+    func add(_ text: String) -> Bool {
+        change.lock(); defer { change.unlock() }
+        works = works && waiting < 1000
+        guard works else { return false }
+        waiting += 1
+        queue.async { [self] in
+            let isWritten = write(text)
+            change.lock(); defer { change.unlock() }
+            waiting -= 1
+            if !isWritten { works = false }
+            change.broadcast()
+        }
+        return true
+    }
+
+    /// Returns when everything is written, and after two seconds at the latest.
+    func finish() {
+        let until = Date() + 2
+        change.lock(); defer { change.unlock() }
+        while waiting > 0, change.wait(until: until) {}
+    }
+}
+
 /// The command was typed wrongly: exit code 2.
 struct UsageProblem: Error, CustomStringConvertible {
     let description: String
@@ -57,6 +110,8 @@ struct CommandSpec: Sendable {
     let about: String
     /// Options with a value: name, what the value is called, explanation.
     var options: [(name: String, value: String, about: String)] = []
+    /// Options that are on or off.
+    var switches: [(name: String, about: String)] = []
     var details = ""
 
     static let all: [CommandSpec] = [
@@ -90,11 +145,26 @@ struct CommandSpec: Sendable {
         CommandSpec(name: "follow", words: "[meeting]", about: "Print the lines of a running call as they come, until it ends"),
         CommandSpec(name: "path", words: "<meeting> [transcript|summary|notes|facts|audio]", about: "Where the files are"),
         CommandSpec(name: "summarise", words: "<meeting>", about: "Write the summary with a model of Ollama", options: [
-            ("model", "name", "Which model (`ollama list` shows the ones you have). There is no default"),
+            ("model", "name", "Which model, if not the one in settings.json (`ollama list` shows the ones you have)"),
             ("server", "address", "Where Ollama listens (OLLAMA_HOST, or 127.0.0.1:11434)"),
             ("language", "name", "Write in this language instead of that of the meeting"),
             ("window", "tokens", "Largest window to ask for (32768). More needs more memory, less means more parts"),
         ]),
+        CommandSpec(name: "record", words: "", about: "Record a call or a meeting in a room, until Ctrl-C (needs a Mac)", options: [
+            ("title", "text", "What to call the meeting"),
+            ("minutes", "n", "End by itself after so many minutes"),
+            ("from", "me.wav,them.wav", "Play these files as if they were a call. Works without a Mac"),
+        ], details: """
+            The lines go to the output as they are finished, everything else to the error output. The live engine and the
+            model for the summary come from settings.json in the folder of the meetings.
+            """),
+        CommandSpec(name: "watch", words: "", about: "Tell what the app would see and ask right now, without recording (needs a Mac)", options: [
+            ("calendar", "file.ics", "Take the meetings from this file instead of the Mac's calendar"),
+        ]),
+        CommandSpec(name: "import", words: "<folder>", about: "Make meetings of what notetaker.py wrote into this folder and those below it",
+                    switches: [("dry-run", "Only tell what would be made")], details: """
+            The old folders stay as they are. A recording that is there already is left out, so this can be run again.
+            """),
         CommandSpec(name: "doctor", words: "", about: "Check what is there and what is missing"),
         CommandSpec(name: "mcp", words: "", about: "Serve the meetings to an agent: Model Context Protocol on stdin and stdout, read only"),
         CommandSpec(name: "version", words: "", about: "The version of this program"),
@@ -107,9 +177,10 @@ struct CommandSpec: Sendable {
     ]
 
     var help: String {
-        var out = "\(about).\n\nUsage: meetings \(name)\(words.isEmpty ? "" : " \(words)")\((options.isEmpty ? "" : " [options]"))\n\nOptions:\n"
+        var out = "\(about).\n\nUsage: meetings \(name)\(words.isEmpty ? "" : " \(words)")\((options.isEmpty && switches.isEmpty ? "" : " [options]"))\n\nOptions:\n"
+        for s in switches { out += Self.row("--\(s.name)", s.about) }
         for o in options + Self.everywhere { out += Self.row("--\(o.name) <\(o.value)>", o.about) }
-        if name != "mcp" { out += Self.row("--json", "Answer as JSON") }
+        if name != "mcp", name != "watch" { out += Self.row("--json", "Answer as JSON") }
         if words.contains("meeting") { out += "\n<meeting> is an id, a part of one that fits a single meeting, or \"last\".\n" }
         return out + (details.isEmpty ? "" : "\n\(details)\n")
     }
@@ -131,6 +202,7 @@ struct CommandSpec: Sendable {
 struct Typed {
     var words: [String] = []
     var values: [String: String] = [:]
+    var switches: Set<String> = []
     var json = false
     var help = false
 
@@ -141,6 +213,7 @@ struct Typed {
             if arg == "--" { words += rest; break }
             if arg == "--json" { json = true; continue }
             if arg == "--help" || arg == "-h" { help = true; continue }
+            if let on = spec?.switches.first(where: { "--\($0.name)" == arg }) { switches.insert(on.name); continue }
             guard arg.hasPrefix("-"), arg.count > 1 else { words.append(arg); continue }
             let parts = arg.drop { $0 == "-" }.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
             guard arg.hasPrefix("--"), let name = parts.first, known.contains(name) else {
@@ -162,7 +235,7 @@ extension MeetingTools {
     /// The `meetings` command. Returns the exit code: 0 good, 1 not found or failed, 2 typed wrongly.
     public static func run(_ arguments: [String], environment: [String: String] = ProcessInfo.processInfo.environment,
                            console: Console = .standard, timeZone: TimeZone = .current,
-                           now: @escaping @Sendable () -> Date = { Date() }) async -> Int32 {
+                           now: @escaping @Sendable () -> Date = { Date() }, devices: Devices? = nil) async -> Int32 {
         do {
             let place = commandPlace(arguments)
             guard let place, let spec = CommandSpec.named(arguments[place]) else {
@@ -180,12 +253,16 @@ extension MeetingTools {
             }
             let typed = try Typed(Array(arguments[..<place] + arguments[(place + 1)...]), spec)
             if typed.help { console.out(spec.help); return 0 }
-            let root = typed.values["root"].map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true) }
-                ?? MeetingStore.defaultRoot(environment)
+            let named = typed.values["root"].map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true) }
+            let file = named.map { SettingsFile(in: $0) } ?? SettingsFile(environment)
+            let (settings, damage) = file.load()
+            if let damage { console.err("note: \(SafeText.line(damage))\n") }
+            let root = named ?? file.library(settings)
             let store = MeetingStore(root: root, timeZone: timeZone)
             let library = Library(store: store, index: SearchIndex(store: store, file: SearchIndex.defaultFile(for: store.root, environment)),
                                   clock: Clockwork(timeZone: timeZone, now: now))
-            return try await Command(typed: typed, library: library, console: console, environment: environment).run(spec)
+            return try await Command(typed: typed, library: library, console: console, environment: environment, settings: settings,
+                                     devices: devices).run(spec)
         } catch let problem as UsageProblem {
             console.err("meetings: \(SafeText.line(problem.description)) See `meetings help`.\n")
             return 2

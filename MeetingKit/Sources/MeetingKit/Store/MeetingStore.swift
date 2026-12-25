@@ -132,7 +132,7 @@ public struct MeetingStore: Sendable {
             let id = MeetingID(n == 1 ? base : "\(base) \(n)")
             let files = try files(id)
             // Refused when the name is taken, so two programs can never share a folder.
-            guard try SafeFile.makeNewFolder(files.folder) else { continue }
+            guard try SafeFile.alone(in: year, { try SafeFile.makeNewFolder(files.folder) }) else { continue }
             let shown = title.trimmingCharacters(in: .whitespacesAndNewlines)
             let meeting = Meeting(id: id, title: shown.isEmpty ? "Meeting" : shown, start: start,
                                   app: context?.app, calendarEventID: context?.event?.id,
@@ -254,17 +254,36 @@ public struct MeetingStore: Sendable {
     /// Runs `work` while no other part of this app and no other program changes a meeting. The lock is on
     /// the folder of the year, for a moment only; the folder of a meeting is locked while it is recorded.
     private func alone<T>(_ id: MeetingID, _ work: () throws -> T) throws -> T {
-        let year = try files(id).folder.deletingLastPathComponent()
-        let (fd, code) = SafeFile.call(year) { open($0, O_RDONLY | O_CLOEXEC) }
-        // Without a year folder there is no meeting, and `work` says so itself.
-        if fd < 0, code == ENOENT { return try work() }
-        guard fd >= 0 else { throw FileProblem("cannot open", year, errno: code) }
-        defer { _ = close(fd) }
-        let key = try FileKey(fd, year)
-        _ = try Held.files.take(key, wait: true)
-        defer { Held.files.give(key) }
-        _ = try SafeFile.lock(fd, year, wait: true)
-        return try work()
+        try SafeFile.alone(in: files(id).folder.deletingLastPathComponent(), work)
+    }
+
+    /// A store inside this one that `list` does not show, to make meetings in that nobody may see half done.
+    func hidden(_ name: String) -> MeetingStore {
+        MeetingStore(root: root.appendingPathComponent(".\(name)", isDirectory: true), timeZone: timeZone)
+    }
+
+    /// Takes over a finished meeting from a hidden store, in one step: whoever looks sees all of it or nothing.
+    func takeOver(_ id: MeetingID, from hidden: MeetingStore) throws -> MeetingID {
+        let from = try hidden.files(id).folder, year = try files(id).folder.deletingLastPathComponent()
+        try SafeFile.makeFolder(year)
+        for n in 1...999 {
+            let new = MeetingID(n == 1 ? id.rawValue : "\(id.rawValue) \(n)"), to = try files(new).folder
+            // `create` takes its names under the same lock, so nobody gets this one in between.
+            let isMoved = try SafeFile.alone(in: year) { () -> Bool in
+                if FileManager.default.fileExists(atPath: to.path) { return false }
+                let (done, code) = SafeFile.call(from, to) { rename($0, $1) }
+                if done != 0, code == EEXIST || code == ENOTEMPTY { return false }
+                guard done == 0 else { throw FileProblem("cannot move the meeting to", to, errno: code) }
+                return true
+            }
+            guard isMoved else { continue }
+            SafeFile.syncFolder(year)
+            SafeFile.syncFolder(root)
+            // The id in the file is the name of the folder.
+            if n > 1 { _ = try? update(new) { _ in } }
+            return new
+        }
+        throw FileProblem(sentence: "There are already 999 meetings called \"\(id.rawValue)\".")
     }
 
     /// Every meeting, newest first. A folder that cannot be read is named in `broken`, not skipped.
