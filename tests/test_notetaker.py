@@ -466,11 +466,17 @@ class TestLostWords(unittest.TestCase):
                 ("we pay twenty euros in 2026", "we pay 20 euros in 2026", "", 0),
                 ("doctor smith is driving", "- dr smith is driving", "", 0),
                 # a new try that writes or cuts a word in another way adds nothing
-                ("we pay twenty euros now", "we pay twenty euros we pay 20 euros now", "", 3),
-                ("it is 3.5 now", "it is 3.5 it is 3 now", "", 2),
+                ("we pay twenty euros now", "we pay twenty euros we pay 20 euros now", "", 4),
+                ("it is 3.5 now", "it is 3.5 it is 3 now", "", 3),
                 ("we pay twenty euros and now", "we pay 20 euros we pay 20 euros now", "and", 4),
                 ("well it is a well-known fact very soon",
                  "well it is a well-known fact it is a well known fact soon", "very", 6),
+                # also when it comes right after that word, or at the end
+                ("so we always pay twenty euros now",
+                 "so we always pay 20 so we always pay 20 euros now", "", 5),
+                ("the meeting ends", "the meeting ends the meet", "", 2),
+                ("we pay twenty euros", "we pay twenty euros we pay 20 euros", "", 4),
+                ("we go home", "we go home ho", "", 1),
                 ("we pay twenty euros and then we all go back home", "we pay 20",
                  "twenty euros and then we all go back home", 0)):
             words = [N.Word(w, i, i + 0.8) for i, w in enumerate(got.split())]
@@ -511,7 +517,8 @@ class TestLostWords(unittest.TestCase):
 
     def test_a_text_that_ends_too_early_costs_none_of_the_words_after_it(self):
         for said, got in (("we pay", "we pay 20 euros"), ("we pay", "we pay a lot of money we have"),
-                          ("the meeting starts", "the meeting starts in ten minutes")):
+                          ("the meeting starts", "the meeting starts in ten minutes"),
+                          ("the meeting starts", "the meeting starts the same day")):
             words = [N.Word(w, i, i + 0.8) for i, w in enumerate(got.split())]
             self.assertEqual(N.every_word(said, words, 20), (words, [], 0))
 

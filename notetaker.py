@@ -522,7 +522,7 @@ def every_word(said: str, words: list[Word],
     spelled: dict[str, set[str]] = {}       # "20": the words of the text it stood for
     for extra, gone, same in _side_by_side(_by_key(words, lambda w: w.text), text):
         texts = [x for _, group in gone for x in group]
-        strange, n = [], 0                  # what is no copy of anything in the text
+        strange, n = [], 0                  # where it is no copy of anything in the text
         while n < len(extra):
             key = extra[n][0]
             pairs = (_pair(extra, text, n, u) for u in range(len(text)))
@@ -530,29 +530,32 @@ def every_word(said: str, words: list[Word],
                 n = copy[0]                 # as many as belong together: "well" and "known"
                 continue
             if key not in spelled or any(k in spelled[key] for k, _ in gone):
-                strange.append(extra[n])
+                strange.append(n)
             n += 1
-        said_in = [w for _, group in strange for w in group]
+        # The last ones in a row: what stands before a copy is from another try.
+        last = [n for i, n in enumerate(strange) if strange[-1] - n == len(strange) - 1 - i]
+        said_in = [w for n in last for w in extra[n][1]]
         spoken = sum(w.end - w.start for w in said_in)
         # "20" for "twenty", or a part of a word: the text has the word, this the time.
         # Nobody says more than eight words a second: then, or with a long silence in
         # it, some words were lost.
-        if gone and strange and (len(gone) <= max(len(strange), 8 * spoken)
+        if gone and strange and (len(gone) <= max(len(last), 8 * spoken)
                                  and said_in[-1].end - said_in[0].start <= spoken + 2):
             whole += spread(texts, said_in[0].start, said_in[-1].end)
-            for key, _ in strange:
-                spelled.setdefault(key, set()).update(k for k, _ in gone)
+            for n in last:
+                spelled.setdefault(extra[n][0], set()).update(k for k, _ in gone)
+            twice += len(extra) - len(last)
         elif gone:
             since = max((w.end for w in whole), default=0.0)
             until = same[0][1][0].start if same else max(length, since)
             whole += spread(texts, min(since, until), until)
             lost += texts
-        elif strange and not same:
-            # The text ends here, and the words go on.
-            first = extra.index(strange[0])
-            whole += [w for _, group in extra[first:] for w in group]
-            extra, strange = extra[:first], []
-        twice += len(extra) - len(strange)
+            twice += len(extra) - len(strange)
+        elif not same and len(strange) >= 2 and 2 * len(strange) > len(extra):
+            # The text ends here, and the words go on: that is not another try.
+            whole += [w for _, group in extra for w in group]
+        else:
+            twice += len(extra)
         whole += [w for _, group in same for w in group]
     return whole, lost, twice
 
