@@ -1018,7 +1018,7 @@ def llm(messages: list[dict], system: str, *, backend: str, model: str,
                       f"claude ({model})", (None,)).strip()
     if backend == "anthropic":
         key = _need_anthropic_key()
-        url = base_url.rstrip("/") + "/v1/messages"
+        url = _server_root(base_url) + "/v1/messages"
         body = {"model": model, "max_tokens": max_tokens + THINKING_ROOM,
                 "system": system, "messages": messages}
         if model == DEFAULT_MODELS["anthropic"]:
@@ -1177,7 +1177,7 @@ def _size_num_ctx(sent_chars: int, reply_tokens: int, cap: int, model: str) -> i
             f"for the reply it needs a context window of {ctx:,}. The cap is "
             f"{cap:,} (num_ctx_max), so {model} would read only part of the "
             f"meeting. Raise the cap if this machine has the RAM for it "
-            f"(--num-ctx-max {ctx}, or num_ctx_max: {ctx} in config.yaml), or "
+            f"(--num-ctx-max {ctx}, or num_ctx_max: {ctx} in the config), or "
             f"use --llm-backend claude-cli, which has no such limit. The "
             f"estimate is deliberately high ({CHARS_PER_TOKEN_ESTIMATE:g} "
             f"characters a token).")
@@ -2288,7 +2288,9 @@ def _need_anthropic_key() -> str:
 def check_backend(backend: str, model: str, base_url: str) -> None:
     """Stop now when the LLM steps could not work: no key, no program, a server
     that is off, a model it does not have. Nothing is sent but the question
-    whether the model is there, which costs nothing."""
+    whether the model is there, which costs nothing. An OpenAI-compatible
+    server that does not list the model only gets a warning: some answer to
+    any name, others list only what is loaded."""
     if backend == "claude-cli":
         _need_claude_cli()
         if shutil.which("claude") is None:
@@ -2307,8 +2309,9 @@ def check_backend(backend: str, model: str, base_url: str) -> None:
         url = f"{root}/v1/models"
         headers = {"authorization": f"Bearer {os.environ.get('OPENAI_API_KEY', 'not-needed')}"}
     try:
-        with _open_url(urllib.request.Request(url, data=body, headers=headers), timeout=20):
-            return
+        with _open_url(urllib.request.Request(url, data=body, headers=headers),
+                       timeout=20) as r:
+            listed = r.read() if backend == "openai" else b""
     except urllib.error.HTTPError as e:
         # Something answers. Only what it says about the key or the model
         # counts: not every server knows these pages.
@@ -2325,6 +2328,16 @@ def check_backend(backend: str, model: str, base_url: str) -> None:
         raise LlmError(f"nothing answers at {root} ({getattr(e, 'reason', e)}). Start "
                        f"the server or go online first, or use another "
                        f"--llm-backend.") from None
+    else:
+        try:
+            names = [str(m["id"]) for m in json.loads(listed)["data"]]
+        except (ValueError, KeyError, TypeError):
+            return
+        if names and not {model, f"{model}:latest"} & set(names):
+            print(f"warning: {root} does not list the model {model}, so the LLM steps "
+                  f"may fail. It lists: {', '.join(names[:10])}"
+                  + (", …" if len(names) > 10 else "")
+                  + ". Name one of these with --model-llm.", file=sys.stderr)
 
 def cmd_defaults(args):
     """The defaults, for a person or (--json) for another program."""
@@ -2555,13 +2568,15 @@ def cmd_run(args):
             num_ctx_max=resolve_num_ctx_max(args.num_ctx_max, cfg))
         print(f"LLM: {args.llm_backend}, {llm_kw['model']}"
               + ("" if (args.model_llm or "").strip() else " (default)"))
-        if not saved:
+        if not saved or second_audio:
             try:
                 check_backend(args.llm_backend, llm_kw["model"], llm_kw["base_url"])
             except LlmError as e:
                 sys.exit(f"error: {e}\nNothing was started. For the transcript alone, "
-                         f"without any LLM: --no-notes --no-translate, and no "
-                         f"participants in the config.")
+                         f"without any LLM: --no-notes --no-translate"
+                         + (" --no-judge" if second else "")
+                         + (" --keep-speakers." if saved else
+                            ", and no participants in the config."))
     out_dir = Path(args.out_dir)
     for p in (None if saved else Path(args.file), second):
         if p and any((out_dir / n).exists() and p.samefile(out_dir / n)

@@ -925,13 +925,21 @@ class TestIncompleteAnswer(unittest.TestCase):
     """A cut-off, refused or empty answer used to be written to notes.md, and
     the run said done."""
 
-    def _ask(self, backend, payload, model="m"):
+    def _ask(self, backend, payload, model="m", end=""):
         with _Server(lambda *a: (200, {}, payload)) as s, \
                 mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "k"}), \
                 redirect_stderr(io.StringIO()):
             self.seen = s.seen
             return N.llm([{"role": "user", "content": "hi"}], "system", backend=backend,
-                         model=model, base_url=s.url, max_tokens=4000)
+                         model=model, base_url=s.url + end, max_tokens=4000)
+
+    def test_the_address_may_be_written_with_v1(self):
+        # as --base-url says, and as check_backend reads it
+        for end in ("", "/", "/v1", "/v1/"):
+            self._ask("anthropic", _message("x"), end=end)
+            self.assertEqual(self.seen[0][1], "/v1/messages", end)
+            self._ask("openai", _chat("x"), end=end)
+            self.assertEqual(self.seen[0][1], "/v1/chat/completions", end)
 
     def test_a_whole_answer_comes_back(self):
         self.assertEqual(self._ask("anthropic", _message("## Summary")), "## Summary")
@@ -2811,6 +2819,28 @@ class TestBackendCheck(_Run):
             ended, began = self.start("--llm-backend", "anthropic", "--model-llm",
                                       "claude-old-1", _open_url=no_such_model)
         self.assertIn("claude-old-1", ended)
+        self.assertFalse(began)
+
+    def test_a_model_the_server_does_not_list_is_told_about(self):
+        # Only told about: some servers answer to any name.
+        for listed, told in ((["other-model"], True), (["x", "m"], False),
+                             (["m:latest"], False), ([], False)):
+            with _Server(lambda *a: (200, {}, {"data": [{"id": i} for i in listed]})) as s:
+                ended, began = self.start("--llm-backend", "openai", "--base-url", s.url,
+                                          "--model-llm", "m")
+            self.assertEqual((ended, began), (None, True))
+            self.assertEqual("does not list the model m" in self.err, told, listed)
+            self.assertEqual("other-model" in self.err, told)
+
+    def test_a_second_recording_beside_a_saved_run_is_audio_work_too(self):
+        self.assertIsNone(self.run_it(llm=self.llm()))
+        (self.tmp / "other.m4a").write_bytes(b"")
+        with mock.patch.dict(os.environ):
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+            ended, began = self.start("--from-json", str(self.out / "pipeline.json"),
+                                      "--second", str(self.tmp / "other.m4a"), audio=False)
+        self.assertIn("ANTHROPIC_API_KEY", ended)
+        self.assertIn("--no-notes --no-translate --no-judge --keep-speakers", ended)
         self.assertFalse(began)
 
     def test_nothing_is_checked_when_no_model_is_needed(self):
