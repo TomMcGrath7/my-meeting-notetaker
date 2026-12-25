@@ -451,8 +451,15 @@ class TestLostWords(unittest.TestCase):
                 ("one two three four five six seven", "one two four five six seven", "three", 0),
                 # more than one of these in a chunk, also right at its start
                 ("a b c d e f g h i j", "b d e d e f i", "a c g h j", 2),
-                # the short word is not found in the long one
-                ("budget the and then we go", "budget the and the", "then we go", 1)):
+                # a part of a word is neither the word nor a second copy
+                ("budget the and then we go", "budget the and the", "then we go", 0),
+                ("a well-known man", "a known man", "well-known", 0),
+                ("then we go", "the - we go", "then", 0),
+                # the text has a word twice, and the first time is over already
+                ("no wait no", "no no", "wait", 0),
+                ("yes well yes and then we go", "yes yes then we go", "well and", 0),
+                # no spaces, and not cut by the character either
+                ("\u0e44\u0e1b\u0e01\u0e31\u0e19", "\u0e44\u0e1b", "\u0e44\u0e1b\u0e01\u0e31\u0e19", 0)):
             words = [N.Word(w, i, i + 0.8) for i, w in enumerate(got.split())]
             err = io.StringIO()
             with self.subTest(said=said, got=got), redirect_stderr(err):
@@ -462,10 +469,22 @@ class TestLostWords(unittest.TestCase):
                 self.assertEqual(times, sorted(times))
                 self.assertEqual(" ".join(N.every_word(said, words, 20)[1]), lost)
                 self.assertEqual(f"gave {twice} of the words twice" in err.getvalue(), twice > 0)
-        # a word that the text does not have is no reason to lose one that it has
-        words = [N.Word(w, i, i + 0.8) for i, w in enumerate(("one", "20", "three"))]
-        self.assertEqual([w.text for w in N.every_word("one twenty three", words, 20)[0]],
-                         ["one", "20", "twenty", "three"])
+
+    def test_a_word_written_in_another_way_gives_the_text_its_time(self):
+        words = [N.Word(w, i, i + 0.8) for i, w in enumerate("we pay 20 euros we pay 20 euros now".split())]
+        whole, lost, twice = N.every_word("We pay twenty euros now", words, 20)
+        self.assertEqual([(w.text, w.start) for w in whole],
+                         [("we", 0), ("pay", 1), ("twenty", 2), ("euros", 3), ("now", 8)])
+        self.assertEqual((lost, twice), ([], 4))
+        # a text that ends too early costs none of the words after it
+        whole, lost, twice = N.every_word("we pay", words[:4], 20)
+        self.assertEqual((whole, lost, twice), (words[:4], [], 0))
+
+    def test_a_word_that_ends_after_the_chunk_stays_before_the_lost_ones(self):
+        words = [N.Word("one", 0, 1), N.Word("two", 9.5, 10.08)]
+        whole = N.every_word("one two three", words, 10)[0]
+        self.assertEqual([(w.text, w.start, w.end) for w in whole],
+                         [("one", 0, 1), ("two", 9.5, 10.08), ("three", 10.08, 10.08)])
 
     def test_a_script_without_spaces_comes_back_by_the_character(self):
         self.assertEqual(self._lost("\u6211\u4eec\u4e0b\u5468\u5f00\u4f1a\u3002", "\u6211", "\u4eec", "\u4e0b"),

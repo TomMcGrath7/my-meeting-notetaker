@@ -64,7 +64,9 @@ app on top of the same pipeline.
 - The echo rule (which lines of `--me` are only the others, heard through the loudspeaker)
   stands twice: `echo_verdict` in `notetaker.py`, and
   `MeetingKit/Sources/MeetingKit/Live/EchoFilter.swift`. Change both or none, and the same
-  sentences in both tests: `TestEchoRule` and `LiveEchoTests.swift`.
+  sentences in both tests: `TestEchoRule` and `LiveEchoTests.swift`. One thing is only in
+  `notetaker.py`: it looks further around for words whose times are guessed. MeetingKit has
+  lines, and their times are real.
 - Commit messages and PR descriptions: no em or en dashes, and no Co-Authored-By or other AI attribution lines.
 - PR titles, and the squash commit each becomes: `type(scope): what changed, in plain words`.
   Types: feat, fix, docs, refactor, test, perf, chore, ci, build, revert; `!` after the type or

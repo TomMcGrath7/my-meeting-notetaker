@@ -237,7 +237,7 @@ stderr names the chunk and its time in the recording when
 - ten seconds or more sounded like speech and not one word came out.
 
 `--strict` makes each of these a hard failure (non-zero exit). Words that the aligner
-gave twice are left out the second time, and a line says how many.
+gave twice are kept once, and a line says how many.
 
 A provided transcript is untimed, so it is first split across chunks by time.
 Where a chunk got more text than its audio holds, the aligner crushes the

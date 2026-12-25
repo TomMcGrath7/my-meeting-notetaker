@@ -503,56 +503,96 @@ def parse_transcription(raw: str) -> str:
 _ASIAN = "\u3040-\u30ff\u3400-\u9fff"
 _UNIT = re.compile(rf"[{_ASIAN}][^\w\s]*|[^\s{_ASIAN}]+")
 
-def every_word(said: str, words: list[Word], length: float) -> tuple[list[Word], list[str]]:
-    """The words of `said`, each of them once, and those among them without a time.
+def every_word(said: str, words: list[Word],
+               length: float) -> tuple[list[Word], list[str], int]:
+    """The words of `said`, each of them once; those among them without a time; and
+    how many words came back twice.
 
     `speech align` is silent about what goes wrong. When it cannot time the rest of a
     chunk (too little sound left, or ten tries) it gives up. And each new try may begin
     a few words too early, which come back twice, or too late, which leaves a gap. So
-    `said` leads: a word that is behind the last one is left out, and what was passed
-    over is put back where it was said, with a guessed time. Compared by letters, since
-    words may be cut in another way. A word that `said` does not have is kept."""
-    units = _UNIT.findall(said)
-    keys = [_word_key(u) for u in units]
-    edges = list(itertools.accumulate(map(len, keys), initial=0))
-    sent, cuts = "".join(keys), set(edges)
+    `said` leads, and `words` only say when: the two are laid side by side so that as
+    much as possible stands in both, in the same order. What is missing in `words` is
+    put back where it was said, with a guessed time."""
+    text = _by_key(_UNIT.findall(said), str)
+    got = _by_key(words, lambda w: w.text)
+    sent = "".join(key for key, _ in text)
+    if not sent:
+        return words, [], 0
+
+    def pair(n: int, u: int) -> tuple[int, int] | None:
+        """The same letters from word n and from text u on: up to where? Words may be cut
+        in another way: "3" and "5" are one "3.5"."""
+        a, b, n, u = got[n][0], text[u][0], n + 1, u + 1
+        while a != b:
+            if len(a) < len(b) and n < len(got) and b.startswith(a):
+                a, n = a + got[n][0], n + 1
+            elif len(b) < len(a) and u < len(text) and a.startswith(b):
+                b, u = b + text[u][0], u + 1
+            else:
+                return None
+        return n, u
+
+    n = u = 0
+    while n < len(got) and u < len(text) and (after := pair(n, u)):
+        n, u = after
+    if (n, u) == (len(got), len(text)):
+        return words, [], 0         # nearly always
+
+    # How many letters can still find each other from word n and text u on.
+    best = [[0] * (len(text) + 1) for _ in range(len(got) + 1)]
+    for n in reversed(range(len(got))):
+        for u in reversed(range(len(text))):
+            best[n][u] = max(best[n + 1][u], best[n][u + 1])
+            if after := pair(n, u):
+                letters = sum(len(key) for key, _ in text[u:after[1]])
+                best[n][u] = max(best[n][u], letters + best[after[0]][after[1]])
+
     whole: list[Word] = []
     lost: list[str] = []
-    at = done = 0        # letters: where the next word should be, how far `whole` is
+    twice = n = u = 0
+    while n < len(got) or u < len(text):
+        extra, gone, after = [], [], None
+        while n < len(got) or u < len(text):
+            if n < len(got) and u < len(text) and (after := pair(n, u)):
+                letters = sum(len(key) for key, _ in text[u:after[1]])
+                if best[n][u] == letters + best[after[0]][after[1]]:
+                    break           # so of two copies the first one counts
+            after = None
+            if u < len(text) and best[n][u] == best[n][u + 1]:
+                gone.append(text[u])
+                u += 1
+            else:
+                extra.append(got[n])
+                n += 1
+        put_back = [x for _, group in gone for x in group]
+        if extra and not any(key in sent for key, _ in extra):
+            # Written in another way, as "20" for "twenty": the text has the word, this the time.
+            strange = [w for _, group in extra for w in group]
+            whole += spread(put_back, strange[0].start, strange[-1].end) if gone else strange
+        else:
+            # A part of a missing word is not a second copy of anything.
+            missing = "".join(key for key, _ in gone)
+            twice += sum(key not in missing for key, _ in extra)
+            since = max((w.end for w in whole), default=0.0)
+            until = got[n][1][0].start if after else max(length, since)
+            whole += spread(put_back, min(since, until), until)
+            lost += put_back
+        if after:
+            whole += [w for _, group in got[n:after[0]] for w in group]
+            n, u = after
+    return whole, lost, twice
 
-    def put_back(to: int, until: float) -> None:
-        if to > done:
-            # A word of which only a part came back is put back as a whole.
-            gone = [u for u, a, b in zip(units, edges, edges[1:]) if b > done and a < to]
-            since = min(max((w.end for w in whole), default=0.0), until)
-            whole.extend(spread(gone, since, until))
-            lost.extend(gone)
-
-    got = [_word_key(w.text) for w in words]
-
-    def fits(n: int, p: int) -> bool:
-        # "the" is not the first half of "then", but "3" may be that of "3.5"
-        return sent.startswith(got[n], p) and (
-            p + len(got[n]) in cuts or n + 1 < len(got) and sent.startswith(got[n] + got[n + 1], p))
-
-    for n, w in enumerate(words):
-        if not fits(n, at):
-            # A new try: go to where the next words fit best, and to the nearest such place.
-            ahead = "".join(got[n:n + 12])
-            places = [p for p in cuts if fits(n, p)]
-            if not places:
-                whole.append(w)
-                continue
-            at = max(places, key=lambda p: (len(os.path.commonprefix(
-                (sent[p:p + len(ahead)], ahead))), -abs(p - at)))
-        end = at + len(got[n])
-        if at >= done:
-            put_back(at, w.start)
-            whole.append(w)
-            done = end
-        at = end
-    put_back(len(sent), length)
-    return whole, lost
+def _by_key(items: list, text) -> list[tuple[str, list]]:
+    """Each with its letters. A mark on its own ("-") goes with the word before it."""
+    out: list[tuple[str, list]] = []
+    for x in items:
+        key = _word_key(text(x))
+        if key or not out:
+            out.append((key, [x]))
+        else:
+            out[-1][1].append(x)
+    return out
 
 def spread(texts: list[str], start: float, end: float) -> list[Word]:
     """Words of which only the stretch is known, each with its share by letters."""
@@ -593,10 +633,9 @@ def checked(chunks: list[AlignChunk], option: str, seconds: float,
         if _is_hole(c):
             bad["have no words"] += 1
             tell(i, f"no words in {c.length:.0f}s of what sounds like speech")
-        words, lost = every_word(c.said, c.words, c.length)
-        twice = len(c.words) + len(lost) - len(words)
+        words, lost, twice = every_word(c.said, c.words, c.length)
         if twice:
-            tell(i, f"the aligner gave {twice} of the words twice. The first time counts")
+            tell(i, f"the aligner gave {twice} of the words twice. Each is kept once")
         if lost:
             bad["lost words"] += 1
             tell(i, f"the aligner gave no time for {len(lost)} of the words. They are "
