@@ -10,6 +10,7 @@
 #
 # Usage:
 #   scripts/process.sh /path/to/recording.m4a [extra notetaker flags...]
+#   scripts/process.sh --me mic.wav --them call.wav [extra notetaker flags...]
 #
 # Override defaults via env (handy from the app's controls strip / a Shortcut):
 #   LLM_BACKEND    openai | ollama | claude-cli | anthropic  (default: claude-cli;
@@ -55,11 +56,14 @@ NOTETAKER="$REPO/notetaker.py"
 # --- args --------------------------------------------------------------------
 if [[ $# -lt 1 ]]; then
   echo "usage: $(basename "$0") <audio-file> [extra notetaker flags...]" >&2
+  echo "       $(basename "$0") --me <file> --them <file> [extra notetaker flags...]" >&2
   exit 2
 fi
-AUDIO="$1"; shift
+# The two channels of a call come as flags, and then there is no file in front.
+AUDIO=""
+if [[ "$1" != --* ]]; then AUDIO="$1"; shift; fi
 
-if [[ ! -f "$AUDIO" ]]; then
+if [[ -n "$AUDIO" && ! -f "$AUDIO" ]]; then
   echo "error: audio file not found: $AUDIO" >&2
   exit 1
 fi
@@ -88,7 +92,9 @@ NOTETAKER_BACKEND="$LLM_BACKEND"
 [[ "$LLM_BACKEND" == "openai" ]] && NOTETAKER_BACKEND="ollama"
 
 # --- assemble the notetaker invocation ---------------------------------------
-ARGS=(run "$AUDIO" --out-dir "$OUT_DIR" --llm-backend "$NOTETAKER_BACKEND")
+ARGS=(run)
+[[ -n "$AUDIO" ]] && ARGS+=("$AUDIO")
+ARGS+=(--out-dir "$OUT_DIR" --llm-backend "$NOTETAKER_BACKEND")
 
 # A model is passed on only when somebody picked one. For --llm-backend
 # anthropic it comes from the user's extra flags.
@@ -102,8 +108,9 @@ fi
 [[ -n "$MODEL" ]] && ARGS+=(--model-llm "$MODEL")
 
 # Use config.yaml automatically if the user has filled one in (it's gitignored).
-# Without one the speakers keep their numbers, and the run says so.
-if [[ -f "$REPO/config.yaml" ]]; then
+# Without one the speakers keep their numbers, and the run says so. With --meeting
+# the people come from that meeting, and config.yaml is about the last memo.
+if [[ -f "$REPO/config.yaml" && " $* " != *" --meeting"* ]]; then
   ARGS+=(--config "$REPO/config.yaml")
 fi
 
@@ -112,7 +119,7 @@ fi
 ARGS+=("$@")
 
 echo "▶ DropMemo / process.sh"
-echo "  audio   : $AUDIO"
+echo "  audio   : ${AUDIO:-the files of --me and --them}"
 if [[ "$LLM_BACKEND" == "openai" ]]; then
   echo "  backend : openai (Ollama @ $OLLAMA_URL)"
 elif [[ "$LLM_BACKEND" == "claude-cli" ]]; then

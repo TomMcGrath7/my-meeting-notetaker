@@ -31,6 +31,8 @@ guard the timestamp-collapse bug:
   - run                                         : with only the audio tools
     faked: the words are saved before the first model call, a failed step stops
     no other, the printed command does the rest, old files do not mix in.
+  - two channels of a call (--me, --them)       : the echo rule on the sentences
+    of MeetingKit's own tests, the merge by time, transcript.jsonl.
   - the default models                          : notetaker.py alone names them;
     process.sh, the app and the README are read and held to that.
 
@@ -1668,8 +1670,10 @@ class TestSpeechOnly(unittest.TestCase):
                 mock.patch.object(N, "write_splice", side_effect=lambda w, p, o: o), \
                 mock.patch.object(N, "_wav_duration", return_value=4800.0), \
                 contextlib.redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            words = N.transcribe_speech(Path("/x/audio.wav"), "1.7B", "es")
+            holes = []
+            words = N.transcribe_speech(Path("/x/audio.wav"), "1.7B", "es", holes=holes)
         self.assertEqual([round(w.start) for w in words], [10, 48, 200, 238])
+        self.assertEqual(holes, [(99.5, 140.5)])
 
 
 class TestDropLoops(unittest.TestCase):
@@ -2785,15 +2789,23 @@ class TestProcessSh(unittest.TestCase):
             'echo "{}" > "$o/pipeline.json";; esac; done; }; return "${FAILS:-0}"; }; '
             'export -f uv caffeinate; exec bash "$0" "$@"')
 
-    def _run(self, *flags, **env):
-        """(the notetaker's arguments, the output lines, the exit code)"""
+    def _run(self, *flags, memo=True, config=False, **env):
+        """(the notetaker's arguments, the output lines, the exit code). With
+        `config` the script lies in a checkout that has a config.yaml."""
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)
             (tmp / "memo.m4a").write_bytes(b"")
+            script = PROCESS_SH
+            if config:
+                script = tmp / "scripts" / "process.sh"
+                script.parent.mkdir()
+                script.write_bytes(PROCESS_SH.read_bytes())
+                (tmp / "config.yaml").write_text("")
+            flags = (*([str(tmp / "memo.m4a")] if memo else []), *flags)
             clean = {k: v for k, v in os.environ.items()
                      if k not in ("LLM_BACKEND", "CLAUDE_MODEL", "OLLAMA_MODEL", "OLLAMA_URL")}
             done = subprocess.run(
-                ["bash", "-c", self.STUB, str(PROCESS_SH), str(tmp / "memo.m4a"), *flags],
+                ["bash", "-c", self.STUB, str(script), *flags],
                 env={**clean, "OUT_ROOT": d, "SEEN": str(tmp / "seen"), "WRITES": "",
                      **env}, capture_output=True, text=True)
             args = (tmp / "seen").read_text().splitlines()
@@ -2850,6 +2862,19 @@ class TestProcessSh(unittest.TestCase):
         self.assertEqual((code, args[0]), (0, "run"))
         self.assertTrue(out[-1].startswith("OUT_DIR="), out)
         self.assertIn("llm-seam could not be installed", self.err)
+
+    def test_the_two_files_of_a_call_come_as_flags(self):
+        args, out, code = self._run("--me", "a b.wav", "--them", "c.wav", memo=False)
+        self.assertEqual((code, args[:2]), (0, ["run", "--out-dir"]))
+        self.assertEqual(args[-4:], ["--me", "a b.wav", "--them", "c.wav"])
+        self.assertTrue(out[-1].startswith("OUT_DIR="), out)
+
+    def test_the_last_memos_config_is_not_used_for_a_meeting(self):
+        args, _, _ = self._run(config=True)
+        self.assertTrue(args[args.index("--config") + 1].endswith("/config.yaml"))
+        for meeting in (("--meeting", "folder"), ("--meeting=folder",)):
+            args, _, _ = self._run(*meeting, config=True)
+            self.assertNotIn("--config", args)
 
     def test_the_mac_is_kept_awake_until_the_script_ends(self):
         self._run()
@@ -3476,6 +3501,412 @@ class TestFromJson(_Run):
             ended = self.run_it("--from-json", str(f), llm=self.llm(), audio=False)
             self.assertIn("odd.json", ended)
             self.assertNotIn("\n", ended)
+
+
+# --------------------------------------------------------------------------- #
+# two channels of one call (--me, --them). All of the talk is invented.
+# --------------------------------------------------------------------------- #
+
+def _timed(start, text, pace=0.35):
+    """With a time for every word, as the aligner gives them."""
+    return [N.Word(w, start + i * pace, start + (i + 1) * pace - 0.05)
+            for i, w in enumerate(text.split())]
+
+
+def _rough(start, end, text):
+    """Words of which only the time of the whole line is known."""
+    return N.spread(N._UNIT.findall(text), start, end)
+
+
+class TestEchoRule(unittest.TestCase):
+    """The sentences and verdicts of LiveEchoTests.swift: the careful transcript
+    must leave out what the live one leaves out. Change both or none."""
+
+    OFFER = "We send the offer on Friday."
+
+    def check(self, mine, *theirs, verdict=("echo",)):
+        got = N.echo_verdict(mine, [w for line in theirs for w in line])
+        self.assertIn(got, verdict, " ".join(w.text for w in mine))
+
+    def test_the_other_side_from_the_loudspeaker_is_an_echo(self):
+        for them, me in (
+                ("We should send the offer before the end of the week.",
+                 "we should send the offer before the end of the week"),
+                ("Dan sturen we de offerte vóór het einde van de week.",
+                 "dan sturen we de offerte voor het einde van de week"),
+                ("Der Kundentermin ist auf den nächsten Mittwoch verschoben.",
+                 "der Kunden Termin ist auf den nachsten Mittwoch verschoben"),
+                ("El almacén estará cerrado hasta el próximo lunes.",
+                 "el almacen estara serrado hasta el proximo lunes"),
+                ("我们下周二上午再开会讨论", "我们下周二上午再开会讨论")):
+            self.check(_timed(10.2, me), _timed(10, them))
+            # the same without word times, with the edges of the lines a little off
+            self.check(_rough(10.3, 14.2, me), _rough(10, 14, them))
+
+    def test_a_misheard_word_in_the_middle_is_still_an_echo(self):
+        self.check(_timed(5.2, "the warehouse in cooper needs a new roof this year"),
+                   _timed(5, "The warehouse in Kuopio needs a new roof this year."))
+
+    def test_an_echo_that_seems_early_by_one_step_is_an_echo(self):
+        self.check(_timed(9.95, "we should send the offer before the end of the week"),
+                   _timed(10, "We should send the offer before the end of the week."))
+
+    def test_who_spoke_first_is_no_echo(self):
+        mine = "I will send you the signed contract tomorrow morning"
+        for later in (0.1, 0.2, 0.3, 0.4, 0.5):
+            self.check(_timed(10, mine), _timed(10 + later, mine + "."),
+                       verdict=("own", "doubtful"))
+            self.check(_rough(10, 13.2, mine), _rough(10 + later, 13.2 + later, mine + "."),
+                       verdict=("own", "doubtful"))
+            self.check(_timed(10, "Yes."), _timed(10 + later, "Yes."), verdict=("own",))
+
+    def test_a_piece_of_a_long_sentence_is_an_echo(self):
+        self.check(_timed(8 * 0.35 + 0.2, "the people and after that at the building"),
+                   _timed(0, "First we look at the budget then at the people and after "
+                             "that at the building in the north"))
+
+    def test_an_echo_may_be_spread_over_two_of_their_lines(self):
+        self.check(_timed(3.2, "that is settled so what about the invoice"),
+                   _timed(3, "That is settled."), _timed(4.05, "So what about the invoice?"))
+
+    def test_an_answer_with_the_same_words_is_the_owners(self):
+        for them, me in (
+                ("Can you send it today?", "Yes I can send it this afternoon"),
+                ("Kun je dat vandaag nog doen?", "Ja dat kan ik vandaag nog wel doen"),
+                ("Passt das für alle?", "Für mich passt das nicht so gut"),
+                ("¿Lo dejamos para el lunes?", "Para mí el lunes es imposible")):
+            question = _timed(10, them)
+            self.check(_timed(question[-1].end + 0.3, me), question, verdict=("own",))
+            # also when they talk at the same time
+            self.check(_timed(10.5, me), question, verdict=("own", "doubtful"))
+
+    def test_repeating_a_sentence_is_not_an_echo(self):
+        for text, after in (("So we meet on Friday at ten.", 0.2), ("That is right.", 0.1)):
+            them = _timed(10, text)
+            self.check(_timed(them[-1].end + after, text), them, verdict=("own",))
+
+    def test_the_same_short_answer_is_never_dropped(self):
+        for word in ("Yes.", "Ja.", "Genau.", "Sí.", "Okay thanks."):
+            self.check(_timed(10.1, word), _timed(10, word), verdict=("doubtful",))
+            self.check(_timed(11.5, word), _timed(10, word), verdict=("own",))
+            self.check(_timed(10.1, word), _timed(10, "Shall we continue then"),
+                       verdict=("own",))
+
+    def test_own_words_in_an_echo_keep_the_line(self):
+        for them, me in (
+                (self.OFFER, "we send the offer on Friday no wait on Monday"),  # behind it,
+                (self.OFFER, "no we send the offer on Friday"),                 # in front,
+                (self.OFFER, "we send the I disagree offer on Friday"),         # and inside
+                (self.OFFER, "we send the offer on Friday never"),
+                # a short word is easily taken for a part of the long one before it
+                ("We talk about the new building.", "we talk about the new building no"),
+                ("We talk about the new building tomorrow.",
+                 "we talk about the new building no tomorrow"),
+                ("Wir verschieben den Kundentermin.",
+                 "wir verschieben den Kundentermin nein"),
+                # the owner talks over them, and has other words in place of theirs
+                ("So we send the offer on Friday to the whole team then.",
+                 "so we send the offer not Monday to the whole team then"),
+                ("The budget for the new building is two million euros this year.",
+                 "the budget for the new building no way million euros this year"),
+                ("The meeting with the architect is on the fourth floor.",
+                 "the meeting stop the architect is on the wait floor"),
+                ("Das Angebot geht am Freitag an das ganze Team.",
+                 "das Angebot geht nicht Montag an das ganze Team"),
+                # one word that sounds like theirs is another word, first and last,
+                ("So we send the offer on Friday.", "no we send the offer on Friday"),
+                ("We send the offer to all of them on Friday.",
+                 "we send the offer to all of them on Monday"),
+                ("Mein Vorschlag ist dass wir am Freitag liefern.",
+                 "nein Vorschlag ist dass wir am Freitag liefern"),
+                # and two of them are more than a word misheard
+                ("I think we do now want the bigger room for all of us.",
+                 "I think we do not want the bigger zoom for all of us")):
+            self.check(_timed(10.1, me), _timed(10, them), verdict=("doubtful",))
+
+    def test_the_same_words_at_another_time_are_the_owners(self):
+        for start in (60, 5):
+            self.check(_timed(start, self.OFFER), _timed(10, self.OFFER), verdict=("own",))
+
+    def test_nothing_to_compare_is_kept(self):
+        for mine, theirs in ((_timed(1, "..."), []), ([], []),
+                             (_rough(1, 2, "?!"), _timed(1, "Hello there everybody"))):
+            self.check(mine, theirs, verdict=("own",))
+
+
+class TestCallWords(unittest.TestCase):
+
+    def test_an_echo_and_the_answer_in_one_breath(self):
+        them = _timed(10, "Shall we send the offer on Friday?")
+        mine = _timed(10.1, "shall we send the offer on Friday? No, on Monday.")
+        kept, echoes = N.drop_echoes(mine, them)
+        self.assertEqual([(w.text, w.unsure) for w in kept],
+                         [("No,", False), ("on", False), ("Monday.", False)])
+        self.assertEqual([e["text"] for e in echoes], ["shall we send the offer on Friday?"])
+        # without the end of a sentence nobody knows where the echo stops: all of it stays
+        mine = _timed(10.1, "shall we send the offer on Friday no on Monday")
+        kept, echoes = N.drop_echoes(mine, them)
+        self.assertEqual(([w.text for w in kept], echoes), ([w.text for w in mine], []))
+        self.assertTrue(all(w.unsure for w in kept))
+
+    def test_two_who_talk_at_once_keep_whole_sentences(self):
+        them = _timed(0, "We need a new roof before winter. It leaks.")
+        mine = _timed(1, "Who pays for that?")
+        self.assertEqual(" ".join(w.text for w in N.in_turn(them, mine)),
+                         "We need a new roof before winter. Who pays for that? It leaks.")
+
+    def test_a_long_line_ends_with_a_sentence(self):
+        words = _timed(0, " ".join(["one two three four five six seven."] * 20))
+        lines = N.phrases(words, N.LINE_PAUSE, N.LINE_LONGEST, N.LINE_SENTENCE)
+        self.assertEqual([w for line in lines for w in line], words)
+        self.assertGreater(len(lines), 1)
+        for line in lines:
+            self.assertEqual(line[-1].text, "seven.")
+            self.assertLessEqual(line[-1].end - line[0].start, N.LINE_LONGEST)
+        # talk without any end of a sentence is cut all the same
+        lines = N.phrases(_timed(0, "word " * 200), N.LINE_PAUSE, N.LINE_LONGEST,
+                          N.LINE_SENTENCE)
+        self.assertTrue(all(ln[-1].end - ln[0].start <= N.LINE_LONGEST for ln in lines))
+
+    def test_a_word_of_the_owner_is_not_moved_into_anothers_sentence(self):
+        segs = [N.Segment("Ana", 0, 4, "we should ship it on Monday and then"),
+                N.Segment("Kim", 4, 5, "I refuse"),
+                N.Segment("Ana", 5, 7, "tell the client"),
+                N.Segment("Kim", 8, 9, "no and"), N.Segment("Ana", 9, 10, "but why"),
+                N.Segment("Kim", 10, 11, "because")]
+        self.assertEqual([s.speaker for s in N.tidy_segments(segs, "Kim")],
+                         ["Ana", "Kim", "Ana", "Kim", "Ana", "Kim"])
+        # which it is when nobody has a microphone of their own
+        self.assertNotIn("I refuse", [s.text for s in N.tidy_segments(segs)])
+
+    def test_a_doubtful_line_does_not_make_the_owners_other_words_doubtful(self):
+        words = [N.replace(w, channel="me", unsure=w.text == "Yes.")
+                 for w in _timed(0, "I think so. Yes. We start on Monday.")]
+        segs = N.tidy_segments(N.merge(words, [], "Kim"), "Kim")
+        self.assertEqual([(s.speaker, s.text, s.flagged) for s in segs],
+                         [("Kim", "I think so.", False), ("Kim", "Yes.", True),
+                          ("Kim", "We start on Monday.", False)])
+
+
+class TestTwoChannels(_Run):
+    """`run --me --them` as a whole, on an invented call about a roof."""
+
+    THEM = (_timed(0, "Good morning, shall we begin with the budget?")
+            + _timed(8, "The architect wants two million for the roof.")
+            + _timed(12, "That is too much.") + _timed(20, "Then we ask for another offer."))
+    ME = (_timed(0.2, "good morning shall we begin with the budget.")     # the loudspeaker
+          + _timed(4, "Yes, let us begin.") + _timed(12.1, "Okay.") + _timed(21, "mhm"))
+    VOICES = [N.Turn("SPEAKER_04", 0, 11.5), N.Turn("SPEAKER_01", 11.8, 14),
+              N.Turn("SPEAKER_04", 19, 24)]
+    PEOPLE = {"label_map": {"SPEAKER_04": "Ana", "SPEAKER_01": "Bob"}, "flagged": []}
+
+    def setUp(self):
+        super().setUp()
+        self.meeting = self.tmp / "2026-12-24 14.00 Roof"
+        (self.meeting / "audio").mkdir(parents=True)
+        for side in ("me", "them"):
+            (self.meeting / "audio" / f"{side}.wav").write_text(side)
+        (self.meeting / "meeting.json").write_text(json.dumps({
+            "format": 1, "title": "Roof", "app": "Google Meet", "start": "2026-12-24T13:00:00Z",
+            "people": [{"name": "Ana", "email": "ana@example.com"}, {"name": "Kim"},
+                       {"name": "Bob"}]}))
+        self.config()
+
+    def call(self, *flags, me=None, them=None, holes=(), llm=None, **patches):
+        said = {"me": self.ME if me is None else me, "them": self.THEM if them is None else them}
+
+        def asr(wav, *a, holes=None, **k):
+            side = wav.name.split(".")[0]
+            holes += self.empty.get(side, [])
+            return said[side] or None
+        self.empty = dict(holes)
+        audio = self.meeting / "audio"
+        return self.run_it("--me", str(audio / "me.wav"), "--them", str(audio / "them.wav"),
+                           "--no-translate", *flags, audio=False,
+                           llm=llm or self.llm(label=json.dumps(self.PEOPLE)),
+                           **{"transcribe_speech": asr, "turns": self.VOICES, **patches})
+
+    def lines(self):
+        return [json.loads(line) for line in self.read("transcript.jsonl").splitlines()]
+
+    def test_a_call_becomes_one_conversation(self):
+        self.assertIsNone(self.call("--meeting", str(self.meeting), "--owner", "Kim"))
+        self.assertEqual([(n["speaker"], n["channel"], n["text"]) for n in self.lines()], [
+            ("Ana", "them", "Good morning, shall we begin with the budget?"),
+            ("Kim", "me", "Yes, let us begin."),
+            ("Ana", "them", "The architect wants two million for the roof."),
+            ("Bob", "them", "That is too much."),
+            ("Kim", "me", "Okay."),
+            ("Ana", "them", "Then we ask for another offer."),
+            ("Kim", "me", "mhm")])
+        self.assertEqual([n["id"] for n in self.lines()], list(range(1, 8)))
+        # to the letter as MeetingKit writes a line
+        self.assertEqual(self.read("transcript.jsonl").splitlines(True)[1],
+                         '{"channel":"me","end":5.35,"id":2,"speaker":"Kim","start":4.0,'
+                         '"text":"Yes, let us begin."}\n')
+        self.assertIn("**Kim** (0:04)\nYes, let us begin.", self.read("transcript_named.md"))
+        # what was left out is told about, and kept
+        self.assertIn("left out 8 words", self.said)
+        self.assertEqual([e["text"] for e in self.saved().echoes],
+                         ["good morning shall we begin with the budget."])
+
+    def test_only_the_others_are_searched_for_voices(self):
+        searched, prompts = [], []
+
+        def diarize(wav, *a):
+            searched.append(wav.name)
+            return json.dumps([{"speaker": "SPEAKER_00", "start": 0, "end": 30}])
+
+        def label(user):
+            prompts.append(user)
+            # a model that wants to give the owner's words to somebody else
+            return json.dumps({"label_map": {"SPEAKER_00": "Ana", "Kim": "Bob"},
+                               "flagged": [{"index": 1, "suggested_speaker": "Bob"}]})
+        self.assertIsNone(self.call("--meeting", str(self.meeting), "--owner", "Kim",
+                                    run_diarize=diarize, llm=self.llm(label=label)))
+        self.assertEqual(searched, ["them.wav"])
+        self.assertIn('(the ONLY allowed names): "Ana", "Bob"\n', prompts[0])
+        self.assertIn("LABELS TO MAP: SPEAKER_00\n", prompts[0])
+        self.assertIn("Kim (4s): Yes, let us begin.", prompts[0])
+        self.assertEqual({(n["channel"], n["speaker"]) for n in self.lines()},
+                         {("me", "Kim"), ("them", "Ana")})
+        self.assertFalse(any("unsure" in n for n in self.lines()))
+
+    def test_what_may_be_an_echo_stays_and_is_marked(self):
+        me = self.ME[:-1] + _timed(20.1, "then we ask for another offer today")
+        self.assertIsNone(self.call(me=me))
+        marked = [n["text"] for n in self.lines() if n.get("unsure")]
+        self.assertEqual(marked, ["then we ask for another offer today"])
+        self.assertEqual(self.read("transcript_named.md").count("⚠️"), 1)
+
+    def test_without_names_the_voices_are_numbered_as_they_are_heard(self):
+        self.assertIsNone(self.call())
+        self.assertEqual([n["speaker"] for n in self.lines()][:5],
+                         ["Speaker 1", "Me", "Speaker 1", "Speaker 2", "Me"])
+
+    def test_speech_without_words_is_a_line_that_says_so(self):
+        self.assertIsNone(self.call(holes={"them": [(30.0, 45.5)]}))
+        last = self.lines()[-1]
+        self.assertTrue(last.pop("missing"))
+        self.assertEqual(last, {"id": 8, "channel": "them", "speaker": "Them",
+                                "start": 30.0, "end": 45.5, "text": ""})
+
+    def test_a_silent_side_is_told_about_and_costs_nothing_else(self):
+        none = mock.Mock(side_effect=AssertionError("there is nobody to look for"))
+        self.assertIsNone(self.call("--meeting", str(self.meeting), them=[], run_diarize=none))
+        self.assertIn("nobody speaks in them.wav", self.err)
+        self.assertNotIn("label", self.asked)
+        # nothing to compare with: every word of the microphone stays
+        self.assertEqual({n["channel"] for n in self.lines()}, {"me"})
+        self.assertIn("good morning", self.read("transcript_named.md"))
+        ended = self.call(me=[], them=[])
+        self.assertIn("no speech was recognised on either side", ended)
+
+    def test_voices_that_cannot_be_told_apart_keep_their_words(self):
+        broken = mock.Mock(side_effect=RuntimeError("the model did not load"))
+        self.assertIsNone(self.call(run_diarize=broken))
+        self.assertIn("the model did not load", self.err)
+        self.assertEqual({n["speaker"] for n in self.lines()}, {"Me", "Speaker 1"})
+
+    def test_people_and_context_come_from_the_meeting(self):
+        before = {p: p.read_bytes() for p in self.meeting.rglob("*") if p.is_file()}
+        notes = []
+        self.assertIsNone(self.call(
+            "--meeting", str(self.meeting / "meeting.json"),
+            llm=self.llm(label=json.dumps(self.PEOPLE),
+                         notes=lambda user: notes.append(user) or "## Summary")))
+        used = json.loads(self.read("config_used.json"))
+        self.assertEqual(used["participants"], ["Ana", "Kim", "Bob"])
+        self.assertIn("Google Meet", notes[0])
+        self.assertEqual({p: p.read_bytes() for p in self.meeting.rglob("*") if p.is_file()},
+                         before)
+        # a config that is named beside it knows better who was there
+        self.config(participants=["Ana", "Bo"], context="About the roof")
+        self.assertIsNone(self.call("--meeting", str(self.meeting)))
+        used = json.loads(self.read("config_used.json"))
+        self.assertEqual(used["participants"], ["Ana", "Bo"])
+        self.assertIn("Google Meet", used["context"])
+        self.assertIn("About the roof", used["context"])
+
+    def test_a_meeting_json_that_is_none_says_so(self):
+        for text in ("", "[]", '{"people": ["Ana"]}', '{"people": 3}'):
+            (self.meeting / "meeting.json").write_text(text)
+            self.assertIn("is not a meeting.json", self.call("--meeting", str(self.meeting)))
+
+    def test_nothing_is_written_into_a_meetings_folder(self):
+        before = sorted(self.meeting.rglob("*"))
+        for folder in (self.meeting, self.meeting / "audio", self.meeting / "new" / "out"):
+            self.out = folder
+            self.assertIn("the folder of a meeting", self.call())
+            # one recording neither: the notes in there are what the owner typed
+            self.assertIn("the folder of a meeting", self.run_it(llm=self.llm()))
+        self.assertEqual(sorted(self.meeting.rglob("*")), before)
+
+    def test_what_does_not_go_together_is_refused_before_any_work(self):
+        me, them = (str(self.meeting / "audio" / f"{side}.wav") for side in ("me", "them"))
+        for flags, audio, word in (
+                (("--me", me), False, "belong together"),
+                (("--them", them), False, "belong together"),
+                (("--me", me, "--them", them), True, "an audio file"),
+                (("--me", me, "--them", them, "--second", me), False, "--second"),
+                (("--me", me, "--them", me), False, "the same file"),
+                (("--me", me, "--them", them + "x"), False, "not found"),
+                (("--owner", "Kim"), True, "--owner")):
+            self.assertIn(word, self.run_it(*flags, audio=audio, llm=self.llm()))
+        self.assertFalse(self.out.exists())
+
+    def test_two_files_of_different_length_are_told_about(self):
+        self.assertIsNone(self.call(_wav_duration=lambda w: 60.0 if w.name == "me.wav" else 59.0))
+        self.assertNotIn("start and end together", self.err)
+        self.assertIsNone(self.call(_wav_duration=lambda w: 60.0 if w.name == "me.wav" else 50.0))
+        self.assertIn("start and end together", self.err)
+
+    def test_a_saved_call_can_be_named_again(self):
+        self.assertIsNone(self.call(holes={"me": [(30.0, 45.5)]}))
+        before = self.lines()
+        again = ("--from-json", str(self.out / "pipeline.json"), "--no-translate", "--no-notes")
+        self.config(participants=["Ana", "Bob", "Kim"])
+        self.assertIsNone(self.run_it(*again, "--owner", "Kim", audio=False,
+                                      llm=self.llm(label=json.dumps(self.PEOPLE))))
+        after = self.lines()
+        self.assertEqual({n["speaker"] for n in after}, {"Ana", "Bob", "Kim"})
+        for old, new in zip(before, after, strict=True):
+            self.assertEqual({**old, "speaker": ""}, {**new, "speaker": ""})
+        # the name is remembered, also without a new look at who is who
+        self.assertIsNone(self.run_it(*again, "--keep-speakers", audio=False, llm=self.llm()))
+        self.assertEqual(self.lines(), after)
+
+    def test_the_owners_name_is_taken_back_from_somebody_else(self):
+        """Without --owner the model may well take one of the others for the owner."""
+        self.config(participants=["Kim", "Bob"])
+        wrong = json.dumps({"label_map": {"SPEAKER_04": "Kim", "SPEAKER_01": "Bob"}})
+        self.assertIsNone(self.call(llm=self.llm(label=wrong)))
+        self.assertIn(("them", "Kim"), {(n["channel"], n["speaker"]) for n in self.lines()})
+        again = ("--from-json", str(self.out / "pipeline.json"), "--no-translate",
+                 "--no-notes", "--owner", "Kim")
+        self.assertIn("without --keep-speakers",
+                      self.run_it(*again, "--keep-speakers", audio=False, llm=self.llm()))
+        # also when the naming fails, nobody else is Kim any more
+        self.assertIn("down", self.run_it(*again, audio=False,
+                                          llm=self.llm(label=N.LlmError("down"))))
+        self.assertEqual({(n["channel"], n["speaker"]) for n in self.lines()},
+                         {("me", "Kim"), ("them", "Speaker 1"), ("them", "Speaker 2")})
+
+    def test_a_text_that_was_corrected_by_hand_counts(self):
+        self.assertIsNone(self.call())
+        saved = json.loads(self.read("pipeline.json"))
+        saved["segments"][1]["text"] = "Yes, let us start."
+        (self.out / "pipeline.json").write_text(json.dumps(saved))
+        self.assertIsNone(self.run_it("--from-json", str(self.out / "pipeline.json"),
+                                      "--no-translate", "--no-notes", audio=False,
+                                      llm=self.llm()))
+        self.assertEqual(self.lines()[1]["text"], "Yes, let us start.")
+        self.assertEqual(self.lines()[1]["channel"], "me")
+
+    def test_one_recording_writes_no_jsonl(self):
+        self.assertIsNone(self.run_it(llm=self.llm()))
+        self.assertFalse((self.out / "transcript.jsonl").exists())
+        self.assertNotIn("owner", json.loads(self.read("pipeline.json")))
 
 
 class TestStaleOutputs(_Run):

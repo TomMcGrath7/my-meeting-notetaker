@@ -4,7 +4,8 @@ notetaker.py — on-device post-meeting note taker for macOS / Apple Silicon.
 
 Pipeline (each stage runs alone, so peak RAM ~= the single biggest model):
 
-    audio.m4a
+    audio.m4a                                     (or the two channels of a call:
+                                                   --me mic.wav --them call.wav)
       └─ (optional) speech denoise          -> clean.wav
       └─ speech diarize --json              -> who spoke when   (turns)
       └─ speech vad                         -> where the speech is
@@ -32,6 +33,8 @@ from __future__ import annotations
 import argparse
 import bisect
 import contextlib
+import functools
+import heapq
 import http.client
 import ipaddress
 import itertools
@@ -181,8 +184,8 @@ def find_config(named: str | None) -> dict:
     """The config that was named, else config.yaml in this folder. Who starts
     with the notetaker has neither, and gets a transcript all the same."""
     if named is None and not Path("config.yaml").exists():
-        print("• no config.yaml, so the speakers keep their numbers. To have them named, "
-              "copy config.example.yaml to config.yaml and fill in who was there.")
+        print("• no config.yaml, so no participants to name the speakers with. Copy "
+              "config.example.yaml to config.yaml and fill in who was there to have that.")
         return {}
     return load_config(Path(named or "config.yaml"))
 
@@ -222,6 +225,8 @@ class Word:
     start: float
     end: float
     blur: float = 0.0  # how far off the times may be, when they are guessed
+    channel: str = ""  # "me" for what the owner's own microphone heard (--me)
+    unsure: bool = False   # may be the others, heard through the loudspeaker
 
 @dataclass
 class Segment:
@@ -239,6 +244,10 @@ class Pipeline:
     words: list[Word] = field(default_factory=list)
     segments: list[Segment] = field(default_factory=list)
     label_map: dict[str, str] = field(default_factory=dict)
+    # Only for the two channels of a call (--me, --them):
+    owner: str = ""    # the name of whoever is behind --me
+    holes: list[dict] = field(default_factory=list)    # speech without words
+    echoes: list[dict] = field(default_factory=list)   # left out of "me"
 
     def to_json(self) -> str:
         return json.dumps({
@@ -249,6 +258,8 @@ class Pipeline:
                        if v or k in ("text", "start", "end")} for w in self.words],
             "segments": [asdict(s) for s in self.segments],
             "label_map": self.label_map,
+            **({"owner": self.owner, "holes": self.holes, "echoes": self.echoes}
+               if self.owner else {}),
         }, indent=2)
 
     @classmethod
@@ -259,6 +270,8 @@ class Pipeline:
         p.words = [Word(**w) for w in d.get("words", [])]
         p.segments = [Segment(**s) for s in d.get("segments", [])]
         p.label_map = d.get("label_map", {})
+        p.owner = d.get("owner", "")
+        p.holes, p.echoes = d.get("holes", []), d.get("echoes", [])
         return p
 
 def read_pipeline(path: Path) -> Pipeline:
@@ -873,10 +886,12 @@ def unsplice_time(t: float, pieces: list[Piece], by: float | None = None) -> flo
 
 def transcribe_speech(wav: Path, model: str, language: str | None,
                       chunk_seconds: float = VAD_CHUNK_SECONDS,
-                      progress=None, strict: bool = False) -> list[Word] | None:
+                      progress=None, strict: bool = False,
+                      holes: list | None = None) -> list[Word] | None:
     """Transcribe only the speech in `wav`. Returns None when the VAD finds no
     speech at all, so the caller can fall back to plain chunking rather than
-    return an empty transcript for a recording that is merely very quiet."""
+    return an empty transcript for a recording that is merely very quiet.
+    `holes` gets the (start, end) of speech the recogniser made nothing of."""
     dur = _wav_duration(wav)
     norm = wav.parent / "_vad_norm.wav"
     try:
@@ -911,6 +926,9 @@ def transcribe_speech(wav: Path, model: str, language: str | None,
             tmp.unlink()
         except OSError:
             pass
+    if holes is not None:
+        holes += [(c.pieces[0].start, c.pieces[-1].start + c.pieces[-1].length)
+                  for c in chunks if _is_hole(c)]
     return _stitch(checked(chunks, "--vad-chunk", chunk_seconds, strict))
 
 # A backstop for the loops that still get through: a long run of short words
@@ -992,8 +1010,9 @@ def _turn_for(t: float, turns: list[Turn]) -> str:
             best, best_gap = turn.speaker, gap
     return best
 
-def merge(words: list[Word], turns: list[Turn]) -> list[Segment]:
-    """Assign each word to a speaker, then coalesce consecutive same-speaker words."""
+def merge(words: list[Word], turns: list[Turn], owner: str = "") -> list[Segment]:
+    """Assign each word to a speaker, then coalesce consecutive same-speaker words.
+    What came from the owner's own microphone is the owner's, whatever the turns say."""
     if not words:
         return []
     if not turns:
@@ -1001,14 +1020,15 @@ def merge(words: list[Word], turns: list[Turn]) -> list[Segment]:
     segments: list[Segment] = []
     cur: Segment | None = None
     for w in words:
-        spk = _turn_for((w.start + w.end) / 2.0, turns)
-        if cur and cur.speaker == spk:
+        spk = owner if w.channel else _turn_for((w.start + w.end) / 2.0, turns)
+        if cur and cur.speaker == spk and cur.flagged == w.unsure:
             cur.text += " " + w.text
             cur.end = w.end
         else:
             if cur:
                 segments.append(cur)
-            cur = Segment(speaker=spk, start=w.start, end=w.end, text=w.text)
+            cur = Segment(speaker=spk, start=w.start, end=w.end, text=w.text,
+                          flagged=w.unsure, flag_reason=ECHO_DOUBT if w.unsure else "")
     if cur:
         segments.append(cur)
     for s in segments:
@@ -1024,12 +1044,14 @@ _MIN_FLIP_WORDS = 2   # a fragment this short, mid-sentence, wedged between two
                       # blocks of the SAME other speaker is diarizer thrash.
 UNKNOWN_SPEAKER = "Unknown speaker"    # with a number: a voice that is nobody on the list
 
-def _coalesce(segs: list[Segment]) -> list[Segment]:
+def _coalesce(segs: list[Segment], owner: str = "") -> list[Segment]:
     """Merge consecutive same-speaker segments into one (copies, never mutates
-    the input). Flags and reasons are unioned; span/text are joined."""
+    the input). Flags and reasons are unioned; span/text are joined. Only the
+    owner's doubtful lines stay apart: the rest of what they said is certain."""
     out: list[Segment] = []
     for s in segs:
-        if out and out[-1].speaker == s.speaker:
+        if (out and out[-1].speaker == s.speaker
+                and not (s.speaker == owner and s.flagged != out[-1].flagged)):
             prev = out[-1]
             prev.text = f"{prev.text} {s.text}".strip()
             prev.end = s.end
@@ -1039,29 +1061,31 @@ def _coalesce(segs: list[Segment]) -> list[Segment]:
             out.append(replace(s))
     return out
 
-def _absorb_noise_flips(segs: list[Segment]) -> list[Segment]:
+def _absorb_noise_flips(segs: list[Segment], owner: str = "") -> list[Segment]:
     """Reassign a very short, non-sentence fragment to its neighbours when both
     sides are the same OTHER speaker (a one-word speaker flip mid-sentence is
     almost always a timing artifact, not a real turn). Never the words of an
-    unknown speaker: nobody on the list may be on record for those."""
+    unknown speaker: nobody on the list may be on record for those. And never from
+    or to the owner of a microphone of their own: that is no guess."""
     out: list[Segment] = []
     for i, s in enumerate(segs):
         prev = out[-1] if out else None
         nxt = segs[i + 1] if i + 1 < len(segs) else None
         if (prev and nxt and prev.speaker == nxt.speaker != s.speaker
                 and not s.speaker.startswith(UNKNOWN_SPEAKER)
+                and owner not in (s.speaker, prev.speaker)
                 and len(s.text.split()) <= _MIN_FLIP_WORDS
                 and not _SENTENCE_END.search(s.text)):
             s = replace(s, speaker=prev.speaker)
         out.append(replace(s))
     return out
 
-def tidy_segments(segs: list[Segment]) -> list[Segment]:
+def tidy_segments(segs: list[Segment], owner: str = "") -> list[Segment]:
     """Coalesce same-speaker runs, absorb tiny noise flips, coalesce again.
     Idempotent. Deliberately does NOT snap long turns to sentence boundaries —
     real fast turn-taking often lacks punctuation at the handoff, so that would
     move whole blocks to the wrong speaker."""
-    return _coalesce(_absorb_noise_flips(_coalesce(segs)))
+    return _coalesce(_absorb_noise_flips(_coalesce(segs, owner), owner), owner)
 
 # --------------------------------------------------------------------------- #
 # stage 5/6 — LLM: relabel + correct, then notes  (text only)
@@ -1608,21 +1632,24 @@ def _flagged_lines(raw, count: int, canon: dict[str, str]) -> list[dict]:
     return out
 
 def label_and_correct(segs: list[Segment], roster: list[str], context: str,
-                      **llm_kw) -> tuple[dict[str, str | None], list[dict]]:
+                      owner: str = "", **llm_kw) -> tuple[dict[str, str | None], list[dict]]:
     """Ask who the raw labels are. Returns the map from label to roster name
     (None, or a name that is not on the roster, for a voice that is nobody on
-    it) and the lines the model is unsure about."""
+    it) and the lines the model is unsure about. The lines of the `owner` are
+    shown, since they say much about the others, and not asked about."""
     # Truncate each segment: attribution needs identity signal, not every word.
     # On a long meeting the full text buries the instruction and weaker local
     # models start summarising instead of emitting the label JSON.
     def clip(t: str, n: int = 240) -> str:
         return (t[:n] + "…") if len(t) > n else t
-    labels = sorted({s.speaker for s in segs})
+    labels = sorted({s.speaker for s in segs} - {owner})
+    known = (f"KNOWN: the lines of {owner} come from {owner}'s own microphone. No label is "
+             f"{owner}, under whatever name.\n\n" if owner else "")
     allowed = ", ".join(f'"{r}"' for r in roster)
     lines = [f"[{i}] {s.speaker} ({s.start:.0f}s): {clip(s.text)}"
              for i, s in enumerate(segs)]
     user = (f"PARTICIPANTS (the ONLY allowed names): {allowed}\n\n"
-            f"CONTEXT:\n{context}\n\n"
+            f"CONTEXT:\n{context}\n\n{known}"
             f"SPEAKER LABELS TO MAP: {', '.join(labels)}\n\n"
             f"TRANSCRIPT ({len(segs)} segments):\n<transcript>\n" + "\n".join(lines) +
             f"\n</transcript>\n\nNow output ONLY the JSON object. Every label in "
@@ -1654,13 +1681,14 @@ STRAY_SHARE = 0.05       # of all words
 
 def name_speakers(segs: list[Segment], roster: list[str],
                   label_map: dict[str, str | None],
-                  flagged: list[dict]) -> list[Segment]:
+                  flagged: list[dict], owner: str = "") -> list[Segment]:
     """The segments under the names the model gave them; copies, so the raw
     ones survive. A voice that is nobody on the roster becomes "Unknown speaker
     N" and is told about: under a listed name, that person would be on record
-    for everything the guest said. Only a small stray joins its neighbour."""
+    for everything the guest said. Only a small stray joins its neighbour. What
+    the `owner` said stays as it is: that was never a guess."""
     names = {label: label_map.get(label, label)
-             for label in dict.fromkeys(s.speaker for s in segs)}
+             for label in dict.fromkeys(s.speaker for s in segs) if label != owner}
     total = sum(len(s.text.split()) for s in segs)
     strays = set()
     unknown = 0
@@ -1683,10 +1711,13 @@ def name_speakers(segs: list[Segment], roster: list[str],
               f"transcript" + (f"; the model guessed {guess}" if guess else "")
               + ". If you know who it is, add the name to participants and name "
               "the speakers again (--from-json).", file=sys.stderr)
-    out = [replace(s, speaker=names[s.speaker], flag_reason="",
+    out = [replace(s) if s.speaker == owner else
+           replace(s, speaker=names[s.speaker], flag_reason="",
                    flagged=names[s.speaker] not in roster) for s in segs]
     for f in flagged:
         s = out[f["index"]]
+        if s.speaker == owner:
+            continue
         s.flagged, s.flag_reason = True, f["reason"]
         s.speaker = f["suggested_speaker"] or s.speaker
     named = [i for i, s in enumerate(out) if s.speaker in roster]
@@ -2442,6 +2473,313 @@ def merge_second(pipe: Pipeline, b_words: list[Word], b_name: str, out: OutDir,
     return True
 
 # --------------------------------------------------------------------------- #
+# two channels of one call  (--me, --them)
+# --------------------------------------------------------------------------- #
+
+# MeetingKit records a call as two files that start together: the owner's microphone
+# and what the Mac plays. Who "me" is, is then known, and only the others have to be
+# told apart by voice. With loudspeakers the microphone hears the others too, and what
+# they say would stand in the transcript twice, once under the owner's name.
+#
+# The rule for that is MeetingKit's, number for number (Live/EchoFilter.swift), so that
+# the careful transcript leaves out what the live one left out: change both or none. A
+# line only goes when it holds nothing but what the others said at that very moment, and
+# not before they said it. One word may differ, since a name sounds different through a
+# loudspeaker, but not the first or the last. Anything more may be the owner's own:
+# then it stays, marked as uncertain.
+ECHO_LATEST = 1.2        # how much later the microphone may have a word
+ECHO_EARLIEST = -0.5     # so much too early it is the same word, but no echo
+ECHO_STEP = 0.08         # word times come in steps of this size
+ECHO_PAUSE = 1.0         # a choice: what the microphone heard is judged between pauses
+LINE_PAUSE = 2.0         # one line of transcript.jsonl: no longer pause than this,
+LINE_SENTENCE = 10.0     # after so many seconds it ends with the sentence,
+LINE_LONGEST = 20.0      # and here at the latest
+ECHO_DOUBT = "the microphone may have heard the others here"
+
+_STOP = re.compile(r"[.!?…。！？][\"”'’»)\]]*$")
+
+def phrases(words: list[Word], pause: float = math.inf, longest: float = math.inf,
+            sentence: float = math.inf) -> list[list[Word]]:
+    """The words in pieces: cut in every silence over `pause` seconds, at the end of a
+    sentence once the piece is `sentence` seconds long, and before it is longer than
+    `longest`."""
+    out: list[list[Word]] = []
+    for w in words:
+        if out:
+            piece = out[-1]
+            first, last = piece[0], piece[-1]
+            if not (w.start - last.end > pause or w.end - first.start > longest
+                    or (last.end - first.start >= sentence and _STOP.search(last.text))):
+                piece.append(w)
+                continue
+        out.append([w])
+    return out
+
+def _echo_tokens(words) -> list[Word]:
+    """Words as they can be compared: no case, accents or marks. Scripts without
+    spaces give one for every character."""
+    import unicodedata
+    out = []
+    for w in words:
+        text = "".join(c for c in unicodedata.normalize("NFD", w.text.casefold())
+                       if unicodedata.category(c) != "Mn")
+        parts, word = [], ""
+        for c in unicodedata.normalize("NFC", text):
+            if re.match(f"[{_ASIAN}]", c):
+                parts += [word, c]
+                word = ""
+            elif unicodedata.category(c)[0] in "LMN":
+                word += c
+            elif c not in "'’":
+                parts.append(word)
+                word = ""
+        out += [replace(w, text=part) for part in (*parts, word) if part]
+    return out
+
+@functools.lru_cache(maxsize=100_000)
+def _distance(a: str, b: str) -> int:
+    """How many letters to change, add or leave out to make one word the other."""
+    row = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        diagonal, row[0] = row[0], i
+        for j, y in enumerate(b, 1):
+            diagonal, row[j] = row[j], min(diagonal + (x != y), row[j - 1] + 1, row[j] + 1)
+    return row[-1]
+
+def _alike(a: str, b: str) -> str:
+    """Two recognisers hear one word a little differently: with less than one letter
+    in four changed it is the "same" word, up to half it is "similar". "Nein" is not
+    "mein", and "can't" is not "can"."""
+    if a == b:
+        return "same"
+    longest = max(len(a), len(b))
+    if abs(len(a) - len(b)) * 2 > longest:
+        return "other"
+    far = _distance(a, b)
+    return "same" if far * 4 < longest else "similar" if far * 2 <= longest else "other"
+
+def _is_split(word: str, first: str, second: str) -> bool:
+    """One recogniser writes "Kundentermin", the other "Kunden Termin". Both parts
+    must be needed: "building" and "no" are not the word "building"."""
+    both = first + second
+    return (_alike(both, word) == "same"
+            and _distance(both, word) < min(_distance(first, word), _distance(second, word)))
+
+def _echo_match(a: list[Word], b: list[Word]) -> list[tuple[str, int]]:
+    """For every word of `a` its partner in `b`, as (how alike, which one): the
+    cheapest way to read `a` as a piece of `b`. Words of `b` that the microphone
+    missed cost next to nothing."""
+    price = {"same": 0, "similar": 0.6, "other": 1}
+    cost = [[float(i)] + [0.0] * len(b) for i in range(len(a) + 1)]
+    step = [[(1, 0, "extra")] * (len(b) + 1) for _ in range(len(a) + 1)]
+    for i in range(1, len(a) + 1):
+        for j in range(1, len(b) + 1):
+            x, y = a[i - 1], b[j - 1]
+            slack = x.blur + y.blur
+            near = ECHO_EARLIEST - slack <= x.start - y.start <= ECHO_LATEST + slack
+            kind = _alike(x.text, y.text) if near else "other"
+            ways = [(cost[i - 1][j - 1] + price[kind], (1, 1, kind)),
+                    (cost[i - 1][j] + 1, (1, 0, "extra")),
+                    # after the last word of `a` the rest of `b` is free
+                    (cost[i][j - 1] + (0 if i == len(a) else 0.05), (0, 1, ""))]
+            if near and i > 1 and _is_split(y.text, a[i - 2].text, x.text):
+                ways.append((cost[i - 2][j - 1] + 0.1, (2, 1, "same")))
+            if near and j > 1 and _is_split(x.text, b[j - 2].text, y.text):
+                ways.append((cost[i - 1][j - 2] + 0.1, (1, 2, "same")))
+            cost[i][j], step[i][j] = min(ways, key=lambda way: way[0])   # the first of equals
+    out, i, j = [], len(a), len(b)
+    while i:
+        of_a, of_b, kind = step[i][j]
+        i, j = i - of_a, j - of_b
+        out += [(kind, j)] * of_a
+    return out[::-1]
+
+def echo_verdict(mine: list[Word], theirs: list[Word]) -> str:
+    """What one line of the microphone is: "echo" (nothing but the other side),
+    "own", or "doubtful" (some of both, or not to be decided)."""
+    if not mine:
+        return "own"
+    since = mine[0].start - ECHO_LATEST - 1
+    until = mine[-1].end - ECHO_EARLIEST + 1
+    a = _echo_tokens(mine)
+    b = sorted(_echo_tokens(w for w in theirs
+                            if w.end + w.blur > since and w.start - w.blur < until),
+               key=lambda w: w.start)
+    match = _echo_match(a, b) if a and b else []
+    same = [(a[i], b[j]) for i, (kind, j) in enumerate(match) if kind == "same"]
+    if not same:
+        return "own"
+    # Somebody who repeats a sentence starts after it. An echo starts while it is
+    # still spoken.
+    delay = sorted(x.start - y.start for x, y in same)[len(same) // 2]
+    first, last = same[0][1], same[-1][1]
+    allowed = min(0.5 if len(a) < 6 else ECHO_LATEST, max(0.4, 0.8 * (last.end - first.start)))
+    # Too early gets no slack: with times that are only roughly known, who was first
+    # is not known either.
+    at_once = -ECHO_STEP <= delay <= allowed + a[0].blur + first.blur
+    # "Yes" and "Yes" at the same moment: an echo, or both of them. Nobody can tell.
+    if len(a) < 3 or sum(len(w.text) for w in a) < 8:
+        return "doubtful" if len(same) == len(a) and at_once else "own"
+    kinds = [kind for kind, _ in match]
+    # The word that may differ is never the first or the last, where a "no" of the
+    # owner stands. Two are the owner talking over it.
+    if ("extra" not in kinds and kinds[0] == kinds[-1] == "same"
+            and len(a) - len(same) <= 1 and len(same) * 4 >= len(a) * 3):
+        if at_once:
+            return "echo"
+        return "doubtful" if a[0].start < last.end else "own"
+    longest = max(len(list(run)) for kind, run in itertools.groupby(kinds) if kind == "same")
+    return "doubtful" if longest >= 3 and at_once else "own"
+
+def drop_echoes(mine: list[Word], theirs: list[Word]) -> tuple[list[Word], list[dict]]:
+    """(the owner's words, the lines that were left out). A doubtful line is judged
+    again sentence by sentence, since it is often an echo and the answer to it in one
+    breath. What is in doubt then stays, marked."""
+    kept, echoes = [], []
+    for line in phrases(mine, pause=ECHO_PAUSE, longest=LINE_LONGEST):
+        parts = [(echo_verdict(line, theirs), line)]
+        if parts[0][0] == "doubtful":
+            apart = [(echo_verdict(s, theirs), s) for s in phrases(line, sentence=0.0)]
+            if any(verdict != "own" for verdict, _ in apart):
+                parts = apart
+        for verdict, part in parts:
+            if verdict == "echo":
+                echoes.append({"start": part[0].start, "end": part[-1].end,
+                               "text": _join_words(part)})
+            else:
+                kept += [replace(w, unsure=verdict == "doubtful") for w in part]
+    return kept, echoes
+
+def in_turn(theirs: list[Word], mine: list[Word]) -> list[Word]:
+    """Both sides as one conversation, in the order in which the sentences began.
+    Word by word, two people who talk at once would cut each other to pieces."""
+    sides = (phrases(side, pause=ECHO_PAUSE, longest=LINE_LONGEST, sentence=0.0)
+             for side in (theirs, mine))
+    return [w for part in heapq.merge(*sides, key=lambda p: p[0].start) for w in part]
+
+def render_lines(pipe: Pipeline) -> str:
+    """transcript.jsonl: a call as MeetingKit writes it, one JSON object per spoken
+    line (its README, "The files of a meeting"), so that the app can take it over."""
+    names: dict[str, str] = {}
+    def name(speaker: str) -> str:
+        if re.fullmatch(r"SPEAKER_\d+", speaker):
+            return names.setdefault(speaker, f"Speaker {len(names) + 1}")
+        return speaker
+    owners = _owners(pipe.words, pipe.segments)
+    if owners:
+        said = [(pipe.segments[i], list(words))
+                for i, words in itertools.groupby(pipe.words, key=lambda w: owners[id(w)])]
+    else:              # the text of the segments was changed by hand: that one counts
+        said = [(s, [Word(s.text, s.start, s.end,
+                          channel="me" if s.speaker == pipe.owner else "")])
+                for s in pipe.segments]
+    lines = []
+    for seg, words in said:
+        for part in phrases(words, LINE_PAUSE, LINE_LONGEST, LINE_SENTENCE):
+            lines.append({"channel": part[0].channel or "them",
+                          "speaker": name(seg.speaker), "text": _join_words(part),
+                          "start": part[0].start, "end": max(w.end for w in part),
+                          **({"unsure": True} if seg.flagged else {})})
+    for hole in pipe.holes:
+        lines.append({**hole, "speaker": pipe.owner if hole["channel"] == "me" else "Them",
+                      "text": "", "missing": "somebody speaks here, and the speech "
+                                             "recognition made nothing of it"})
+    lines.sort(key=lambda line: line["start"])
+    return "".join(json.dumps({**line, "id": n, "start": round(line["start"], 2),
+                               "end": round(line["end"], 2)},
+                              ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+                   for n, line in enumerate(lines, 1))
+
+def read_meeting(path: Path) -> dict:
+    """Participants and context from the meeting.json of MeetingKit, in the shape of a
+    config. The file and its folder belong to the app: they are only read."""
+    path = path / "meeting.json" if path.is_dir() else path
+    try:
+        facts = json.loads(path.read_text(encoding="utf-8"))
+        people = [p.get("name") or p.get("email") for p in facts.get("people") or []]
+        context = [f"{what}: {facts[key]}" for what, key in (
+            ("Meeting", "title"), ("App", "app"), ("Start", "start")) if facts.get(key)]
+    except (OSError, ValueError, AttributeError, TypeError) as e:
+        why = e.strerror if isinstance(e, OSError) else type(e).__name__
+        sys.exit(f"error: {path} is not a meeting.json that can be read ({why}).")
+    return {"participants": people, "context": "\n".join(context)}
+
+def channel_words(wav: Path, name: str, args) -> tuple[list[Word], list[tuple[float, float]]]:
+    """(the words of one channel, the stretches of speech without words). Unlike a
+    recording of everybody, one side of a call may well be silent from start to end,
+    so silence is not transcribed: that makes up text."""
+    progress = lambda i, n, t: print(f"  chunk {i}/{n} … {t} words")
+    holes: list[tuple[float, float]] = []
+    try:
+        if args.no_vad:
+            words = align_words(wav, args.model, args.language, strict=args.strict,
+                                chunk_seconds=args.align_chunk or ALIGN_CHUNK_SECONDS,
+                                progress=progress)
+        else:
+            words = transcribe_speech(wav, args.model, args.language,
+                                      chunk_seconds=args.vad_chunk, progress=progress,
+                                      strict=args.strict, holes=holes)
+    except AlignmentCollapse as e:
+        sys.exit(f"error: {name}: {e}.")
+    if words is None:
+        print(f"warning: nobody speaks in {name}. If that is wrong, look whether the "
+              f"recording has sound.", file=sys.stderr)
+    words, dropped = drop_loops(words or [])
+    if dropped:
+        print(f"  dropped {dropped} words of decoder loop (marked {LOOP_MARK})")
+    print(f"  {len(words)} words")
+    return words, holes
+
+def transcribe_call(args, out_dir: Path, owner: str) -> Pipeline:
+    """The audio work on the two channels of a call. Both start at zero, so they
+    have one clock, and only "them" is searched for speakers."""
+    wavs = {side: to_wav16k(Path(getattr(args, side)), out_dir / f"{side}.wav")
+            for side in ("them", "me")}
+    long = {side: _wav_duration(wav) for side, wav in wavs.items()}
+    if abs(long["me"] - long["them"]) > 2.0:
+        print(f"warning: --me is {hhmmss(long['me'])} long and --them {hhmmss(long['them'])}. "
+              f"Two channels of one call start and end together, so the times of one of "
+              f"them may be wrong.", file=sys.stderr)
+    if not args.no_vad:
+        tell_idle_flags(args)
+    said, holes = {}, []
+    for side, wav in wavs.items():
+        name = Path(getattr(args, side)).name
+        print(f"• {'the others' if side == 'them' else owner}: {name}")
+        if args.denoise:
+            print("• denoising…")
+            wavs[side] = wav = denoise(wav, out_dir / f"{side}.clean.wav")
+        said[side], empty = channel_words(wav, name, args)
+        holes += [{"channel": side, "start": s, "end": e} for s, e in empty]
+    if not said["me"] and not said["them"]:
+        sys.exit("error: no speech was recognised on either side of the call, so there "
+                 "is nothing to write.")
+    turns = []
+    if said["them"]:
+        print("• diarizing the others…")
+        why = "no voices were found"
+        try:
+            turns = parse_diarize(run_diarize(wavs["them"], args.diarize_engine,
+                                              args.vad_filter, args.cluster_threshold))
+        except RuntimeError as e:      # the words of both sides are there: keep them
+            why = str(e)
+        print(f"  {len(turns)} turns, {len({t.speaker for t in turns})} apparent speakers")
+        if not turns:
+            print(f"warning: the others could not be told apart, so they all stand under "
+                  f"one speaker: {why}", file=sys.stderr)
+    mine, echoes = drop_echoes([replace(w, channel="me") for w in said["me"]], said["them"])
+    if echoes:
+        print(f"  left out {len(said['me']) - len(mine)} words that the microphone only "
+              f"heard from the others")
+    unsure = sum(w.unsure for w in mine)
+    if unsure:
+        print(f"  {unsure} words may be the others' too. They stay, marked as uncertain")
+    words = in_turn(said["them"], mine)
+    return Pipeline(audio=str(args.them), turns=turns, words=words,
+                    segments=merge(words, turns, owner), owner=owner,
+                    holes=holes, echoes=echoes)
+
+# --------------------------------------------------------------------------- #
 # commands
 # --------------------------------------------------------------------------- #
 
@@ -2668,6 +3006,15 @@ def pick_primary(first: Path, second: Path, choice: str,
               f"is the default")
     return (first, second) if choice == "first" else (second, first)
 
+def tell_idle_flags(args) -> None:
+    """Flags for fixed windows, given to a run that transcribes speech only."""
+    idle = [flag for flag, given in (
+        ("--align-chunk", args.align_chunk), ("--align-report", args.align_report),
+        ("--realign-passes", args.realign_passes != REALIGN_PASSES)) if given]
+    if idle:
+        print(f"note: {', '.join(idle)} only counts for fixed windows (--transcript or "
+              f"--no-vad). Here --vad-chunk sets the size.", file=sys.stderr)
+
 def transcribe_primary(src: Path, out_dir: Path, args,
                        transcript_text: str | None) -> Pipeline:
     """The audio work on the main recording: who speaks when, the words, and
@@ -2701,12 +3048,7 @@ def transcribe_primary(src: Path, out_dir: Path, args,
     # is split across chunks by duration, which only holds on the plain
     # timeline, so --transcript (and --no-vad) keep the fixed chunks.
     if not fixed_chunks:
-        idle = [flag for flag, given in (
-            ("--align-chunk", args.align_chunk), ("--align-report", args.align_report),
-            ("--realign-passes", args.realign_passes != REALIGN_PASSES)) if given]
-        if idle:
-            print(f"note: {', '.join(idle)} only counts for fixed windows (--transcript or "
-                  f"--no-vad). Here --vad-chunk sets the size.", file=sys.stderr)
+        tell_idle_flags(args)
         print("• finding speech…")
         try:
             words = transcribe_speech(wav, args.model, args.language,
@@ -2749,12 +3091,14 @@ def transcribe_primary(src: Path, out_dir: Path, args,
 
 # What a run can leave behind for a person to use, in the order it is listed.
 OUTPUTS = (("transcript_named.md", "speaker-attributed transcript"),
+           ("transcript.jsonl", "the same, one JSON object a line, for the app"),
            ("transcript_en.md", "the same transcript in English"),
            ("transcript_merged.md", "both recordings as one transcript"),
            ("disagreements.md", "where the two recordings disagree, ranked"),
            ("notes.md", "summary / decisions / action items"),
            ("pipeline.json", "all intermediates (reuse with --from-json)"))
-WORKING_AUDIO = ("audio.wav", "audio.clean.wav", "audio2.wav", "audio2.clean.wav")
+WORKING_AUDIO = ("audio.wav", "audio.clean.wav", "audio2.wav", "audio2.clean.wav",
+                 "me.wav", "me.clean.wav", "them.wav", "them.clean.wav")
 # The participants and context a run used. DropMemo writes config.yaml anew for
 # every memo, so going on with a run later needs its own copy.
 CONFIG_USED = "config_used.json"
@@ -2827,13 +3171,47 @@ def resume_command(args, out_dir: Path, failed: list[str], second: Path | None) 
             cmd.append("--no-judge")
     return shlex.join(cmd)
 
+def read_settings(args) -> dict:
+    """The config, or with --meeting the facts of that meeting. A --config that is
+    named beside it adds its context, and its participants count instead."""
+    if not args.meeting:
+        return find_config(args.config)
+    facts = read_meeting(Path(args.meeting))
+    cfg = load_config(Path(args.config)) if args.config else {}
+    context = [facts["context"], str(cfg.get("context") or "").strip()]
+    return {**cfg, "participants": cfg.get("participants") or facts["participants"],
+            "context": "\n".join(filter(None, context))}
+
+def check_sources(args) -> list[Path]:
+    """The recordings of this run, or one sentence about why it cannot be started."""
+    if args.me or args.them:
+        if not (args.me and args.them):
+            sys.exit("error: --me and --them belong together: the microphone, and what "
+                     "the computer played of the same call.")
+        others = [name for name, given in (
+            ("an audio file", args.file), ("--from-json", args.from_json),
+            ("--transcript", args.transcript), ("--second", args.second),
+            ("--align-report", args.align_report)) if given]
+        if others:
+            sys.exit(f"error: --me and --them do not go together with {', '.join(others)}.")
+        files = [Path(args.me), Path(args.them)]
+    else:
+        files = [] if args.from_json else [Path(args.file)]
+    for f in files:
+        if not f.is_file():
+            sys.exit(f"error: audio file not found: {f}")
+    if len(files) == 2 and files[0].samefile(files[1]):
+        sys.exit("error: --me and --them are the same file.")
+    return files
+
 def cmd_run(args):
     with contextlib.ExitStack() as until_done:
         _run(args, until_done)
 
 def _run(args, until_done: contextlib.ExitStack):
-    cfg = find_config(args.config)
-    roster = read_roster(cfg)
+    sources = check_sources(args)
+    cfg = read_settings(args)
+    everybody = read_roster(cfg)
     context = str(cfg.get("context") or "").strip()
     if args.keep_speakers and not args.from_json:
         sys.exit("error: --keep-speakers keeps the names of a saved run, so it "
@@ -2848,10 +3226,12 @@ def _run(args, until_done: contextlib.ExitStack):
         sys.exit("error: --primary second needs two audio files. With a "
                  "pipeline.json on either side, the first one is the default: "
                  "swap the two instead.")
-    if not args.from_json and not Path(args.file).is_file():
-        sys.exit(f"error: audio file not found: {args.file}")
 
     out_dir = Path(args.out_dir)
+    for folder in (out_dir.resolve(), *out_dir.resolve().parents):
+        if os.path.exists(folder / "meeting.json"):
+            sys.exit(f"error: {folder} is the folder of a meeting, where only the app "
+                     f"writes. Name another folder with --out-dir.")
     known_dir = out_dir.is_dir()
     if known_dir:                      # before this run reads or asks anything
         until_done.enter_context(alone_in(out_dir))
@@ -2873,6 +3253,23 @@ def _run(args, until_done: contextlib.ExitStack):
             transcript_text = Path(args.transcript).read_text(encoding="utf-8").strip() or None
         except (OSError, ValueError) as e:
             sys.exit(f"error: --transcript {args.transcript} cannot be read: {e}")
+    owner = " ".join((args.owner or "").split())
+    if owner and not (args.me or saved and saved.owner):
+        sys.exit("error: --owner is the name of whoever is behind --me, and this is not "
+                 "a recording with --me and --them.")
+    owner = owner or (saved.owner if saved else "Me" if args.me else "")
+    if saved and saved.owner:
+        if owner != saved.owner and any(s.speaker == owner for s in saved.segments):
+            # The model had given that name to one of the others: back to the raw voices.
+            if args.keep_speakers:
+                sys.exit(f"error: one of the others is called {owner} in this run. Name the "
+                         f"speakers again, without --keep-speakers.")
+            saved.segments = []
+        for s in saved.segments:
+            s.speaker = owner if s.speaker == saved.owner else s.speaker
+        saved.owner = owner
+    # the owner is known by the microphone, and nobody else can be them
+    roster = [name for name in everybody if name.casefold() != owner.casefold()]
     naming = bool(roster) and not args.keep_speakers
     translating = not args.no_translate and not (args.language or "").lower().startswith("en")
     judging = bool(second) and not args.no_judge
@@ -2894,7 +3291,7 @@ def _run(args, until_done: contextlib.ExitStack):
                          + (" --no-judge" if second else "")
                          + (" --keep-speakers." if saved else
                             ", and no participants in the config."))
-    for p in (None if saved else Path(args.file), second):
+    for p in (*sources, second):
         if p and any((out_dir / n).exists() and p.samefile(out_dir / n)
                      for n in (*WORKING_AUDIO, "pipeline.json")):
             sys.exit(f"error: {p} is a file of an earlier run in the folder this "
@@ -2904,14 +3301,14 @@ def _run(args, until_done: contextlib.ExitStack):
         out_dir.mkdir(parents=True, exist_ok=True)
         until_done.enter_context(alone_in(out_dir))
     out = OutDir(out_dir, [p for p in map(Path, filter(None, (
-        args.from_json, None if saved else args.file, args.second, args.transcript)))
+        args.from_json, *sources, args.second, args.transcript)))
         if p.exists()])
     # Making part of a run again, in its own folder: the rest still belongs to it. Another
     # saved run that only lies in this folder is another meeting.
     same_run = saved and Path(args.from_json).resolve() == (out_dir / "pipeline.json").resolve()
     if not same_run:
         out.move_aside(RUN_FILES)
-    used = {"participants": roster, "context": context}
+    used = {"participants": everybody, "context": context}
     cap = llm_kw.get("num_ctx_max") or cfg.get("num_ctx_max")
     if cap and cap != DEFAULT_NUM_CTX_MAX:
         used["num_ctx_max"] = cap
@@ -2920,6 +3317,9 @@ def _run(args, until_done: contextlib.ExitStack):
 
     if saved:
         pipe = saved
+    elif args.me:
+        pipe = transcribe_call(args, out_dir, owner)
+        out.write("pipeline.json", pipe.to_json())
     else:
         src = Path(args.file)
         if both_audio:
@@ -2929,8 +3329,8 @@ def _run(args, until_done: contextlib.ExitStack):
         pipe = transcribe_primary(src, out_dir, args, transcript_text)
         # The hour of work, safe before any model is asked for anything.
         out.write("pipeline.json", pipe.to_json())
-    raw = [] if pipe.words and pipe.turns else pipe.segments
-    raw = raw or merge(pipe.words, pipe.turns)
+    raw = [] if pipe.words and (pipe.turns or owner) else pipe.segments
+    raw = raw or merge(pipe.words, pipe.turns, owner)
     if not pipe.segments:
         pipe.segments = raw
 
@@ -2961,13 +3361,15 @@ def _run(args, until_done: contextlib.ExitStack):
     if not naming:
         print("• speakers: kept as saved" if args.keep_speakers else
               "• no participants in config — skipping LLM attribution.")
+    elif owner and all(s.speaker == owner for s in raw):
+        print(f"• nobody but {owner} speaks — nobody to name.")
     elif not pipe.turns and len(roster) > 1 and pipe.words:
         print("• one block of speech for several participants — nobody to name.")
     else:
         print("• attributing speakers via LLM…")
         with step(NAMING):
-            label_map, flagged = label_and_correct(raw, roster, context, **llm_kw)
-            pipe.segments = name_speakers(raw, roster, label_map, flagged)
+            label_map, flagged = label_and_correct(raw, roster, context, owner, **llm_kw)
+            pipe.segments = name_speakers(raw, roster, label_map, flagged, owner)
             pipe.label_map = label_map
             print(f"  {len({s.speaker for s in pipe.segments} & set(roster))} of "
                   f"{len(roster)} participants named")
@@ -2975,12 +3377,14 @@ def _run(args, until_done: contextlib.ExitStack):
             out.move_aside([name for name, _ in OUTPUTS] + ["merge.json"])
 
     before = len(pipe.segments)
-    pipe.segments = tidy_segments(pipe.segments)
+    pipe.segments = tidy_segments(pipe.segments, owner)
     if len(pipe.segments) < before:
         print(f"• tidied segments: {before} → {len(pipe.segments)} "
               f"(merged same-speaker splits / absorbed stray words)")
     with step(SAVING):
         out.write("transcript_named.md", render_named(pipe.segments))
+        if owner:
+            out.write("transcript.jsonl", render_lines(pipe))
         out.write("pipeline.json", pipe.to_json())
 
     # Notes before the translation: one call against many, and the one most
@@ -3084,6 +3488,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     r = sub.add_parser("run", parents=[common], help="full pipeline")
     r.add_argument("file", nargs="?", help="audio file (m4a/wav/mp3/caf)")
+    r.add_argument("--me",
+                   help="with --them, instead of an audio file: a call recorded as two "
+                        "files that start together. This one is the microphone, so all "
+                        "of it is the --owner, but for what it heard of the others "
+                        "through the loudspeaker. Also writes transcript.jsonl.")
+    r.add_argument("--them",
+                   help="with --me: what the computer played, everybody else on the call")
+    r.add_argument("--owner", default=None,
+                   help="with --me: the name of whoever is behind the microphone "
+                        "(default: Me)")
+    r.add_argument("--meeting",
+                   help="a meeting's folder, or its meeting.json: take the participants "
+                        "and the context from there. It is only read")
     r.add_argument("--config", default=None,
                    help="participants + context (YAML or JSON). Not given: "
                         "config.yaml in this folder, if there is one")
@@ -3175,8 +3592,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main():
     args = build_parser().parse_args()
-    if args.cmd == "run" and not args.file and not args.from_json:
-        sys.exit("error: provide an audio file, or --from-json pipeline.json")
+    if args.cmd == "run" and not (args.file or args.from_json or args.me or args.them):
+        sys.exit("error: provide an audio file, the two files of a call (--me, --them), "
+                 "or --from-json pipeline.json")
     args.func(args)
 
 if __name__ == "__main__":
