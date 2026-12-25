@@ -8,7 +8,9 @@ and after the call `notetaker.py` processes it in stages: ffmpeg, then the `spee
 device. Only text leaves the machine, for the LLM steps: speaker relabelling, translation to
 English and the notes. Those can run on Anthropic, a Claude subscription (`claude-cli`), or a
 local Ollama model. Each stage loads one model and releases it, to keep RAM low. An optional
-second recording of the same meeting can be merged in (`--second`). DropMemo is a small macOS
+second recording of the same meeting can be merged in (`--second`). A call recorded as two
+channels goes in as `--me` (the microphone, so the owner) and `--them` (what the computer
+played), and also gives `transcript.jsonl` in MeetingKit's format. DropMemo is a small macOS
 app on top of the same pipeline.
 
 ## Running and testing
@@ -62,6 +64,12 @@ app on top of the same pipeline.
   there is no `.env` file.
 - Per the README: never run `speech transcribe` on a whole long file; the pipeline chunks it.
 - If a new speech-swift version changes its output format, re-capture the fixtures.
+- The echo rule (which lines of `--me` are only the others, heard through the loudspeaker)
+  stands twice: `echo_verdict` in `notetaker.py`, and
+  `MeetingKit/Sources/MeetingKit/Live/EchoFilter.swift`. Change both or none, and the same
+  sentences in both tests: `TestEchoRule` and `LiveEchoTests.swift`. One thing is only in
+  `notetaker.py`: it looks further around for words whose times are guessed. MeetingKit has
+  lines, and their times are real.
 - Commit messages and PR descriptions: no em or en dashes, and no Co-Authored-By or other AI attribution lines.
 - PR titles, and the squash commit each becomes: `type(scope): what changed, in plain words`.
   Types: feat, fix, docs, refactor, test, perf, chore, ci, build, revert; `!` after the type or
