@@ -33,10 +33,10 @@ public enum TranscriptText {
     /// that the times stay useful in a long monologue. A stretch that was not transcribed stands alone.
     public static func blocks(_ lines: [TranscriptLine]) -> [Block] {
         var out: [Block] = []
-        var lastEnd = 0.0
         for line in lines {
-            if let last = out.indices.last, line.missing == nil, out[last].missing == nil, out[last].speaker == line.speaker, out[last].unsure == line.unsure,
-               line.start - lastEnd <= 30, out[last].text.count < 1200 {
+            if let last = out.indices.last, line.missing == nil, out[last].missing == nil,
+               out[last].speaker == line.speaker, out[last].unsure == line.unsure,
+               line.start - out[last].end <= 30, out[last].text.count < 1200 {
                 out[last].text += " " + line.text
                 out[last].end = max(out[last].end, line.end)
                 out[last].lineIDs.append(line.id)
@@ -44,7 +44,6 @@ public enum TranscriptText {
                 out.append(Block(speaker: line.speaker, start: line.start, end: line.end, text: line.text,
                                  unsure: line.unsure, missing: line.missing, lineIDs: [line.id]))
             }
-            lastEnd = max(lastEnd, line.end)
         }
         return out
     }
