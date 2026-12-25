@@ -38,7 +38,13 @@ let fakeEngine = URL(fileURLWithPath: #filePath).deletingLastPathComponent().del
             $0.engine = ["python3", fakeEngine]
             $0.summaryModel = "small:4b"
             $0.summaryServer = address
-        }, liveEngine: { $0.liveEngine() }, calendar: ICSCalendar(files: [file], timeZone: vienna))
+        }, liveEngine: {
+            // Minutes of sound come within a moment here, so the engine may be as far behind as it likes.
+            var limits = EngineLimits()
+            limits.behind = 1e5
+            guard let command = $0.engineCommand else { return nil }
+            return EngineProcess(command, limits: limits)
+        }, calendar: ICSCalendar(files: [file], timeZone: vienna))
         await s.director.start()
 
         // 14:09. Lunch was at 14:05, and nobody asked about that.
@@ -85,7 +91,8 @@ let fakeEngine = URL(fileURLWithPath: #filePath).deletingLastPathComponent().del
         // What is on the disk.
         let meeting = try s.store.load(id), files = try s.store.files(id)
         #expect(try s.store.ids() == [id])
-        #expect(meeting.state == .summarised && meeting.people == [Person(name: "Anna Example", email: "anna@example.com")])
+        // The careful transcript could still be made.
+        #expect(meeting.state == .recorded && meeting.people == [Person(name: "Anna Example", email: "anna@example.com")])
         #expect(meeting.madeBy["live"] == "fake engine" && meeting.madeBy["summary"] == "ollama small:4b")
         #expect(meeting.problems == [])
         let lines = try s.store.transcript(id)

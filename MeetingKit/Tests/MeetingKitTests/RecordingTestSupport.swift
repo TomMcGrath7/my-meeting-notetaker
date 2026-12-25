@@ -49,17 +49,25 @@ final class ScriptedSource: AudioSource, @unchecked Sendable {
     let notice: AsyncStream<String>.Continuation
     private let lock = NSLock()
     private var sound: AsyncThrowingStream<AudioBlock, Error>.Continuation?
-    private var _stops = 0
+    private var _starts = 0, _stops = 0
     var startError: Error?
     /// `start` waits until this many seconds have passed on the clock.
     var startGate: (clock: ManualClock, seconds: Double)?
     var endsOnStop = true
+    /// `start` waits until `stop` is called, and then fails: as when nobody has answered macOS about the microphone.
+    var waitsForStop = false
 
     init() { (notices, notice) = AsyncStream.makeStream() }
 
+    var starts: Int { lock.withLock { _starts } }
     var stops: Int { lock.withLock { _stops } }
 
     func start(channels: Set<AudioChannel>) async throws -> AsyncThrowingStream<AudioBlock, Error> {
+        lock.withLock { _starts += 1 }
+        if waitsForStop {
+            while stops == 0 { try await Task.sleep(nanoseconds: 1_000_000) }
+            throw CancellationError()
+        }
         if let gate = startGate { try? await gate.clock.time.sleep(gate.seconds) }
         if let startError { throw startError }
         let (stream, out) = AsyncThrowingStream<AudioBlock, Error>.makeStream()

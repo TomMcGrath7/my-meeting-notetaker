@@ -303,6 +303,24 @@ import Glibc
         #expect(try r.seconds(m.id, .them) == 11)
     }
 
+    /// It hung for long, and then all of it comes at once: only what the silence covered is lost to the live text.
+    @Test func aSideThatWasStuckForLongIsHeardAgain() async throws {
+        let r = Rig()
+        let m = try await r.session.start()
+        func theirs() -> Double { r.engine.fed.last { $0.channel == .them }?.end ?? 0 }
+        try await r.play(0..<5)
+        try await r.play(5..<30, them: nil)
+        try await eventually("the silence") { theirs() == 9 }
+        for start in 5..<30 { r.source.send(block(.them, Double(start), 1, value: 2000)) }
+        try await eventually("the sound") { theirs() == 30 }
+        #expect(isInOrder(r))
+        await r.session.stop()
+        let holes = try r.store.transcript(m.id).filter { $0.missing != nil }
+        #expect(holes.allSatisfy { $0.channel == .them && $0.start >= 5 && $0.end <= 9 })
+        #expect(holes.reduce(0) { $0 + $1.end - $1.start } == 4)
+        #expect(try r.seconds(m.id, .them) == 30)
+    }
+
     @Test func recordingWithoutLiveTextHasNoHoles() async throws {
         let r = Rig(live: false)
         let m = try await r.session.start()

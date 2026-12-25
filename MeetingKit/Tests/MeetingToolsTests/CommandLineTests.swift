@@ -247,6 +247,13 @@ import MeetingKit
         #expect(Set(checks.map { $0["text"]! }).count == checks.count, "\(checks)")
     }
 
+    @Test func theDoctorLooksForOllamaWhereTheSettingsSay() async throws {
+        let ollama = FakeOllama.server { _, _ in [] }, address = ollama.address, b = Bench()
+        try SettingsFile(in: b.store.root).change { $0.summaryServer = address }
+        let said = await b.run("doctor")
+        #expect(said.out.contains("small:4b"), "\(said.out)")
+    }
+
     // MARK: the real program
 
     @Test func theRealProgramGivesResultsOnStdoutAndCodes() async throws {

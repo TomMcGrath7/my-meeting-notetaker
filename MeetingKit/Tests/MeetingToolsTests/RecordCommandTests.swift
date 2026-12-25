@@ -54,17 +54,32 @@ import Darwin
         #expect(said.out.contains("Kim: 1.0 seconds"))
     }
 
-    @Test(arguments: [SIGINT, SIGTERM])
+    @Test func aRecordingGoesOnWhenNobodyReadsItsLines() async throws {
+        let b = try Self.bench(), me = try Self.sound(b, "me.wav", [(1, true), (2, false), (1, true), (2, false)])
+        let talk = try Talk(["record", "--from", me], b.environment)
+        talk.stopReading()
+        #expect(await talk.end(within: 60) == 0, "\(talk.err)")
+        #expect(talk.err.contains("The recording goes on"), "\(talk.err)")
+        let id = try #require(try b.store.ids().first)
+        #expect(try b.store.load(id).state == .recorded)
+        #expect(try WAVReader(b.store.files(id).audio(.me)).seconds == 6)
+    }
+
+    /// SIGHUP: the window of the terminal was closed.
+    @Test(arguments: [SIGINT, SIGTERM, SIGHUP])
     func ctrlCClosesTheRecordingProperly(signal: Int32) async throws {
-        let b = try Self.bench(), me = try Self.sound(b, "me.wav", [(120, true)])
+        let b = try Self.bench(), me = try Self.sound(b, "me.wav", [(1, true), (1, false), (120, true)])
         let talk = try Talk(["record", "--from", me], b.environment)
         let id = try await Self.running(b)
+        #expect(await talk.line(within: 30)?.contains("Kim: 1.0 seconds") == true, "\(talk.err)")
+        try await Task.sleep(for: .seconds(2))
         #expect(kill(talk.process.processIdentifier, signal) == 0)
         #expect(await talk.end(within: 60) == 0, "\(talk.err)")
         let meeting = try b.store.load(id)
         #expect(meeting.state == .recorded && meeting.end != nil)
         #expect(!meeting.problems.contains(Recovery.sentence))
-        #expect(try b.store.transcript(id).contains { $0.speaker == "Kim" })
+        // The line that was being said is finished too.
+        #expect(try b.store.transcript(id).filter { $0.speaker == "Kim" && $0.missing == nil }.count == 2, "\(talk.err)")
     }
 
     @Test func aRecordingThatWasKilledIsRepairedByTheNext() async throws {

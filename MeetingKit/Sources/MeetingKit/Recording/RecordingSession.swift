@@ -47,9 +47,10 @@ public actor RecordingSession {
     private var waiting: [AudioChannel: Double] = [:]
     private var tooFarBehind: Set<AudioChannel> = []
     private var unheard = Unheard()
-    /// How far the engine has the sound of a channel, and how far with the silence that was put behind it.
-    private var given: [AudioChannel: (sound: Double, until: Double)] = [:]
-    /// So many seconds one side may arrive after the other before it counts as silent.
+    /// How far the engine has the sound of a channel, how far with the silence that was put behind it, and
+    /// how far the recording was when the channel last sent something.
+    private var given: [AudioChannel: (sound: Double, until: Double, seenAt: Double)] = [:]
+    /// So many seconds one side may send nothing, while the other does, before it counts as silent.
     private var lag = 1.0
 
     /// The channels that are completely silent now.
@@ -317,7 +318,8 @@ public actor RecordingSession {
         if case .failed(let why) = state.live { miss(block, why); return }
         if let last = given[block.channel], last.until > last.sound, block.start < last.until - 0.05 {
             // The engine has heard silence for this time and must not go back. From now on the silence waits longer.
-            lag = min(10, max(lag, soundUntil - block.start + 1))
+            lag = min(5, max(lag, soundUntil - last.seenAt + 1))
+            given[block.channel] = (last.sound, last.until, soundUntil)
             miss(block, "the sound of one side arrived too late")
             return
         }
@@ -331,7 +333,7 @@ public actor RecordingSession {
         tooFarBehind.remove(block.channel)
         unheard.add(block)
         hand(block)
-        given[block.channel] = (block.end, block.end)
+        given[block.channel] = (block.end, block.end, soundUntil)
     }
 
     private func hand(_ block: AudioBlock) {
@@ -350,11 +352,12 @@ public actor RecordingSession {
     private func feedSilence() {
         guard state.live == .loading || state.live == .listening else { return }
         for (channel, last) in given where !tooFarBehind.contains(channel) {
-            let end = min(soundUntil - lag, last.sound + 4)
+            // A side may also be far behind and send all the time, as after a sleep. That is no silence.
+            let end = last.sound + min(soundUntil - last.seenAt - lag, 4)
             guard end - last.until >= 0.5 else { continue }
             let count = Int(((end - last.until) * Double(AudioBlock.sampleRate)).rounded())
             let silence = AudioBlock(channel: channel, start: last.until, samples: [Int16](repeating: 0, count: count))
-            given[channel] = (last.sound, silence.end)
+            given[channel] = (last.sound, silence.end, last.seenAt)
             hand(silence)
         }
     }
@@ -497,6 +500,10 @@ public actor RecordingSession {
         stopping = job
         return await job.value
     }
+
+    /// Says that `stop` is on its way. Whoever stops the source beside it says so first: else a start that is cut
+    /// off by that looks like one that failed.
+    func willStop() { stopAsked = true }
 
     private func finishUp() async -> Meeting? {
         let source = self.source, limit = options.sourceLimit

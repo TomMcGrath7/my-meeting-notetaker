@@ -119,7 +119,7 @@ struct Lookout {
             let why: String
             switch q.cause {
             case .microphoneFree: why = "the app let go of the microphone"
-            case .nextCall: why = "the next meeting in the calendar begins"
+            case .nextCall: why = "the next meeting in the calendar seems to have begun"
             case .silence: why = "nothing was heard for a long time"
             case .eventOver: why = "the meeting should be over, and it is quiet"
             }

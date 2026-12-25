@@ -32,6 +32,8 @@ public struct AfterCall: Sendable {
     /// Returns what did not work, as sentences. Throws only when it was cancelled; the meeting is then as if the step
     /// that was cut off had never begun.
     public func run(_ id: MeetingID, progress: @escaping @Sendable (Step, String) -> Void = { _, _ in }) async throws -> [String] {
+        // Somebody has deleted it while it waited for its turn.
+        do { _ = try store.load(id) } catch StoreError.noSuchMeeting { return [] } catch {}
         var failures: [String] = []
         if settings.finalPass, (try? store.load(id))?.madeBy["transcript"] == nil {
             if let why = try await attempt(id, Self.noTranscript, { try await transcribe(id, progress) }) { failures.append(why) }

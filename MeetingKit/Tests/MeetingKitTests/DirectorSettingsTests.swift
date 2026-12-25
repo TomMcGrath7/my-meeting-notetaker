@@ -46,6 +46,15 @@ import Testing
         #expect(all["owner"] as? String == "Kim" && all["keepSoundDays"] as? Int == 7 && all["summaryModel"] as? String == "small:4b")
     }
 
+    @Test func changesAtTheSameMomentAllCount() async throws {
+        let t = try TempFolder(), file = SettingsFile(in: t.url)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for n in 0..<60 { group.addTask { _ = try file.change { $0.apps["org.example.app\(n)"] = .never } } }
+            try await group.waitForAll()
+        }
+        #expect(file.load().settings.apps.count == 60)
+    }
+
     @Test(arguments: ["{ owner: Kim }", "", "[]", #"{"owner": 5}"#, #"{"apps": {"us.zoom.xos": "sometimes"}}"#, #"{"library": "Meetings"}"#,
                       #"{"keepSoundDays": 0}"#, #"{"askMinutesBefore": 600}"#])
     func aDamagedFileIsToldAndNeverWrittenOver(content: String) throws {

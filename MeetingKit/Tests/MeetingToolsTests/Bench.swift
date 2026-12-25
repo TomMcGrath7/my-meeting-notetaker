@@ -127,6 +127,8 @@ final class Talk: @unchecked Sendable {  // Used by one test, one step after the
     func send(_ line: String) { send(Data((line + "\n").utf8)) }
     func send(_ data: Data) { try? input.fileHandleForWriting.write(contentsOf: data) }
     func close() { try? input.fileHandleForWriting.close() }
+    /// As `| head` does when it has enough.
+    func stopReading() { try? output.fileHandleForReading.close() }
 
     /// The next line, or nil when there is none within `seconds` or the program has closed its output.
     func line(within seconds: Double = 20) async -> String? {

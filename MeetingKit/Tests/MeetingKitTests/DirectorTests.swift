@@ -284,6 +284,40 @@ import Glibc
         await s.director.quit()
     }
 
+    /// macOS may never answer about the microphone. That costs this recording and nothing else.
+    @Test func aStartThatNeverReturnsHoldsUpNothing() async throws {
+        let never = ManualClock()
+        let s = try Stage(source: { source, number in if number == 0 { source.startGate = (never, 1) } })
+        await s.director.start()
+        await s.director.startRecording()
+        try await eventually("it waits for the microphone") { s.sources.all.first?.starts == 1 }
+        await s.director.stopRecording()
+        try await eventually("it is given up") {
+            s.clock.advance(1e5)
+            return await s.director.state.phase == .idle
+        }
+        await s.director.startRecording()
+        let id = try await s.recording()
+        try await s.play(0..<2)
+        await s.director.quit()
+        #expect(try s.store.ids() == [id] && s.store.load(id).state == .recorded)
+    }
+
+    /// The next recording stops the sound of the one before it, whichever of the two comes first.
+    @Test func aRecordingThatIsOverBeforeItBeganIsNoTrouble() async throws {
+        let s = try Stage(source: { source, number in source.waitsForStop = number == 0 })
+        await s.director.start()
+        await s.director.startRecording()
+        try await eventually("it waits for the microphone") { s.sources.all.first?.starts == 1 }
+        await s.director.stopRecording()
+        await s.director.startRecording()
+        let id = try await s.recording()
+        try await s.play(0..<2)
+        await s.director.quit()
+        #expect(await s.director.state.troubles == [])
+        #expect(try s.store.ids() == [id])
+    }
+
     #if os(Linux)
     @Test func aFullDiskEndsTheRecordingAndKeepsWhatIsThere() async throws {
         let s = try Stage()
@@ -373,6 +407,62 @@ import Glibc
         let asked = server.requests.filter { $0.path == "/api/chat" }.map { FakeOllama.prompt($0).contains("bicycle") }
         #expect(asked == [false, false, true])
         await s.director.quit()
+    }
+
+    @Test func aSummaryThatIsAskedForTooEarlyIsMadeOnce() async throws {
+        let server = Writer.server(), s = try Stage(settings: with(server), engineLimit: 30)
+        await s.director.start()
+        let id = try await s.call()
+        try await s.play(0..<5)
+        s.talk()
+        try await s.play(5..<20)
+        s.engines.all[0].hangsInFinish = true
+        try await s.mic.use()
+        await s.pass(7)
+        try await eventually("the sound is over") { s.sources.all[0].stops >= 1 }
+        #expect(try s.store.load(id).state == .recording)
+        await s.director.summarise(id)
+        try await eventually("it is closed") {
+            await s.pass(1)
+            return try s.store.load(id).state != .recording
+        }
+        try await s.summarised(id)
+        #expect(Writer.count(server) == 1)
+        await s.director.quit()
+    }
+
+    @Test func aFailureStaysInTheWindowWhenTheNextMeetingGoesWell() async throws {
+        let server = FakeOllama.server { request, n in n == 0 ? FakeServer.reply("{}", status: 500) : FakeOllama.stream(.init(text: Writer.answer), to: request) }
+        let s = try Stage(settings: with(server))
+        await s.director.start()
+        let bad = try await s.call()
+        try await s.play(0..<5)
+        s.talk()
+        try await s.play(5..<20)
+        try await s.hangUp(bad)
+        try await eventually("the sentence") { await s.director.state.troubles.contains { $0.hasPrefix("\(bad): ") } }
+
+        let good = try await s.call(Stage.teams)
+        try await s.play(0..<5)
+        s.talk("bicycle")
+        try await s.play(5..<20)
+        try await s.hangUp(good)
+        try await s.summarised(good)
+        #expect(await s.director.state.troubles.contains { $0.hasPrefix("\(bad): ") })
+        await s.director.summarise(bad)
+        try await s.summarised(bad)
+        #expect(await s.director.state.troubles == [])
+        await s.director.quit()
+    }
+
+    @Test func aMeetingThatWasDeletedWhileItWaitedIsLeftOut() async throws {
+        let server = Writer.server(), t = TempStore()
+        var settings = MeetingSettings()
+        with(server)(&settings)
+        let id = try t.store.create(title: "Gone", start: christmasEve).id
+        try FileManager.default.removeItem(at: t.store.files(id).folder)
+        #expect(try await AfterCall(store: t.store, settings: settings).run(id) == [])
+        #expect(server.requests.isEmpty)
     }
 
     // MARK: the end, and the next start

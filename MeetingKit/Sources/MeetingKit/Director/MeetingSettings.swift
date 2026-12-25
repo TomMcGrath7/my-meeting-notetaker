@@ -86,9 +86,14 @@ public struct MeetingSettings: Codable, Equatable, Sendable {
         return EngineProcess(engineCommand)
     }
 
+    /// Where Ollama listens.
+    public func ollama(_ environment: [String: String] = ProcessInfo.processInfo.environment) throws -> OllamaServer {
+        try summaryServer.map { try OllamaServer($0) } ?? OllamaServer.fromEnvironment(environment)
+    }
+
     /// The model that writes the summaries. Throws a sentence that says what to do when there is none.
     public func openModel(_ environment: [String: String] = ProcessInfo.processInfo.environment) async throws -> any TextModel {
-        let server = try summaryServer.map { try OllamaServer($0) } ?? OllamaServer.fromEnvironment(environment)
+        let server = try ollama(environment)
         if let name = summaryModel, !name.allSatisfy(\.isWhitespace) { return try await OllamaModel.open(name, on: server) }
         let has: String
         do {
@@ -134,20 +139,30 @@ public struct SettingsFile: Sendable {
     /// this version does not know too. A file that cannot be read is moved aside first; `problem` then says where to.
     @discardableResult
     public func change(_ edit: (inout MeetingSettings) -> Void) throws -> (settings: MeetingSettings, problem: String?) {
-        var (settings, problem) = load()
-        edit(&settings)
-        var all: [String: Any] = [:]
-        if problem != nil {
-            let aside = try moveAside()
-            problem = "The settings could not be read, so new ones were begun. The old ones are in \(aside.path)."
-        } else if FileManager.default.fileExists(atPath: url.path) {
-            all = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any] ?? [:]
+        let folder = url.deletingLastPathComponent()
+        try SafeFile.makeFolder(folder)
+        // The app and the command line may both do this at the same moment.
+        return try SafeFile.alone(in: folder) { try changed(edit) }
+    }
+
+    private func changed(_ edit: (inout MeetingSettings) -> Void) throws -> (settings: MeetingSettings, problem: String?) {
+        var settings = MeetingSettings(), problem: String?, all: [String: Any] = [:]
+        if FileManager.default.fileExists(atPath: url.path) {
+            do {
+                // Read once: an editor may save it at any moment.
+                let old = try Data(contentsOf: url)
+                settings = try JSONDecoder().decode(MeetingSettings.self, from: old)
+                all = try JSONSerialization.jsonObject(with: old) as? [String: Any] ?? [:]
+            } catch {
+                let aside = try moveAside()
+                problem = "The settings could not be read, so new ones were begun. The old ones are in \(aside.path)."
+            }
         }
+        edit(&settings)
         for key in MeetingSettings.CodingKeys.allCases { all[key.rawValue] = nil }
         let mine = try JSONSerialization.jsonObject(with: JSONEncoder().encode(settings)) as? [String: Any] ?? [:]
         all.merge(mine) { _, new in new }
         let data = try JSONSerialization.data(withJSONObject: all, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        try SafeFile.makeFolder(url.deletingLastPathComponent())
         try SafeFile.write(data + Data("\n".utf8), to: url)
         return (settings, problem)
     }

@@ -78,6 +78,33 @@ import Testing
         #expect(try t.store.ids().count == 2)
     }
 
+    /// Half a meeting would be repaired at the next start as if a recording had died, and be there twice afterwards.
+    @Test func anImportThatWasKilledLeavesNoMeetingAndNoDoubles() throws {
+        let from = try TempFolder(), t = TempStore(), runner = ImportOldRuns(store: t.store, timeZone: Self.vienna)
+        try Self.old(from.file("a"))
+        let yard = t.store.hidden(ImportOldRuns.yard), half = try yard.create(title: "Office move", start: christmasEve).id
+        try Data("half of the sound".utf8).write(to: yard.files(half).audio(.mixed))
+        #expect(try t.store.ids().isEmpty)
+        #expect(Recovery.run(t.store, now: christmasEve).repaired.isEmpty)
+
+        // Somebody else has the name already.
+        let other = try t.store.create(title: "Office move", start: christmasEve).id
+        let runs = try runner.run(from.url)
+        guard case .made(let id) = runs[0].outcome else { Issue.record("\(runs[0].outcome)"); return }
+        #expect(id.rawValue == "\(other.rawValue) 2")
+        let meeting = try t.store.load(id)
+        #expect(meeting.id == id && meeting.state == .summarised)
+        #expect(try t.store.transcript(id).count == 3)
+        #expect(try Set(t.store.ids()) == [other, id])
+        #expect(!FileManager.default.fileExists(atPath: yard.root.path))
+
+        // Two at once would both bring in the same recording.
+        try SafeFile.makeFolder(yard.root)
+        let lock = try MeetingLock.hold(yard.root)
+        #expect(throws: FileProblem.self) { try runner.run(from.url) }
+        withExtendedLifetime(lock) {}
+    }
+
     @Test func whatCannotBeReadIsToldAndHoldsUpNothing() throws {
         let from = try TempFolder(), t = TempStore()
         for (name, text) in [("1 broken", "{ audio:"), ("2 empty", #"{"audio": "a.m4a", "segments": []}"#), ("3 wrong", #"{"segments": [{"speaker": "Kim", "start": "soon"}]}"#)] {
@@ -116,6 +143,13 @@ import Testing
         try Self.old(from.file("z"), audio: audio.path, words: "three")
         let last = try #require(try runner.run(from.url, dryRun: true).last)
         #expect(last.start == christmasEve - 86_400 && last.doubts.first?.contains("memo.m4a") == true)
+
+        // A file of the same name in the folder this runs in is another one.
+        let here = try FileManager.default.contentsOfDirectory(atPath: FileManager.default.currentDirectoryPath)
+        let name = try #require(here.first { !$0.hasPrefix(".") && ImportOldRuns.stamp($0) == nil })
+        try Self.old(from.file("zz"), audio: name, words: "four")
+        let relative = try #require(try runner.run(from.url, dryRun: true).last)
+        #expect(relative.doubts.first?.contains("not known") == true, "\(relative.doubts)")
     }
 
     @Test(arguments: [("20261224 140000-1A2B3C4D", "Meeting", [2026, 12, 24, 14, 0, 0]), ("2026-12-24 14.00 Office move", "Office move", [2026, 12, 24, 14, 0]),
