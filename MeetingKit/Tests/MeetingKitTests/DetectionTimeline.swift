@@ -12,7 +12,7 @@ import Testing
 /// 0s is 14:00. Between the lines a tick comes every second. Every action must be expected, at its second and
 /// in its order. "Really started" follows each start by itself.
 struct Timeline {
-    static let apps = ["zoom": "us.zoom.xos", "teams": "com.microsoft.teams2", "chrome": "com.google.Chrome.helper", "facetime": "com.apple.FaceTime",
+    static let apps = ["zoom": "us.zoom.xos", "teams": "com.microsoft.teams2", "chrome": "com.google.Chrome.helper", "safari": "com.apple.Safari", "facetime": "com.apple.FaceTime",
                        "whatsapp": "net.whatsapp.WhatsApp", "siri": "com.apple.Siri", "other": "org.example.Other"]
 
     var watcher: CallWatcher
@@ -73,6 +73,8 @@ struct Timeline {
             send(.silence(me: times[0], them: times.last ?? 0))
         case ("sleep", ""): isTicking = false; send(.willSleep)
         case ("doze", ""): isTicking = false
+        // Ticks come again, but nobody has said yet that the Mac is awake.
+        case ("stir", ""): isTicking = true; send(.tick)
         case ("wake", ""): isTicking = true; send(.didWake)
         case ("clock", let by): clock += Self.time(by) ?? 0
         case ("calendar", let titles): send(.calendar(events.filter { titles.split(separator: " ").contains($0.title[...]) }))

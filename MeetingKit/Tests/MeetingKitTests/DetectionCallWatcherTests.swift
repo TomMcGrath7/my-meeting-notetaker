@@ -560,7 +560,8 @@ import Testing
         """)
     }
 
-    @Test func theNextCallInTheSameBrowserIsAnotherMeeting() {
+    /// The page may be in the next call or only loaded anew, so the first recording goes on until the owner says so.
+    @Test func theNextCallInTheSameBrowserIsAnotherMeetingWhenTheOwnerSaysSo() {
         let a = Calendar.event("First", link: "https://meet.google.com/abc-defg-hij"), b = Calendar.event("Second", at: 30, link: "https://meet.google.com/xyz-defg-hij")
         play([a, b], """
         1m calendar First Second
@@ -572,8 +573,10 @@ import Testing
         29m35s expect ask to stop: microphoneFree 30s
         29m50s chrome on
         29m50s expect withdraw stop
-        29m50s expect stop nextCall 29m30s
-        29m50s expect ask Google Meet / Second
+        29m50s expect ask to stop: nextCall
+        30m it is over
+        30m expect stop nextCall 30m
+        30m expect ask Google Meet / Second
         """)
     }
 
@@ -615,6 +618,217 @@ import Testing
         1m yes
         15m wake
         15m expect ask Standup
+        """)
+    }
+
+    // MARK: a no, a page and an old moment reach no further than they should
+
+    @Test func aRecordingToTryItOutDoesNotSilenceTheMeeting() {
+        play([standup], """
+        -15m calendar Standup
+        -12m press record
+        -12m expect start        # not under the name of the meeting
+        -11m press stop
+        -11m expect stop owner -11m
+        -1m expect ask Standup
+        0s zoom on
+        1m yes
+        1m expect start Zoom / Standup
+        29m zoom off
+        29m5s expect stop callEnded 29m
+        """)
+        // It broke off before the calendar would have asked.
+        play([standup], """
+        -15m calendar Standup
+        -90s press record
+        -90s expect start Standup
+        -70s recording broke off
+        -1m expect ask Standup
+        """)
+        // Stopped when the calendar would have asked already: then the microphone does.
+        play([standup], """
+        -15m calendar Standup
+        -80s press record
+        -80s expect start Standup
+        -30s press stop
+        -30s expect stop owner -30s
+        0s zoom on
+        3s expect ask Zoom / Standup
+        """)
+    }
+
+    @Test func whoJoinsEarlyAndIsNotAtTheDeskIsAskedAgainWhenItIsTime() {
+        play([standup], """
+        -15m calendar Standup
+        -10m zoom on
+        -9m57s expect ask Zoom / Standup
+        -4m57s expect withdraw
+        -1m expect ask Zoom / Standup
+        """)
+        // Recorded and left again long before the start.
+        play([standup], """
+        -15m calendar Standup
+        -10m zoom on
+        -9m57s expect ask Zoom / Standup
+        -9m57s yes
+        -9m57s expect start Zoom / Standup
+        -8m zoom off
+        -7m55s expect stop callEnded -8m
+        -1m expect ask Standup
+        """)
+    }
+
+    @Test func afterGoOnTheEndIsNotTheMomentThePageWasMuted() {
+        play("""
+        0s chrome on
+        15s expect ask Google Chrome
+        15s yes
+        15s expect start Google Chrome
+        5m chrome off
+        5m5s expect ask to stop: microphoneFree 30s
+        5m10s go on
+        60m quiet 10m 10m
+        60m expect ask to stop: silence
+        61m it is over
+        61m expect stop owner 61m
+        """)
+        // In a room the page is not what the recording is about, however late the answer comes.
+        play([Calendar.event("Talk", for: 60, guests: 2)], """
+        -2m calendar Talk
+        -1m expect ask Talk
+        -1m yes
+        -1m expect start Talk
+        10m chrome on
+        10m15s expect update Google Chrome / Talk
+        10m20s chrome off
+        10m25s expect ask to stop: microphoneFree
+        50m it is over
+        50m expect stop owner 50m
+        """)
+        // "Go on" is not overruled when the meeting is five minutes old.
+        play([standup], """
+        -2m calendar Standup
+        -1m expect ask Standup
+        -1m yes
+        -1m expect start Standup
+        1m zoom on
+        1m3s expect update Zoom / Standup
+        3m zoom off
+        3m5s expect ask to stop: microphoneFree 30s
+        3m10s go on
+        9m wait
+        """)
+    }
+
+    @Test func aPageLoadedAnewDoesNotEndAMeetingThatRunsOver() {
+        let first = Calendar.event("First", link: "https://meet.google.com/abc-defg-hij"), second = Calendar.event("Second", at: 30, link: "https://meet.google.com/xyz-defg-hij")
+        play([first, second], """
+        1m calendar First Second
+        1m expect ask First
+        1m chrome on
+        1m20s yes
+        1m20s expect start Google Meet / First
+        33m chrome off
+        33m5s expect ask to stop: microphoneFree 30s
+        33m7s chrome on
+        33m7s expect withdraw stop
+        33m7s expect ask to stop: nextCall
+        44m go on                # nobody looked for a while, and nothing was lost
+        45m quiet 5s 0s
+        46m chrome off
+        46m5s expect ask to stop: microphoneFree 30s
+        46m35s expect withdraw stop
+        46m35s expect stop callEnded 46m
+        """)
+    }
+
+    @Test func aCallInAnAppTheEventDoesNotNameEndsItsRecording() {
+        play([Calendar.event("Anna", guests: 1)], """
+        -2m calendar Anna
+        -1m expect ask Anna
+        -1m yes
+        -1m expect start Anna
+        0s whatsapp plays
+        3s expect update WhatsApp / Anna
+        20m whatsapp off
+        20m5s expect ask to stop: microphoneFree 30s
+        20m35s expect withdraw stop
+        20m35s expect stop callEnded 20m
+        """)
+        // The calendar added a link to Meet by itself, and everybody met on Zoom.
+        play([Calendar.event("Sync", guests: 1, link: "https://meet.google.com/abc-defg-hij")], """
+        -2m calendar Sync
+        -1m expect ask Sync
+        -1m yes
+        -1m expect start Sync
+        0s zoom on
+        3s expect update Zoom / Sync
+        20m zoom off
+        20m5s expect ask to stop: microphoneFree 30s
+        20m35s expect withdraw stop
+        20m35s expect stop callEnded 20m
+        """)
+    }
+
+    @Test func notNowToALongEventDoesNotSilenceLaterCalls() {
+        play([Calendar.event("Office", for: 480, link: Self.zoom)], """
+        -2m calendar Office
+        -1m expect ask Office
+        0s not now
+        1m zoom on               # this is the call he said no to
+        30m zoom off
+        32m zoom on              # and still is
+        40m zoom off
+        120m zoom on
+        120m3s expect ask Zoom / Office
+        """)
+    }
+
+    @Test func aPageDoesNotTakeOverTheRecordingOfACallApp() {
+        play("""
+        0s zoom on
+        3s expect ask Zoom
+        3s yes
+        3s expect start Zoom
+        30m chrome on            # it listens to a question, say
+        30m2s zoom off
+        30m7s expect stop callEnded 30m2s
+        30m15s expect ask Google Chrome
+        """)
+    }
+
+    @Test func pressingRecordIsNotAboutAPageThatListens() {
+        // The owner said that this browser is never recorded.
+        play(rules: ["com.google.Chrome": .never], """
+        0s chrome on
+        1m press record
+        1m expect start
+        10m chrome off
+        60m wait
+        """)
+        // It has only just opened the microphone: it may be the call, so there is a question, but no countdown.
+        play("""
+        0s chrome on
+        1s press record
+        1s expect start
+        15s expect update Google Chrome
+        10m chrome off
+        10m5s expect ask to stop: microphoneFree
+        60m wait
+        """)
+    }
+
+    @Test func aTickBeforeTheWordThatTheMacIsAwakeHidesNoSleep() {
+        play("""
+        0s zoom on
+        3s expect ask Zoom
+        3s yes
+        3s expect start Zoom
+        10m doze
+        60m stir
+        60m0.5s wake
+        60m0.5s expect stop sleep 10m
+        60m4s expect ask Zoom
         """)
     }
 

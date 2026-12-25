@@ -239,6 +239,34 @@ func vevent(_ lines: String..., uid: String = "a@example.com") -> String {
         #expect(reader.reading.problems.count == 2)
     }
 
+    @Test func whatTheOwnerWroteCountsBeforeTheLinkTheCalendarAdded() {
+        let added = "X-GOOGLE-CONFERENCE:https://meet.google.com/abc-defg-hij"
+        #expect(read(vevent("DTSTART:20261224T130000Z", "LOCATION:https://zoom.us/j/87636383039", added)).events.first?.joinLink?.host == "zoom.us")
+        #expect(read(vevent("DTSTART:20261224T130000Z", "LOCATION:Room 4", added)).events.first?.joinLink?.host == "meet.google.com")
+    }
+
+    @Test func aFileCutOffBetweenTwoEventsIsReported() {
+        var reader = ICSReader(from: day("2026-01-01"), to: day("2027-01-01"), timeZone: .current, owner: [])
+        reader.read(Array("BEGIN:VCALENDAR\n\(vevent("DTSTART:20261224T130000Z"))\n".utf8), name: "half")
+        #expect(reader.reading.events.count == 1)
+        #expect(reader.reading.problems == ["The calendar file half.ics stops before its end, as if it was not copied completely: events may be missing."])
+    }
+
+    @Test func anEndThatCannotBeReadIsReported() {
+        let r = read(vevent("DTSTART:20261224T130000Z", "DTEND:garbage"))
+        #expect(r.events.map(\.start) == [christmasEve])
+        #expect(r.problems == ["The event \"Sync\" in the calendar test has an end that cannot be read (garbage)."])
+        #expect(read(vevent("DTSTART:20261224T130000Z", "RDATE;VALUE=PERIOD:20261225T130000Z/soon")).problems.count == 1)
+    }
+
+    @Test func aMarkAtTheStartOfTheFileHidesNothing() {
+        var reader = ICSReader(from: day("2026-01-01"), to: day("2027-01-01"), timeZone: .current, owner: [])
+        let text = "BEGIN:VCALENDAR\nMETHOD:CANCEL\n\(vevent("DTSTART:20261224T130000Z"))\nEND:VCALENDAR\n"
+        reader.read([0xEF, 0xBB, 0xBF] + Array(text.utf8), name: "mark")
+        #expect(reader.reading.events.map(\.isDeclined) == [true])
+        #expect(reader.reading.problems.isEmpty)
+    }
+
     @Test func whoDeclinedAndWhoIsAlone() {
         let people = ["ORGANIZER:mailto:anna@example.com", "ATTENDEE;PARTSTAT=DECLINED:mailto:owner@example.com", "ATTENDEE:mailto:anna@example.com"].joined(separator: "\n")
         #expect(read(vevent("DTSTART:20261224T130000Z", people), owner: ["owner@example.com"]).events.first?.isDeclined == true)
@@ -297,5 +325,33 @@ func vevent(_ lines: String..., uid: String = "a@example.com") -> String {
         far.read(Array("BEGIN:VCALENDAR\n\(vevent("DTSTART:20261224T130000Z", "RRULE:FREQ=SECONDLY"))\nEND:VCALENDAR".utf8), name: "far")
         #expect(far.reading.events.count == 1)
         #expect(ContinuousClock.now - started < .seconds(120))
+    }
+
+    /// A zone that changes every day for twelve centuries, and an event that asks it a hundred thousand times.
+    @Test func aHostileZoneCostsLittleAndIsReported() {
+        let zone = """
+        BEGIN:VTIMEZONE
+        TZID:Mad
+        BEGIN:STANDARD
+        DTSTART:08000101T000000
+        TZOFFSETFROM:+0200
+        TZOFFSETTO:+0100
+        RRULE:FREQ=DAILY
+        END:STANDARD
+        END:VTIMEZONE
+
+        """
+        let started = ContinuousClock.now
+        let r = read(zone + vevent("DTSTART;TZID=Mad:08000101T000000", "RRULE:FREQ=DAILY;COUNT=999999;UNTIL=99991231T000000Z"))
+        #expect(r.problems.contains { $0.contains("time zone \"Mad\"") })
+        #expect(r.problems.contains { $0.contains("too often") })
+        #expect(ContinuousClock.now - started < .seconds(20))
+    }
+
+    /// Together these weeks are more seconds than an Int can hold, which would end the program.
+    @Test func aLengthBeyondAllNumbersIsReported() {
+        let r = read(vevent("DTSTART:20261224T130000Z", "DURATION:P" + String(repeating: "9999999W", count: 1_600_000)))
+        #expect(r.events.count == 1)
+        #expect(r.problems.count == 1 && r.problems[0].contains("a length that cannot be read"))
     }
 }

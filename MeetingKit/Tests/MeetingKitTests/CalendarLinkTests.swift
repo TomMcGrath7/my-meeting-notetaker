@@ -157,6 +157,14 @@ import Testing
         #expect(CalendarRules.meetings([a, Self.event("Weekly sync", link: meet, calendar: "Home")]).count == 2)
     }
 
+    @Test func aMeetingDeclinedInOneCalendarIsDeclinedInAll() {
+        let mine = Self.event("Weekly sync", link: zoom, declined: true, calendar: "Work"), copy = Self.event("Weekly sync", link: zoom, calendar: "Team")
+        #expect(CalendarRules.meetings([mine, copy]).isEmpty)
+        #expect(CalendarRules.meetings([copy, mine]).isEmpty)
+        // Another meeting at the same time is not touched by it.
+        #expect(CalendarRules.meetings([mine, Self.event("Talk", guests: 1)]).map(\.title) == ["Talk"])
+    }
+
     @Test func ofTwoEventsAtTheSameTimeTheOneWithALinkComesFirst() {
         let workshop = Self.event("Workshop", for: 180, guests: 9), call = Self.event("Call", for: 60, link: zoom), short = Self.event("Short", for: 15, link: meet)
         #expect(CalendarRules.meetings([workshop, call, short]).map(\.title) == ["Short", "Call", "Workshop"])
