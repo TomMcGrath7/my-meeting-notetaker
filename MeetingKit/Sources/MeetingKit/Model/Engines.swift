@@ -23,7 +23,8 @@ public protocol LiveTranscriber: Sendable {
     /// Blocks of one channel come in order. Must return quickly: work that takes time happens elsewhere,
     /// and what cannot be kept up with is reported as `missed`.
     func feed(_ block: AudioBlock) async
-    /// No more sound. Every open line is finished as `final`, then `events` ends.
+    /// No more sound. Every open line is finished as `final`, then `events` ends. An engine that broke
+    /// down for good reports everything after that as `missed`; the recording goes on without it.
     func finish() async
     var events: AsyncStream<LiveEvent> { get }
     /// Why the engine broke down for good, as a sentence; nil while it works or can be started again.
@@ -37,12 +38,24 @@ extension LiveTranscriber {
 
 // MARK: - Careful transcript after the call
 
+public struct FinalTranscript: Sendable, Equatable {
+    /// In order of start. A stretch that failed is a line with `missing`, not an error for the whole.
+    public var lines: [TranscriptLine]
+    /// Plain sentences for `Meeting.problems`: "The voices on the other side could not be told apart."
+    public var problems: [String]
+    public init(lines: [TranscriptLine], problems: [String] = []) {
+        self.lines = lines
+        self.problems = problems
+    }
+}
+
 /// Makes the lasting transcript from the finished audio, with more time and better models than live.
 public protocol FinalTranscriber: Sendable {
     var name: String { get }
-    /// `files` holds one audio file per recorded channel. Lines come back in order of start.
-    func transcribe(files: [AudioChannel: URL], people: [Person], progress: @Sendable (String) -> Void)
-        async throws -> [TranscriptLine]
+    /// `files` holds one audio file per recorded channel. `progress` gets how much is done, 0 to 1 (nil
+    /// when nobody knows), and what is being done.
+    func transcribe(files: [AudioChannel: URL], people: [Person], progress: @Sendable (Double?, String) -> Void)
+        async throws -> FinalTranscript
 }
 
 // MARK: - Language model
@@ -64,7 +77,8 @@ public struct ModelReply: Sendable, Equatable {
 public protocol TextModel: Sendable {
     /// Written to `meeting.json`, for example "ollama qwen3:8b".
     var name: String { get }
-    /// How many tokens fit in one call, prompt and answer together.
+    /// How many tokens fit in one call, prompt and answer together. Known from the start: a model that has
+    /// to ask its server first does so before it is handed out.
     var contextTokens: Int { get }
     func complete(system: String, user: String, maxTokens: Int) async throws -> ModelReply
 }

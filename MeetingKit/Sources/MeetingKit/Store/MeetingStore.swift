@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Glibc)
+import Glibc
+#elseif canImport(Darwin)
+import Darwin
+#endif
 
 /// Where every file of one meeting is. The names are the format: other programs read them.
 public struct MeetingFiles: Sendable, Equatable {
@@ -32,7 +37,7 @@ public enum StoreError: Error, Equatable, CustomStringConvertible, LocalizedErro
         case .noSuchMeeting(let id): return "There is no meeting called \"\(id)\"."
         case .unreadable(let id, let reason): return "The meeting \"\(id)\" cannot be read: \(reason)"
         case .newerFormat(let id, let n):
-            return "The meeting \"\(id)\" was written by a newer version (format \(n)). Update this app to change it."
+            return "The meeting \"\(id)\" was written by a newer version (format \(n)). Update this app."
         }
     }
     public var errorDescription: String? { description }
@@ -73,8 +78,8 @@ public struct MeetingStore: Sendable {
         return clean.isEmpty ? stamp : "\(stamp) \(clean)"
     }
 
-    /// A title as part of a folder name: nothing a file system or a shell trips over, and short enough
-    /// that the longest file name inside still fits (names may be 255 bytes).
+    /// A title as part of a folder name: nothing a file system or a shell trips over, and short enough.
+    /// Names may be 255 bytes, and some disks write "\u{e9}" as two characters: so that length counts.
     static func safeTitle(_ title: String) -> String {
         var out = ""
         for ch in title.precomposedStringWithCanonicalMapping {
@@ -88,7 +93,7 @@ public struct MeetingStore: Sendable {
                 out.append(ch)
             }
         }
-        while out.utf8.count > 120 { out.removeLast() }
+        while out.decomposedStringWithCanonicalMapping.utf8.count > 120 { out.removeLast() }
         return out.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
     }
 
@@ -96,7 +101,7 @@ public struct MeetingStore: Sendable {
     /// but a meeting folder.
     static func isValid(_ id: MeetingID) -> Bool {
         let s = Array(id.rawValue.utf8)
-        guard s.count >= 16, s.count <= 200, !id.rawValue.contains("/"), !s.contains(0) else { return false }
+        guard s.count >= 16, s.count <= 255, !id.rawValue.contains("/"), !s.contains(0) else { return false }
         let shape = Array("dddd-dd-dd dd.dd".utf8)
         for (i, want) in shape.enumerated() {
             let isDigit = s[i] >= 48 && s[i] <= 57
@@ -120,24 +125,28 @@ public struct MeetingStore: Sendable {
         // Whole seconds: that is what the file keeps.
         let start = Date(timeIntervalSince1970: start.timeIntervalSince1970.rounded(.down))
         let base = Self.name(for: title, start: start, timeZone: timeZone)
-        try SafeFile.makeFolder(root.appendingPathComponent(String(base.prefix(4)), isDirectory: true))
+        let year = root.appendingPathComponent(String(base.prefix(4)), isDirectory: true)
+        try SafeFile.makeFolder(year)
         for n in 1...999 {
             let id = MeetingID(n == 1 ? base : "\(base) \(n)")
             let files = try files(id)
-            do {
-                // Fails when the folder exists, so two programs can never share one.
-                try FileManager.default.createDirectory(at: files.folder, withIntermediateDirectories: false,
-                                                        attributes: [.posixPermissions: SafeFile.folderMode])
-            } catch {
-                if FileManager.default.fileExists(atPath: files.folder.path) { continue }
-                throw error
-            }
-            try SafeFile.makeFolder(files.audioFolder)
+            // Refused when the name is taken, so two programs can never share a folder.
+            guard try SafeFile.makeNewFolder(files.folder) else { continue }
             let shown = title.trimmingCharacters(in: .whitespacesAndNewlines)
             let meeting = Meeting(id: id, title: shown.isEmpty ? "Meeting" : shown, start: start,
                                   app: context?.app, calendarEventID: context?.event?.id,
                                   people: context?.event?.guests ?? [])
-            try save(meeting)
+            do {
+                try SafeFile.makeFolder(files.audioFolder)
+                try save(meeting)
+            } catch {
+                // Not even started: an empty folder would only take the name.
+                try? FileManager.default.removeItem(at: files.folder)
+                throw error
+            }
+            // The names of new folders have to survive a power cut as well.
+            SafeFile.syncFolder(year)
+            SafeFile.syncFolder(root)
             return meeting
         }
         throw FileProblem(sentence: "There are already 999 meetings called \"\(base)\".")
@@ -151,45 +160,116 @@ public struct MeetingStore: Sendable {
         do {
             var m = try Self.decoder.decode(Meeting.self, from: Data(contentsOf: files.facts))
             // The folder's name is the id, also after somebody copied or renamed the folder.
-            m.id = id
+            m.id = Self.nameOnDisk(id, files.folder)
             return m
         } catch {
+            try checkFormat(id)
             throw StoreError.unreadable(id.rawValue, reason: Self.reason(error))
         }
     }
 
-    /// Writes `meeting.json`. Keys this version does not know, written by a newer one or by hand, stay.
-    public func save(_ meeting: Meeting) throws {
-        let files = try files(meeting.id)
+    /// A Mac finds "weekly sync" also when the folder is called "Weekly sync". The name on the disk counts.
+    static func nameOnDisk(_ id: MeetingID, _ folder: URL) -> MeetingID {
+        #if canImport(Darwin)
+        let real = try? folder.resourceValues(forKeys: [.canonicalPathKey]).canonicalPath
+        return spelled(id, as: real.map { ($0 as NSString).lastPathComponent })
+        #else
+        return id
+        #endif
+    }
+
+    /// `real` when it is the same name in capitals or small letters. Another name is the target of a link.
+    static func spelled(_ id: MeetingID, as real: String?) -> MeetingID {
+        guard let real, real.caseInsensitiveCompare(id.rawValue) == .orderedSame else { return id }
+        return MeetingID(real)
+    }
+
+    /// Writes `meeting.json` as given. To change something, use `update`: it cannot undo what somebody
+    /// else wrote in the meantime. Keys this version does not know, written by a newer one or by hand, stay.
+    public func save(_ meeting: Meeting) throws { try alone(meeting.id) { try write(meeting) } }
+
+    /// Reads, changes and writes the facts, while nobody else does. `change` must not change a meeting
+    /// through the store itself: that would wait for its own end, and is refused.
+    @discardableResult
+    public func update(_ id: MeetingID, _ change: (inout Meeting) -> Void) throws -> Meeting {
+        try alone(id) { try changed(id, change) }
+    }
+
+    private func changed(_ id: MeetingID, _ change: (inout Meeting) -> Void) throws -> Meeting {
+        var m = try load(id)
+        let real = m.id
+        change(&m)
+        m.id = real
+        try write(m)
+        return m
+    }
+
+    private func write(_ meeting: Meeting) throws {
+        let id = meeting.id.rawValue
+        guard meeting.format <= Meeting.currentFormat else { throw StoreError.newerFormat(id, meeting.format) }
         guard var new = try JSONSerialization.jsonObject(with: Self.encoder.encode(meeting)) as? [String: Any] else {
-            throw StoreError.unreadable(meeting.id.rawValue, reason: "the facts are not an object")
+            throw StoreError.unreadable(id, reason: "the facts are not an object")
         }
-        if let data = try? Data(contentsOf: files.facts),
-           let old = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            if let format = old["format"] as? Int, format > Meeting.currentFormat {
-                throw StoreError.newerFormat(meeting.id.rawValue, format)
-            }
+        if let old = try rawFacts(meeting.id) {
+            try checkFormat(meeting.id)
             for (key, value) in old where new[key] == nil && !Self.knownKeys.contains(key) { new[key] = value }
+            let rows = old["people"] as? [[String: Any]] ?? []
+            let addresses = Set(meeting.people.compactMap(\.email))
+            new["people"] = meeting.people.map { person -> [String: Any] in
+                // By name only when the address there is nobody else's: two people can be called Alex.
+                var row = rows.first { person.email != nil && $0["email"] as? String == person.email }
+                    ?? rows.first {
+                        $0["name"] as? String == person.name && !addresses.contains($0["email"] as? String ?? "")
+                    } ?? [:]
+                row["name"] = person.name
+                row["email"] = person.email
+                return row
+            }
         }
         let data = try JSONSerialization.data(withJSONObject: new,
                                               options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        try SafeFile.write(data + Data("\n".utf8), to: files.facts)
+        try SafeFile.write(data + Data("\n".utf8), to: try files(meeting.id).facts)
     }
 
-    /// Reads, changes and writes the facts. One program (the app) changes a meeting at a time.
-    @discardableResult
-    public func update(_ id: MeetingID, _ change: (inout Meeting) -> Void) throws -> Meeting {
-        var m = try load(id)
-        change(&m)
-        m.id = id
-        try save(m)
-        return m
+    /// `meeting.json` as it is, nil when there is none. One that cannot be read is an error and not nil:
+    /// writing over it would lose what it holds.
+    private func rawFacts(_ id: MeetingID) throws -> [String: Any]? {
+        let url = try files(id).facts
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        guard let data = try? Data(contentsOf: url),
+              let facts = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { throw StoreError.unreadable(id.rawValue, reason: "meeting.json is damaged or cannot be opened") }
+        return facts
+    }
+
+    /// Files of a newer format may be read, never written.
+    private func checkFormat(_ id: MeetingID) throws {
+        if let format = try rawFacts(id)?["format"] as? Int, format > Meeting.currentFormat {
+            throw StoreError.newerFormat(id.rawValue, format)
+        }
+    }
+
+    /// Runs `work` while no other part of this app and no other program changes a meeting. The lock is on
+    /// the folder of the year, for a moment only; the folder of a meeting is locked while it is recorded.
+    private func alone<T>(_ id: MeetingID, _ work: () throws -> T) throws -> T {
+        let year = try files(id).folder.deletingLastPathComponent()
+        let (fd, code) = SafeFile.call(year) { open($0, O_RDONLY | O_CLOEXEC) }
+        // Without a year folder there is no meeting, and `work` says so itself.
+        if fd < 0, code == ENOENT { return try work() }
+        guard fd >= 0 else { throw FileProblem("cannot open", year, errno: code) }
+        defer { _ = close(fd) }
+        let key = try FileKey(fd, year)
+        _ = try Held.files.take(key, wait: true)
+        defer { Held.files.give(key) }
+        _ = try SafeFile.lock(fd, year, wait: true)
+        return try work()
     }
 
     /// Every meeting, newest first. A folder that cannot be read is named in `broken`, not skipped.
     public func list() throws -> (meetings: [Meeting], broken: [StoreError]) {
-        var meetings: [Meeting] = [], broken: [StoreError] = []
-        for id in try ids() {
+        var (ids, broken) = try scan()
+        var meetings: [Meeting] = []
+        for id in ids {
             do { meetings.append(try load(id)) } catch let e as StoreError {
                 // A folder without facts is not a meeting (yet): somebody else's folder, or one being made.
                 if case .noSuchMeeting = e { continue }
@@ -201,39 +281,58 @@ public struct MeetingStore: Sendable {
     }
 
     /// The names only, newest first, without opening a file.
-    public func ids() throws -> [MeetingID] {
+    public func ids() throws -> [MeetingID] { try scan().ids }
+
+    /// `strays` are meetings whose folder was renamed or moved so that it is no longer found by its name.
+    private func scan() throws -> (ids: [MeetingID], strays: [StoreError]) {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: root.path) else { return [] }
-        var out: [MeetingID] = []
+        func isFolder(_ url: URL) -> Bool {
+            var folder: ObjCBool = false
+            return fm.fileExists(atPath: url.path, isDirectory: &folder) && folder.boolValue
+        }
+        guard fm.fileExists(atPath: root.path) else { return ([], []) }
+        var ids: [MeetingID] = [], strays: [StoreError] = []
         for year in try fm.contentsOfDirectory(atPath: root.path) where year.count == 4 && Int(year) != nil {
             let folder = root.appendingPathComponent(year, isDirectory: true)
-            for name in (try? fm.contentsOfDirectory(atPath: folder.path)) ?? [] {
-                let id = MeetingID(name)
-                if Self.isValid(id), name.hasPrefix(year) { out.append(id) }
+            guard isFolder(folder) else { continue }
+            for name in try fm.contentsOfDirectory(atPath: folder.path) where !name.hasPrefix(".") {
+                let inside = folder.appendingPathComponent(name, isDirectory: true)
+                if Self.isValid(MeetingID(name)), name.hasPrefix(year) {
+                    if isFolder(inside) { ids.append(MeetingID(name)) }
+                } else if fm.fileExists(atPath: MeetingFiles(folder: inside).facts.path) {
+                    strays.append(.unreadable("\(year)/\(name)", reason: "its folder must be called like "
+                        + "\"2026-12-24 14.00 Any title\" and lie in the folder of that year. Rename it."))
+                }
             }
         }
-        return out.sorted { $0.rawValue > $1.rawValue }
+        return (ids.sorted { $0.rawValue > $1.rawValue }, strays)
     }
 
     // MARK: transcript
 
     /// Opens the transcript for adding lines while the call runs. If the app dies, all lines that were
-    /// added are there.
+    /// added are there. Until it is closed nobody else can write to the transcript or replace it.
     public func transcriptWriter(_ id: MeetingID) throws -> TranscriptWriter {
-        let url = try files(id).transcript
-        try Self.dropTornLine(url)
-        return TranscriptWriter(file: try AppendFile(url))
+        try alone(id) {
+            guard try rawFacts(id) != nil else { throw StoreError.noSuchMeeting(id.rawValue) }
+            try checkFormat(id)
+            let file = try AppendFile(try files(id).transcript, onlyWriter: true)
+            // After a crash the last line may be half there. Adding to it would spoil the next one too.
+            try file.dropTornLine()
+            return TranscriptWriter(file: file)
+        }
     }
 
-    /// After a crash the last line may be half there. Adding to it would spoil the next line too.
+    /// Repairs a transcript whose app died in the middle of a line.
     static func dropTornLine(_ url: URL) throws {
-        guard let data = try? Data(contentsOf: url), let last = data.last, last != UInt8(ascii: "\n") else { return }
-        let whole = data.lastIndex(of: UInt8(ascii: "\n")).map { data.distance(from: data.startIndex, to: $0) + 1 } ?? 0
-        try SafeFile.write(data.prefix(whole), to: url)
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let file = try AppendFile(url, onlyWriter: true)
+        try file.dropTornLine()
+        try file.syncAndClose()
     }
 
-    /// The lines in order of start. A last line cut in half by a crash is left out; a bad line in the
-    /// middle is an error, since text would be missing without anybody knowing.
+    /// The lines in order of start. What stands behind the last line end is still being written, or was
+    /// cut in half by a crash: it is left out. A bad line before that is an error, since text would be missing without anybody knowing.
     public func transcript(_ id: MeetingID) throws -> [TranscriptLine] {
         let url = try files(id).transcript
         guard FileManager.default.fileExists(atPath: url.path) else {
@@ -247,13 +346,12 @@ public struct MeetingStore: Sendable {
 
     static func parseLines(_ data: Data) throws -> [TranscriptLine] {
         let decoder = JSONDecoder()
-        let whole = data.last == UInt8(ascii: "\n")
-        let rows = data.split(separator: UInt8(ascii: "\n"))
+        let end = data.lastIndex(of: UInt8(ascii: "\n")) ?? data.startIndex
+        let rows = data[..<end].split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: false)
         var lines: [TranscriptLine] = []
         lines.reserveCapacity(rows.count)
-        for (i, row) in rows.enumerated() {
+        for (i, row) in rows.enumerated() where !row.isEmpty {
             do { lines.append(try decoder.decode(TranscriptLine.self, from: Data(row))) } catch {
-                if i == rows.count - 1 && !whole { break }
                 throw FileProblem(sentence: "line \(i + 1) is damaged")
             }
         }
@@ -261,26 +359,43 @@ public struct MeetingStore: Sendable {
     }
 
     /// Puts a better transcript in place of the live one, which is kept as `transcript.live.jsonl`, and
-    /// writes the readable version. Lines are numbered anew from 1 in order of start.
+    /// writes the readable version. Lines are numbered anew from 1 in order of start. `madeBy` is written
+    /// last: as long as `meeting.json` does not name it, this was not finished and can be done again.
     @discardableResult
     public func replaceTranscript(_ id: MeetingID, with lines: [TranscriptLine], madeBy: String) throws -> [TranscriptLine] {
         let files = try files(id), fm = FileManager.default
         var numbered = lines.sorted { ($0.start, $0.end, $0.id) < ($1.start, $1.end, $1.id) }
         for i in numbered.indices { numbered[i].id = i + 1 }
-        if fm.fileExists(atPath: files.transcript.path), !fm.fileExists(atPath: files.liveTranscript.path) {
-            try fm.copyItem(at: files.transcript, to: files.liveTranscript)
-        }
         var data = Data()
         for line in numbered { data += try TranscriptWriter.encode(line) }
-        try SafeFile.write(data, to: files.transcript)
-        let meeting = try update(id) { $0.madeBy["transcript"] = madeBy }
-        try SafeFile.write(TranscriptText.markdown(meeting, numbered), to: files.transcriptText)
-        return numbered
+        return try alone(id) {
+            let meeting = try load(id)
+            try checkFormat(id)
+            if fm.fileExists(atPath: files.transcript.path) {
+                // Refused while a recording still adds lines: they would go to the file that is replaced here.
+                let old = try AppendFile(files.transcript, onlyWriter: true)
+                defer { old.letGo() }
+                let before = try Data(contentsOf: files.transcript)
+                // The same lines: a first try that was cut off after this step. They were never the live ones.
+                if before != data, !fm.fileExists(atPath: files.liveTranscript.path) {
+                    try SafeFile.write(before, to: files.liveTranscript)
+                }
+                try SafeFile.write(data, to: files.transcript)
+            } else {
+                try SafeFile.write(data, to: files.transcript)
+            }
+            try SafeFile.write(TranscriptText.markdown(meeting, numbered), to: files.transcriptText)
+            _ = try changed(id) { $0.madeBy["transcript"] = madeBy }
+            return numbered
+        }
     }
 
     /// Writes `transcript.md` again from the lines, for example when a recording stops.
     public func writeTranscriptText(_ id: MeetingID) throws {
-        try SafeFile.write(TranscriptText.markdown(try load(id), try transcript(id)), to: try files(id).transcriptText)
+        try alone(id) {
+            try checkFormat(id)
+            try SafeFile.write(TranscriptText.markdown(try load(id), try transcript(id)), to: try files(id).transcriptText)
+        }
     }
 
     // MARK: text files
@@ -298,7 +413,13 @@ public struct MeetingStore: Sendable {
 
     static var decoder: JSONDecoder {
         let d = JSONDecoder()
-        d.dateDecodingStrategy = .iso8601
+        // Other languages write fractions of a second as well: "2026-12-24T13:00:00.000Z".
+        d.dateDecodingStrategy = .custom { decoder in
+            let box = try decoder.singleValueContainer(), text = try box.decode(String.self)
+            if let date = (try? Date(text, strategy: .iso8601))
+                ?? (try? Date(text, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true))) { return date }
+            throw DecodingError.dataCorruptedError(in: box, debugDescription: "not a date")
+        }
         return d
     }
 
