@@ -146,14 +146,20 @@ private func openTap(leavingOut programs: [AudioObjectID], io: DispatchQueue,
 
 /// Lets a device deliver to `io` (samples of one channel, how many channels there were, the time of the first
 /// sample) and returns what ends that. After it nothing more arrives.
+///
+/// Core Audio waits for its callback, and one that takes too long costs the next piece of sound. So it only makes
+/// a copy and puts that in line on `io`, where all the work is done, in the same order. Both ask the system for a
+/// little memory. A ring of a fixed size would not, but it needs atomic numbers, which Swift has only from macOS 15 on.
 private func openReader(_ device: AudioObjectID, _ failed: String, io: DispatchQueue,
                         hear: @escaping ([Float], Int, Double) -> Void) throws -> () -> Void {
+    let callback = DispatchQueue(label: "meetingkit.sound.callback", qos: .userInteractive)
     var made: AudioDeviceIOProcID?
-    try check(AudioDeviceCreateIOProcIDWithBlock(&made, device, io) { _, sound, time, _, _ in
+    try check(AudioDeviceCreateIOProcIDWithBlock(&made, device, callback) { _, sound, time, _, _ in
         let stamp = time.pointee
         guard stamp.mFlags.contains(.hostTimeValid) else { return }
         let (samples, channels) = oneChannel(sound)
-        if !samples.isEmpty { hear(samples, channels, AVAudioTime.seconds(forHostTime: stamp.mHostTime)) }
+        if samples.isEmpty { return }
+        io.async { hear(samples, channels, AVAudioTime.seconds(forHostTime: stamp.mHostTime)) }
     }, failed)
     guard let reader = made else { throw FileProblem(sentence: "\(failed).") }
     do { try check(AudioDeviceStart(device, reader), failed) } catch {
@@ -163,7 +169,9 @@ private func openReader(_ device: AudioObjectID, _ failed: String, io: DispatchQ
     return {
         _ = AudioDeviceStop(device, reader)
         _ = AudioDeviceDestroyIOProcID(device, reader)
-        io.sync {}   // a last delivery may still be on its way
+        // A last delivery may still be on its way: first to the line, then in it.
+        callback.sync {}
+        io.sync {}
     }
 }
 

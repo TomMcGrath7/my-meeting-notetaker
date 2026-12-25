@@ -100,6 +100,27 @@ import Testing
         #expect(mac.opened[.me]?.last == 6)
     }
 
+    /// The devices put their sound in line for the work on it, so at the end some of it is still waiting.
+    @Test func whatIsStillInLineAtTheEndIsKept() {
+        var machine = mac.machine
+        machine.now = { 1000.5 }
+        machine.microphone = { io, hear, _, _ in
+            for piece in 0..<100 {
+                let start = Double(piece) / 100
+                let samples = (0..<160).map { frame -> Float in Float(0.5 * tone(start + Double(frame) / 16_000)) }
+                io.async { hear(Sound(samples: samples, rate: 16_000, time: 1000 + start)) }
+            }
+            return OpenedDevice(name: "pretend", close: {})
+        }
+        let heard = heard
+        let me = ChannelCapture(.me, machine, origin: 1000, hear: { heard.blocks.append($0) }, say: { _ in })
+        me.begin(after: 0)
+        mac.pass(0)
+        me.end()
+        #expect(heard.blocks.gaps.isEmpty && heard.blocks.wrong() < 0.01)
+        #expect(heard.blocks.last.map { $0.end > 0.999 } == true)
+    }
+
     // MARK: silence
 
     @Test func silenceIsNoNewsOnceThePermissionIsProven() {

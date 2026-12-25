@@ -182,9 +182,9 @@ typealias OpenDevice = @Sendable (
 /// Keeps one channel coming in: opens its device, watches over it, opens it again when it must.
 ///
 /// Opening and closing run on `control`, where Core Audio may keep us waiting for seconds (it does while
-/// macOS asks for the permission). Sound arrives on `io`. The two never wait for each other, except that
-/// closing waits for the last sound. That, and the locks around what both use, is why it is safe to share
-/// between threads.
+/// macOS asks for the permission). Sound is worked on in `io`, outside Core Audio's own callback. The two never wait
+/// for each other, except that closing waits for the last sound. That, and the locks around what both use, is why it
+/// is safe to share between threads.
 final class ChannelCapture: @unchecked Sendable {
     private let channel: AudioChannel
     private let machine: Machine
@@ -256,7 +256,7 @@ final class ChannelCapture: @unchecked Sendable {
     /// Hands over the last sound at once. The device may take longer to close; nobody waits for that.
     func end() {
         trouble.use { $0.isOver = true }
-        io.sync {
+        io.sync {   // after all sound that is still in line there
             guard !ended else { return }
             ended = true
             timeline.finish().forEach(hear)
