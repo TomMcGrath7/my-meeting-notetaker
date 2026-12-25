@@ -78,16 +78,26 @@ public struct LiveTranscript: Sendable {
             guard start.isFinite, end.isFinite, end > start else { return }
             // The guess was about sound that is now known to be lost.
             if let guess = guesses[channel], guess.start >= start - 1, guess.start < end { guesses[channel] = nil }
-            // One hole is one line, however many pieces it is reported in, also when an older piece comes
-            // last. A very long one is written down in parts, so that a crash cannot hide it.
-            if let i = lastDraft(channel), drafts[i].missing == reason, start - drafts[i].end <= 1,
-               drafts[i].start - end <= 1, drafts[i].end - drafts[i].start < 300 {
-                drafts[i].start = min(drafts[i].start, max(0, start))
-                drafts[i].end = max(drafts[i].end, end)
-            } else {
-                drafts.append(Draft(channel: channel, pieces: [], missing: reason, start: max(0, start), end: end))
+            // One hole is one line, however many pieces it is reported in and in whatever order: the piece
+            // between two others may come last.
+            var hole = Draft(channel: channel, pieces: [], missing: reason, start: max(0, start), end: end)
+            while let i = drafts.firstIndex(where: { isOneHole(hole, $0) }) {
+                let other = drafts.remove(at: i)
+                hole.start = min(hole.start, other.start)
+                hole.end = max(hole.end, other.end)
             }
+            drafts.append(hole)
         }
+    }
+
+    private func isOneHole(_ hole: Draft, _ draft: Draft) -> Bool {
+        // A very long one is written down in parts, so that a crash cannot hide it.
+        guard draft.channel == hole.channel, draft.missing == hole.missing, draft.end - draft.start < 300,
+              hole.start - draft.end <= 1, draft.start - hole.end <= 1 else { return false }
+        // What lies between the two, words or a hole with another reason, stays between them.
+        let from = min(hole.end, draft.end), to = max(hole.start, draft.start)
+        return to - from < 0.05
+            || !drafts.contains { $0.channel == hole.channel && $0.missing != hole.missing && $0.start < to && $0.end > from }
     }
 
     /// The lines that are done, in order of start. Call it whenever time has passed or something was added.
@@ -97,6 +107,8 @@ public struct LiveTranscript: Sendable {
     /// numbered in order of start. It never waits for long: an engine that hangs costs order, not text.
     public mutating func release(now: Double) -> [TranscriptLine] {
         let settle = max(Self.settle, lag + 1.5)
+        // A guess that the engine has not touched for so long will not become a line soon: it holds up nothing.
+        let guesses = self.guesses.filter { $0.value.at >= now - settle - Self.patience }
         drafts.sort { ($0.start, $0.end) < ($1.start, $1.end) }
         var out: [TranscriptLine] = [], kept: [Draft] = []
         for draft in drafts {

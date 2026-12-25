@@ -105,9 +105,35 @@ import Testing
     /// Two parts of the app report holes, so an older piece can come after a newer one.
     @Test func anOlderPieceOfAHoleIsNotSwallowed() {
         var t = transcript()
-        for start in [6.0, 5, 2, 3, 7] { t.add(.missed(channel: .them, start: start, end: start + 1, reason: "crash"), now: 8) }
-        let lines = t.finish(now: 8)
-        #expect(lines.map(\.start) == [2, 5, 7] && lines.map(\.end) == [4, 7, 8])
+        for start in [16.0, 15, 2, 3, 17] { t.add(.missed(channel: .them, start: start, end: start + 1, reason: "crash"), now: 18) }
+        let lines = t.finish(now: 18)
+        #expect(lines.map(\.start) == [2, 15] && lines.map(\.end) == [4, 18])
+    }
+
+    /// The newer sound was given up first, and the older pieces came one by one.
+    @Test func aHoleReportedFromBothEndsIsOneLine() {
+        var t = transcript()
+        t.add(.missed(channel: .me, start: 5, end: 30, reason: "crash"), now: 30)
+        for start in 0..<5 { t.add(.missed(channel: .me, start: Double(start), end: Double(start) + 1, reason: "crash"), now: 30) }
+        t.add(.missed(channel: .them, start: 30, end: 31, reason: "crash"), now: 31)
+        t.add(.missed(channel: .me, start: 30, end: 31, reason: "too slow"), now: 31)
+        let lines = t.finish(now: 31)
+        #expect(lines.map(\.start) == [0, 30, 30] && lines.map(\.end) == [30, 31, 31])
+    }
+
+    @Test func wordsBetweenTwoHolesStayBetweenThem() {
+        var t = transcript()
+        t.add(.missed(channel: .me, start: 0, end: 2, reason: "crash"), now: 2)
+        t.add(final(.me, 2.1, 2.9, "Yes."), now: 3)
+        t.add(.missed(channel: .me, start: 3, end: 4, reason: "crash"), now: 4)
+        let lines = t.finish(now: 4)
+        #expect(lines.map(\.text) == ["", "Yes.", ""] && lines.map(\.end) == [2, 2.9, 4])
+        // A hole with another reason is no different.
+        var u = transcript()
+        for (start, why) in [(0.0, "crash"), (1.0, "too slow"), (2.0, "crash")] {
+            u.add(.missed(channel: .me, start: start, end: start + 1, reason: why), now: 3)
+        }
+        #expect(u.finish(now: 3).map(\.missing) == ["crash", "too slow", "crash"])
     }
 
     @Test func aGuessAboutLostSoundDisappears() {
@@ -178,5 +204,20 @@ import Testing
         #expect(count == 5000)
         #expect(most > 0 && most < 10 && held("drafts") == 0)
         #expect(held("theirs") < 40)
+    }
+
+    /// The engine began a line of the microphone and never came back to it.
+    @Test func aGuessNobodyFinishesHoldsNothingUp() {
+        var t = transcript(), late = 0
+        t.add(.partial(channel: .me, start: 5, text: "hm"), now: 6)
+        for n in 0..<1000 {
+            let at = 100 + Double(n * 7)
+            t.add(final(.them, at, at + 3, "number \(n)"), now: at + 4)
+            if t.release(now: at + 6).count != 1 { late += 1 }
+        }
+        #expect(late == 0)
+        let theirs = Mirror(reflecting: t).children.first { $0.label == "theirs" }.map { Mirror(reflecting: $0.value).children.count }
+        #expect((theirs ?? .max) < 40)
+        #expect(t.open == [.me: "hm"])
     }
 }

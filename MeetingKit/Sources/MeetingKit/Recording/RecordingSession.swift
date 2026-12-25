@@ -39,12 +39,18 @@ public actor RecordingSession {
     private var liveIn: AsyncStream<AudioBlock>.Continuation?
     private var livePump: Task<Void, Never>?
     private var liveEvents: Task<Void, Never>?
+    /// The engine has loaded its model, or failed to.
+    private var isPrepared = false
+    /// The recording ended before that.
+    private var endedUnready = false
     /// Seconds of sound per channel that were given to the engine and that it has not accepted yet.
     private var waiting: [AudioChannel: Double] = [:]
     private var tooFarBehind: Set<AudioChannel> = []
     private var unheard = Unheard()
     /// How far the engine has the sound of a channel, and how far with the silence that was put behind it.
     private var given: [AudioChannel: (sound: Double, until: Double)] = [:]
+    /// So many seconds one side may arrive after the other before it counts as silent.
+    private var lag = 1.0
 
     /// The channels that are completely silent now.
     private var silent: Set<AudioChannel> = []
@@ -79,8 +85,8 @@ public actor RecordingSession {
 
     // MARK: start
 
-    /// Creates the meeting and records. When this throws, nothing is left behind. The live engine loads
-    /// beside it: `state.live` says when it listens.
+    /// Creates the meeting and records. When this throws, nothing is left behind (an empty meeting, when another
+    /// program has locked its folder). The live engine loads beside it: `state.live` says when it listens.
     @discardableResult
     public func start() async throws -> Meeting {
         guard state.phase == .idle, !stopAsked else { throw RecordingError.alreadyUsed }
@@ -123,12 +129,7 @@ public actor RecordingSession {
         self.meeting = meeting
         let files = try store.files(meeting.id)
         // A repair that runs right now may have seen the new folder before it was locked.
-        for _ in 0..<2000 {
-            let attempt = MeetingLock.take(files.folder)
-            if case .busy = attempt { usleep(1000); continue }
-            if case .held(let lock) = attempt { self.lock = lock }
-            break
-        }
+        lock = try MeetingLock.hold(files.folder)
         meeting = try store.update(meeting.id) { $0.state = .recording; $0.end = nil; $0.problems = [] }
         self.meeting = meeting
         for channel in options.channels {
@@ -189,6 +190,7 @@ public actor RecordingSession {
             lastDiskLook = elapsed
             if let low = diskWarning() { warn("disk", low) } else { takeBack("disk") }
         }
+        write([], again: true)
         moveOn()
     }
 
@@ -262,17 +264,23 @@ public actor RecordingSession {
         liveEvents = Task {
             for await event in engine.events { heard(event) }
             // The end of the events is also what a stop looks like.
-            if stopAsked, state.live == .listening { return }
+            guard !stopAsked else { return }
             let why = "The speech engine stopped."
             liveFailed(why)
             // An engine that only falls silent cannot say any more what it has missed.
-            if !stopAsked { unheard.takeMissed(why).forEach(add) }
+            unheard.takeMissed(why).forEach(add)
         }
         livePump = Task {
-            do { try await engine.prepare() } catch {
-                let why = Self.sentence(error.localizedDescription)
-                liveFailed(why)
-                for await block in blocks { miss(block, why) }
+            // The recording may be over before this gets its first turn.
+            guard !endedUnready else { return }
+            var problem: String?
+            do { try await engine.prepare() } catch { problem = Self.sentence(error.localizedDescription) }
+            isPrepared = true
+            guard !endedUnready else { return }
+            if let problem {
+                liveFailed(problem)
+                // All that waited in `blocks` is one hole, and it is noted before any newer sound is.
+                unheard.takeMissed(problem).forEach(add)
                 return
             }
             liveReady(engine.name)
@@ -307,6 +315,12 @@ public actor RecordingSession {
     private func feed(_ block: AudioBlock) {
         guard transcriber != nil else { return }
         if case .failed(let why) = state.live { miss(block, why); return }
+        if let last = given[block.channel], last.until > last.sound, block.start < last.until - 0.05 {
+            // The engine has heard silence for this time and must not go back. From now on the silence waits longer.
+            lag = min(10, max(lag, soundUntil - block.start + 1))
+            miss(block, "the sound of one side arrived too late")
+            return
+        }
         // Once behind, wait until half of it is done: one hole is easier to read around than many.
         let most = tooFarBehind.contains(block.channel) ? options.behind / 2 : options.behind
         if waiting[block.channel, default: 0] + block.duration > most {
@@ -328,11 +342,17 @@ public actor RecordingSession {
     /// While the other side plays nothing, macOS sends nothing at all. The engine must still hear that a
     /// sentence is over: its last words would stay a guess and hold up every line after them. So it gets
     /// the first four seconds of the silence, which the file gets when the sound goes on.
+    ///
+    /// The engine must never get sound behind a silence that covers the same time. So only the other side's
+    /// sound says that time has passed, not the clock, which also runs while the Mac sleeps; and the last
+    /// second is left out, since one side may arrive a little after the other. What comes later than that is
+    /// a hole (see `feed`).
     private func feedSilence() {
         guard state.live == .loading || state.live == .listening else { return }
-        for (channel, last) in given where position - last.until >= 1.5 && !tooFarBehind.contains(channel) {
-            let count = Int((min(position, last.sound + 4) - last.until) * Double(AudioBlock.sampleRate))
-            guard count > 0 else { continue }
+        for (channel, last) in given where !tooFarBehind.contains(channel) {
+            let end = min(soundUntil - lag, last.sound + 4)
+            guard end - last.until >= 0.5 else { continue }
+            let count = Int(((end - last.until) * Double(AudioBlock.sampleRate)).rounded())
             let silence = AudioBlock(channel: channel, start: last.until, samples: [Int16](repeating: 0, count: count))
             given[channel] = (last.sound, silence.end)
             hand(silence)
@@ -365,10 +385,10 @@ public actor RecordingSession {
         show(always: true)
     }
 
-    /// Lines that the disk refuses are tried again with the next ones, and `last` of all at the end.
-    private func write(_ lines: [TranscriptLine], last: Bool = false) {
+    /// Lines that the disk refuses are tried `again` once a second and at the end, and with the next ones.
+    private func write(_ lines: [TranscriptLine], again: Bool = false) {
         unwritten += lines
-        guard !lines.isEmpty || last, !unwritten.isEmpty, let id = meeting?.id else { return }
+        guard !lines.isEmpty || again, !unwritten.isEmpty, let id = meeting?.id else { return }
         defer {
             state.lines.sort { ($0.start, $0.id) < ($1.start, $1.id) }
             state.lines.removeFirst(max(0, state.lines.count - options.linesShown))
@@ -523,8 +543,15 @@ public actor RecordingSession {
     private func finishLive() async {
         guard let engine = transcriber, let livePump, let liveEvents else { return }
         liveIn?.finish()
+        if !isPrepared {
+            // The sound is safe, and nobody waits for a model whose call is over.
+            endedUnready = true
+            livePump.cancel()
+            unheard.takeMissed("the speech engine was not ready when the call ended").forEach(add)
+        }
+        let isReady = !endedUnready
         let done = await time.finishes(within: options.engineLimit) {
-            await livePump.value
+            if isReady { await livePump.value }
             await engine.finish()
             if let why = await engine.failure { await self.liveFailed(why) }
             await liveEvents.value
@@ -537,7 +564,7 @@ public actor RecordingSession {
     }
 
     private func finishFiles() -> Meeting? {
-        write(transcript.finish(now: position), last: true)
+        write(transcript.finish(now: position), again: true)
         if transcript.echoes > 0 {
             report("echo", "\(transcript.echoes) \(transcript.echoes == 1 ? "line" : "lines") from your microphone only repeated the other side (sound from the loudspeakers) and were left out. With headphones this does not happen.")
         }
@@ -563,11 +590,11 @@ public actor RecordingSession {
         return meeting
     }
 
-    /// Takes the folder away again when it holds nothing but what this session put there, without a
-    /// second of sound or a word.
+    /// Takes the folder away again when it is ours and holds nothing but what this session put there, without
+    /// a second of sound or a word.
     @discardableResult
     private func discardIfEmpty() -> Bool {
-        guard let id = meeting?.id, recorders.values.allSatisfy(\.isEmpty), state.lines.isEmpty,
+        guard lock != nil, let id = meeting?.id, recorders.values.allSatisfy(\.isEmpty), state.lines.isEmpty,
               let files = try? store.files(id) else { return false }
         let fm = FileManager.default
         let known: Set = [files.facts.lastPathComponent, files.transcript.lastPathComponent, files.audioFolder.lastPathComponent]

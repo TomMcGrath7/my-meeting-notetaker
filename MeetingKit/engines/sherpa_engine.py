@@ -27,6 +27,9 @@ LANGUAGES.update(ja="ja-JP", vi="vi-VN", zh="zh-CN")
 QUIET = 0.0004  # Below this nothing is speech.
 LOUDER = 1.8  # Speech is so many times louder than the quietest tenth of a second in the last FLOOR seconds.
 FLOOR = 15.0
+# No room counts as louder than this. Somebody who speaks evenly for FLOOR seconds is louder, and must not become a floor
+# above which somebody far from the microphone (0.015) is not heard. A room of LOUDER times this keeps the model working.
+NO_ROOM = 0.008
 BEHIND = 1.2  # The model has heard everything but, at most, the newest so many seconds.
 BEFORE = 0.5  # Sound kept from before the first loud block. Without a moment before it the model loses the first words.
 AFTER = 3.0  # So much quiet after the last words and the stream is closed.
@@ -118,7 +121,7 @@ class Side:
         tenth = RATE // 10
         levels = [float(self.np.sqrt(self.np.mean(p * p))) for p in (sound[i:i + tenth] for i in range(0, len(sound), tenth))]
         loud = max(levels) >= LOUDER * min(level for _, level in self.levels)
-        self.levels.append((self.end, max(min(levels), QUIET / LOUDER)))
+        self.levels.append((self.end, min(max(min(levels), QUIET / LOUDER), NO_ROOM)))
         while self.levels[0][0] < self.end - FLOOR:
             self.levels.popleft()
         return loud
@@ -129,6 +132,7 @@ class Side:
             line = self.line()
             if line["text"] != self.shown:
                 self.shown = line["text"]
+                self.loud_until = self.end  # Where the model hears new words somebody speaks, however even the sound is.
                 self.say(type="partial", channel=self.channel, start=line["start"], text=self.shown)
             length = line["end"] - line["start"]
             if self.model.is_endpoint(self.stream) or (length > LONG and self.shown[-1:] in ".?!"):

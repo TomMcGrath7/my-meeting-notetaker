@@ -72,7 +72,7 @@ final class EngineChild: @unchecked Sendable {
         process.standardInput = input
         process.standardOutput = result
         process.standardError = errors
-        // Foundation gives the child a process group of its own; `kill` relies on that.
+        // Foundation gives the child a process group of its own, on a Mac as on Linux; `kill` relies on that.
         let gone = EndBox()
         process.terminationHandler = { gone.set($0.terminationStatus, bySignal: $0.terminationReason == .uncaughtSignal) }
         try process.run()

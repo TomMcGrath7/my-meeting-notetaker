@@ -152,17 +152,34 @@ final class Listener: @unchecked Sendable {
         await e.finish()
     }
 
+    /// The model takes a gigabyte: it must not go on loading for nobody.
     @Test func theCallEndsBeforeTheModelIsLoaded() async throws {
-        let e = engine("--no-hello") { $0.finish = 0.3 }
-        let heard = Listener(e)
+        let e = engine("--no-hello"), heard = Listener(e)
         let ready = Task { try await e.prepare() }
         try await eventually("a process") { await e.processID != nil }
         let pid = await e.processID!
         await e.feed(block(.them, 0, 2))
+        let began = Date()
         try await finish(e, heard)
+        // Its limits are a minute, for loading and for finishing.
+        #expect(Date().timeIntervalSince(began) < 30)
         #expect(!isAlive(pid))
         await #expect(throws: EngineProblem.self) { try await ready.value }
         #expect(heard.missed(.them) == [0...2])
+        #expect(heard.reasons == ["the speech engine was not ready when the call ended"])
+    }
+
+    /// The same moment after a crash is different: there is sound that only the new process can turn into text.
+    @Test func aCallThatEndsWhileTheEngineComesBackKeepsItsLastWords() async throws {
+        let t = try TempFolder()
+        let e = engine("--load", "0.5", "--crash-after", "3", "--crash-once", t.file("crashed").path), heard = Listener(e)
+        try await e.prepare()
+        for i in 0..<3 { await e.feed(block(.me, Double(i) / 10)) }
+        try await eventually("the hole") { !heard.reasons.isEmpty }
+        await speak(e, .me, 2, 4)
+        try await finish(e, heard)
+        #expect(heard.finals == ["2.0 seconds"])
+        #expect(heard.missed(.me).count == 1)
     }
 
     // MARK: trouble on the way
@@ -267,10 +284,24 @@ final class Listener: @unchecked Sendable {
         try await e.prepare()
         let pid = await e.processID!, helper = Int32(try String(contentsOf: file, encoding: .utf8))!
         #expect(isAlive(pid) && isAlive(helper))
+        // Foundation does this, on a Mac and on Linux. Without it the helpers could not be found.
+        #expect(getpgid(pid) == pid && getpgid(helper) == pid)
         await e.feed(block(.me, 0, 1))
         try await finish(e, heard)
         try await eventually("nobody left") { !isAlive(pid) && !isAlive(helper) }
         #expect(heard.missed(.me) == [0...1])
+        #expect(heard.reasons == ["the speech engine stopped: it did not finish in time"])
+    }
+
+    /// It was ready long ago: what it did not take is not blamed on the loading.
+    @Test func anEngineThatHangsAtTheEndIsToldAsThat() async throws {
+        let e = engine("--hang-after", "20") { $0.stall = 1000; $0.finish = 0.3; $0.behind = 1000 }
+        let heard = Listener(e)
+        try await e.prepare()
+        // More than fits into a pipe, so that most of it still waits here.
+        for i in 0..<200 { await e.feed(block(.me, Double(i) / 2, 0.5)) }
+        try await finish(e, heard)
+        #expect(heard.missed(.me).last?.upperBound == 100)
         #expect(heard.reasons == ["the speech engine stopped: it did not finish in time"])
     }
 
@@ -314,6 +345,8 @@ final class Listener: @unchecked Sendable {
             source.send(block(.them, Double(s), 1, value: s % 10 < 5 ? 0 : 1000))
         }
         try await eventually("the sound") { await session.state.elapsed >= 40 }
+        // A stop does not wait for an engine that has not started yet.
+        try await eventually("an engine") { await session.state.live == .listening }
         let done = try #require(await session.stop())
         #expect(try WAVReader(temp.store.files(m.id).audio(.me)).seconds == 40)
         let lines = try temp.store.transcript(m.id)

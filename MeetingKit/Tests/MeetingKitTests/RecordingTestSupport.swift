@@ -89,6 +89,8 @@ final class ScriptedEngine: LiveTranscriber, @unchecked Sendable {
     var prepareError: Error?
     /// `prepare` is done only when this many seconds have passed on the clock.
     var loadGate: (clock: ManualClock, seconds: Double)?
+    /// `prepare` is done only when this ends.
+    var loading: AsyncStream<Void>?
     var hangsInFeed = false
     var hangsInFinish = false
     var ignoresFinish = false
@@ -100,6 +102,7 @@ final class ScriptedEngine: LiveTranscriber, @unchecked Sendable {
 
     func prepare() async throws {
         if let loadGate { try? await loadGate.clock.time.sleep(loadGate.seconds) }
+        if let loading { for await _ in loading {} }
         if let prepareError { throw prepareError }
         lock.withLock { _isLoaded = true }
     }
