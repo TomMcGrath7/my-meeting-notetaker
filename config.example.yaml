@@ -3,6 +3,9 @@
 # real people and writes the notes. The richer the context, the better the
 # attribution — roles and who-does-what matter more than anything clever.
 
+# One name a line. Put it in quotes when it has a colon in it, or is a word like
+# No: "Viswa: client". A voice that is nobody on this list becomes "Unknown
+# speaker 1" in the transcript.
 participants:
   - Tom
   - Marina
