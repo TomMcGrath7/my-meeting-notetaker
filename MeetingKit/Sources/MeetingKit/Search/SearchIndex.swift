@@ -40,10 +40,7 @@ public actor SearchIndex {
             #endif
             folder.appendPathComponent("MeetingKit", isDirectory: true)
         }
-        // FNV-1a: a short name that is the same in every program and on every day.
-        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        for byte in root.standardizedFileURL.path.utf8 { hash = (hash ^ UInt64(byte)) &* 0x100_0000_01b3 }
-        return folder.appendingPathComponent("search-\(String(hash, radix: 16)).sqlite")
+        return folder.appendingPathComponent("search-\(shortSum(root.standardizedFileURL.path.utf8)).sqlite")
     }
 
     // MARK: what callers use
@@ -65,8 +62,12 @@ public actor SearchIndex {
     public func search(_ query: SearchQuery) async throws -> SearchResults {
         try await use { db, update in
             var out = try self.find(query, db)
-            out.problems = try update?.problems ?? self.standing(db).problems
-            if update == nil { out.problems.insert("Another program is working on the search index, so the newest text may be missing.", at: 0) }
+            let now = try update ?? self.standing(db)
+            out.problems = now.problems
+            if update == nil {
+                let all = try self.store.ids().count
+                out.problems.insert("Another program is working on the search index, which holds \(now.meetings) of \(all) meetings so far. Some text may be missing.", at: 0)
+            }
             return out
         }
     }
@@ -78,8 +79,10 @@ public actor SearchIndex {
     /// what is there, and `work` gets no update.
     private func use<T: Sendable>(_ work: (SQLite, Update?) throws -> T) async throws -> T {
         do {
-            try SafeFile.makeFolder(file.deletingLastPathComponent())
-            let lock = try FileLock(file.appendingPathExtension("lock"))
+            let lock = try Self.reaching {
+                try SafeFile.makeFolder(file.deletingLastPathComponent())
+                return try FileLock(file.appendingPathExtension("lock"))
+            }
             var waited = 0.0
             while !lock.tryLock() {
                 if waited >= patience { return try work(try opened(), nil) }
@@ -99,8 +102,14 @@ public actor SearchIndex {
                 }
             }
         } catch let e as SQLiteError {
-            throw FileProblem(sentence: "The search index \(file.path) cannot be used: \(e.text). Free some disk space, or set MEETINGS_CACHE to a folder that can be written.")
+            let why = e.text.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+            throw FileProblem(sentence: "The search index \(file.path) cannot be used: \(why). Free some disk space, or set MEETINGS_CACHE to a folder that can be written.")
         }
+    }
+
+    /// For the steps before SQLite has the file, so that one sentence covers them all.
+    private static func reaching<T>(_ step: () throws -> T) throws -> T {
+        do { return try step() } catch { throw SQLiteError(code: SQLITE_CANTOPEN, text: MeetingStore.reason(error)) }
     }
 
     /// Everything that can mean "this is not my index": a file that is no database, a page with rubbish, a
@@ -114,7 +123,7 @@ public actor SearchIndex {
         if let open, open.inode == Self.inode(file) { return open.db }
         open = nil
         // Made here, so that only the owner can read it: SQLite would let everybody.
-        _ = try AppendFile(file)
+        _ = try Self.reaching { try AppendFile(file) }
         let db = try SQLite(file)
         // Others can read while one writes.
         try db.run("PRAGMA journal_mode = WAL")
@@ -243,8 +252,10 @@ public actor SearchIndex {
                 }
             } catch let e as SQLiteError { throw e } catch { problems.append("\(id): \(url.lastPathComponent) cannot be read: \(error.localizedDescription)") }
         }
+        // What could not be read gets no stamp, so that the next search tries again: the reason may be gone without
+        // a change to the file, like a permission.
         try db.run("INSERT INTO meeting(n, id, stamp, title, start, app, people, problem) VALUES(?, ?, ?, ?, ?, ?, ?, ?)", .int(n), .text(id.rawValue),
-                   .text(stamp), .text(meeting.title), .real(meeting.start.timeIntervalSince1970), .text(fold(meeting.app ?? "")),
+                   .text(problems.isEmpty ? stamp : ""), .text(meeting.title), .real(meeting.start.timeIntervalSince1970), .text(fold(meeting.app ?? "")),
                    .text((meeting.people.map(\.name) + speakers.sorted()).map(fold).joined(separator: "\n")),
                    .text(problems.isEmpty ? "" : "Not searched, or not all of it: " + problems.map(one).joined(separator: " ")))
     }
@@ -264,21 +275,21 @@ public actor SearchIndex {
 
         var found = Ranked(perMeeting: query.perMeeting)
         // Best: all words in one line, title or paragraph.
-        try ranked(all, query, db).forEach { found.add($0, all) }
-        // Next: meetings that hold all words, each somewhere else. The newest first when there are many.
+        try ranked(all, query, db) { found.add($0, all) }
+        // Next: meetings that hold all words, each somewhere else. All of them are ranked, whatever page is asked
+        // for: else every page would be cut from another list.
         if terms.count > 1, found.rows.count < wanted {
-            var holding = try db.rows("SELECT n FROM meeting m WHERE \(Self.filter) ORDER BY start DESC", Self.values(query)) { $0.int(0) }
-            for term in terms where !holding.isEmpty {
+            var holding: Set<Int>?
+            for term in terms where holding?.isEmpty != true {
                 let these = Set(try db.rows("SELECT DISTINCT rowid >> 24 FROM text WHERE text MATCH ?", [.text(term)]) { $0.int(0) })
-                holding.removeAll { !these.contains($0) }
+                holding = holding?.intersection(these) ?? these
             }
-            holding.removeAll { found.counts[$0] != nil }
-            let best = try holding.prefix(wanted).flatMap { try ranked(any, query, db, in: $0) }
-            best.sorted { $0.score < $1.score }.forEach { found.add($0, any) }
+            let spread = (holding ?? []).subtracting(found.counts.keys)
+            if !spread.isEmpty { try ranked(any, query, db) { if spread.contains($0 >> 24) { found.add($0, any) } } }
         }
         // Last: some of the words, and the caller is told.
         if terms.count > 1, found.rows.isEmpty {
-            try ranked(any, query, db).forEach { found.add($0, any) }
+            try ranked(any, query, db) { found.add($0, any) }
             out.hasAllWords = found.rows.isEmpty
         }
 
@@ -302,10 +313,10 @@ public actor SearchIndex {
         let perMeeting: Int
         var rows: [(row: Int, match: String)] = []
         var counts: [Int: Int] = [:]
-        mutating func add(_ hit: (row: Int, score: Double), _ match: String) {
-            let n = (counts[hit.row >> 24] ?? 0) + 1
-            counts[hit.row >> 24] = n
-            if n <= perMeeting { rows.append((hit.row, match)) }
+        mutating func add(_ row: Int, _ match: String) {
+            let n = (counts[row >> 24] ?? 0) + 1
+            counts[row >> 24] = n
+            if n <= perMeeting { rows.append((row, match)) }
         }
     }
 
@@ -315,19 +326,19 @@ public actor SearchIndex {
          .text(fold(q.person ?? "")), .text(fold(q.app ?? ""))]
     }
 
-    /// Smaller is better: that is how SQLite's bm25 counts. A title weighs more than a sentence, and a new
+    /// Every row that matches, the best first. No LIMIT: with a common word it would drop whole meetings, and SQLite
+    /// has to weigh all rows anyway. Smaller is better: that is how SQLite's bm25 counts. A title weighs more than a sentence, and a new
     /// meeting up to 30 percent more than an old one. New is seen from the newest meeting there is, so that
     /// the same search gives the same order tomorrow.
-    private func ranked(_ match: String, _ query: SearchQuery, _ db: SQLite, in meeting: Int? = nil) throws -> [(row: Int, score: Double)] {
-        let rows = meeting.map(Self.rowRange) ?? (0, Int.max)
-        return try db.rows("""
+    private func ranked(_ match: String, _ query: SearchQuery, _ db: SQLite, _ take: (Int) -> Void) throws {
+        try db.each("""
             SELECT text.rowid, bm25(text, 1.0, 0.4)
                 * CASE text.place WHEN 'title' THEN 3.0 WHEN 'people' THEN 2.0 WHEN 'transcript' THEN 1.0 ELSE 1.5 END
                 * (1.0 + 0.3 / (1.0 + ((SELECT max(start) FROM meeting) - m.start) / (60 * 86400.0))) AS score
             FROM text JOIN meeting m ON m.n = text.rowid >> 24
-            WHERE text MATCH ? AND text.rowid BETWEEN ? AND ? AND \(Self.filter)
-            ORDER BY score, text.rowid LIMIT 5000
-            """, [.text(match), .int(rows.0), .int(rows.1)] + Self.values(query)) { ($0.int(0), $0.real(1)) }
+            WHERE text MATCH ? AND \(Self.filter)
+            ORDER BY score, text.rowid
+            """, [.text(match)] + Self.values(query)) { take($0.int(0)) }
     }
 
     /// The two marks cannot be in the text: control characters were taken out before it was stored.

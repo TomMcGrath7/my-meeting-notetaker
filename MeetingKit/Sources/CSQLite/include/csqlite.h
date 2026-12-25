@@ -18,6 +18,7 @@ typedef void (*sqlite3_destructor_type)(void *);
 #define SQLITE_BUSY 5
 #define SQLITE_IOERR 10
 #define SQLITE_CORRUPT 11
+#define SQLITE_CANTOPEN 14
 #define SQLITE_NOTADB 26
 #define SQLITE_ROW 100
 #define SQLITE_DONE 101

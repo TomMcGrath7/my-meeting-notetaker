@@ -144,6 +144,32 @@ final class SearchBench {
         #expect(try await b.index.search(SearchQuery("alpha", limit: 10, offset: 100)).hits.isEmpty)
     }
 
+    /// The older meetings fit better here, so a page that looks at the newest only shows the wrong ones.
+    @Test func everyPageIsCutFromTheSameList() async throws {
+        let b = SearchBench()
+        for i in 1...30 {
+            let filler = String(repeating: " word", count: i)
+            try b.add("M\(i)", day: Double(i), [("Me", "alpha" + filler), ("Anna", "beta" + filler)])
+        }
+        let whole = try await b.index.search(SearchQuery("alpha beta", limit: 1000))
+        #expect(whole.hits.count == 60 && !whole.more)
+        var pages: [SearchHit] = [], more = true
+        while more, pages.count < 100 {
+            let page = try await b.index.search(SearchQuery("alpha beta", limit: 10, offset: pages.count))
+            pages += page.hits
+            more = page.more
+        }
+        #expect(pages == whole.hits)
+    }
+
+    @Test func aWordThatIsEverywhereLosesNoMeeting() async throws {
+        let b = SearchBench()
+        for i in 1...14 { try b.add("M\(i)", day: Double(i), Array(repeating: ("Me", "yes indeed"), count: 400)) }
+        let results = try await b.index.search(SearchQuery("yes", limit: 1000))
+        #expect(Set(results.hits.map(\.title)).count == 14 && results.hits.count == 42 && !results.more)
+        #expect(results.hits.allSatisfy { $0.moreInMeeting == 397 })
+    }
+
     // MARK: staying right
 
     @Test func changesOnDiskAreFollowed() async throws {
@@ -205,6 +231,19 @@ final class SearchBench {
         }
         #expect(try await b.find("bad") == ["Bad lines title"])
         #expect(try await b.find("still") == ["Broken facts transcript 1"])
+    }
+
+    /// A permission that comes back does not change the file, so nothing else would tell.
+    @Test(.enabled(if: geteuid() != 0, "root may read everything"))
+    func whatCouldNotBeReadIsTriedAgain() async throws {
+        let b = SearchBench(), id = try b.add("Call", [("Me", "needle")]), path = try b.store.files(id).transcript.path
+        #expect(chmod(path, 0) == 0)
+        let blind = try await b.index.search(SearchQuery("needle"))
+        #expect(blind.hits.isEmpty && blind.problems.count == 1)
+        #expect(chmod(path, 0o600) == 0)
+        let seeing = try await b.index.search(SearchQuery("needle"))
+        #expect(seeing.hits.count == 1 && seeing.problems.isEmpty, "\(seeing.problems)")
+        #expect(try await b.index.update().indexed == 0)
     }
 
     @Test func deletedDamagedOrForeignTheIndexComesBack() async throws {
@@ -288,7 +327,7 @@ final class SearchBench {
         let results = try await SearchIndex(store: b.store, file: b.file, patience: 0.05).search(SearchQuery("needle"))
         close(fd)
         #expect(results.hits.map(\.title) == ["Call"])
-        #expect(results.problems.first?.contains("newest text may be missing") == true)
+        #expect(results.problems.first?.contains("holds 1 of 2 meetings so far. Some text may be missing.") == true)
         #expect(try await b.find("needle").count == 2)
     }
 
@@ -296,7 +335,9 @@ final class SearchBench {
         let b = SearchBench()
         try b.add("Call")
         let index = SearchIndex(store: b.store, file: URL(fileURLWithPath: "/proc/nowhere/search.sqlite"))
-        await #expect(throws: (any Error).self) { try await index.update() }
+        let said = await sentence { try await index.update() }
+        #expect(said.hasPrefix("The search index /proc/nowhere/search.sqlite cannot be used: ") && said.hasSuffix("or set MEETINGS_CACHE to a folder that can be written."), "\(said)")
+        #expect(!said.contains("Error Domain") && !said.contains(".."), "\(said)")
     }
 
     @Test func theIndexHasItsPlace() {
