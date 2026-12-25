@@ -33,6 +33,9 @@ app on top of the same pipeline.
 
 - `notetaker.py`: the whole pipeline and CLI (`check`, `align-report`, `run`). A script, not a package.
 - `tests/test_notetaker.py`: the suite. `tests/fixtures/`: captured real `speech` output the parsers are pinned to.
+- `MeetingKit/`: the live side as a Swift package: notices a call, records, live transcript, summary,
+  files, command line and MCP server. Its `README.md` has the parts and the file format. The core builds
+  and is tested on Linux too: `scripts/swift_test.sh` (set `SWIFT_BIN` when `swift` is not on PATH).
 - `DropMemo/DropMemoApp.swift`: the macOS app (built with `swiftc`, no Xcode).
 - `scripts/process.sh`: the single entry point for front-ends; defaults come from env vars.
 - `scripts/build_dropmemo.sh`: builds `build/DropMemo.app`.
