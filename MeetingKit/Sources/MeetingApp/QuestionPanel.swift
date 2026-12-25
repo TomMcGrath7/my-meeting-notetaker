@@ -78,8 +78,10 @@ private struct TakeNotesView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(question.context.suggestedTitle).font(.headline).lineLimit(2)
-            if !about.isEmpty { Text(about).foregroundStyle(.secondary).lineLimit(2) }
+            Text(question.context.suggestedTitle).font(.headline).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            if !about.isEmpty {
+                Text(about).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 if let app = question.app {
                     Menu("More") {
@@ -122,8 +124,8 @@ private struct CallOverView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.headline).lineLimit(2)
-            Text(why).foregroundStyle(.secondary)
+            Text(title).font(.headline).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            Text(why).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let rest {
                 HStack(spacing: 4) {
                     Text("The recording ends by itself in")
@@ -152,7 +154,7 @@ private struct CallOverView: View {
     private var why: String {
         switch question.cause {
         case .microphoneFree: return "The app let go of the microphone."
-        case .nextCall: return "The next meeting in your calendar begins."
+        case .nextCall: return "The next meeting in your calendar seems to have begun. If you stop this one, you are asked about that one."
         case .silence: return "Nothing was heard for a long time."
         case .eventOver: return "The meeting should be over by now, and it is quiet."
         }

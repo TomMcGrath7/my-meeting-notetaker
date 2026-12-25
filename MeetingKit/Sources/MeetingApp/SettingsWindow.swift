@@ -1,5 +1,6 @@
 #if os(macOS)
 import AppKit
+import Combine
 import MeetingKit
 import MeetingMac
 import SwiftUI
@@ -32,7 +33,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
     }
 
-    func save() { form.saveName() }
+    /// Done when the task that comes back is; nil when there was nothing to save.
+    @discardableResult
+    func save() -> Task<Void, Never>? { form.saveName() }
 
     private func make() -> NSWindow {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 620),
@@ -78,11 +81,12 @@ final class SettingsForm: ObservableObject {
         lookForModels()
     }
 
-    func saveName() {
+    @discardableResult
+    func saveName() -> Task<Void, Never>? {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard name != savedName else { return }
+        guard name != savedName else { return nil }
         savedName = name
-        model.change { $0.owner = name.isEmpty ? nil : name }
+        return model.change { $0.owner = name.isEmpty ? nil : name }
     }
 
     func choose(_ name: String) {

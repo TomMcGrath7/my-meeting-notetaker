@@ -32,8 +32,8 @@ final class LiveWindow: NSObject, NSWindowDelegate {
 
     private func make() -> NSPanel {
         let size = NSSize(width: 340, height: 620)
-        let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size),
-                            styleMask: [.titled, .closable, .resizable, .nonactivatingPanel], backing: .buffered, defer: false)
+        let panel = KeyboardPanel(contentRect: NSRect(origin: .zero, size: size),
+                                  styleMask: [.titled, .closable, .resizable, .nonactivatingPanel], backing: .buffered, defer: false)
         let view = FirstClickView(rootView: LiveView(model: model, notes: model.notes))
         // The owner decides about the size, not the text in it.
         view.sizingOptions = []
@@ -53,6 +53,14 @@ final class LiveWindow: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) { model.notes.save() }
+}
+
+/// Copy, paste and close by the keyboard also while another app is in front: its menus are at the top then, not ours.
+private final class KeyboardPanel: NSPanel {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if super.performKeyEquivalent(with: event) { return true }
+        return NSApplication.shared.mainMenu?.performKeyEquivalent(with: event) ?? false
+    }
 }
 
 private struct LiveView: View {
@@ -182,7 +190,8 @@ private struct NotesView: View {
                 .font(.body)
                 .frame(height: 110)
                 .border(.separator)
-                .disabled(!notes.isOpen)
+                // Notes that found no file can still be copied.
+                .disabled(!notes.isOpen && notes.text.isEmpty)
                 .accessibilityLabel("Your notes")
             if let problem = notes.problem { ProblemView(text: problem) }
         }

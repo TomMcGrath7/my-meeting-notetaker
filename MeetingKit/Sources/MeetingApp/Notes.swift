@@ -37,6 +37,17 @@ final class Notes: ObservableObject {
         }
     }
 
+    /// Until the next meeting has its folder there is nothing to write into. Notes that cannot be saved stay in the
+    /// field, and come along.
+    func close() {
+        guard isOpen else { return }
+        let isSaved = save()
+        isOpen = false
+        file = nil
+        saved = ""
+        if isSaved { text = "" }
+    }
+
     /// False when there is something that is not in the file.
     @discardableResult
     func save() -> Bool {
@@ -45,7 +56,7 @@ final class Notes: ObservableObject {
         do {
             var new = text
             let now = try Self.read(file) ?? ""
-            if now != saved, now != text {
+            if !now.isEmpty, now != saved, now != text {
                 // Another program wrote to the file in the meantime. Its text goes below ours, so that neither is lost.
                 new += "\n" + (now.hasPrefix(saved) ? String(now.dropFirst(saved.count)) : now)
             }
@@ -63,6 +74,7 @@ final class Notes: ObservableObject {
 
     private func saveSoon() {
         timer?.cancel()
+        guard isOpen else { return }
         timer = Task { [weak self] in
             // While it fails it is tried again: the disk may be back, or have room again.
             repeat {

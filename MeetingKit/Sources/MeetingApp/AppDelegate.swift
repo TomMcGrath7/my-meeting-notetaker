@@ -41,6 +41,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if isQuitting { return .terminateLater }
+        if !model.notes.save() {
+            let alert = NSAlert()
+            alert.messageText = "Your notes are not saved"
+            alert.informativeText = "If you quit now, they are lost. They are in the live window: copy them to another place first."
+            alert.addButton(withTitle: "Go Back")
+            alert.addButton(withTitle: "Quit Without Them")
+            sender.activate(ignoringOtherApps: true)
+            guard alert.runModal() == .alertSecondButtonReturn else {
+                live?.show()
+                return .terminateCancel
+            }
+        }
         if model.state.canStop {
             let alert = NSAlert()
             alert.messageText = "A meeting is being recorded"
@@ -51,12 +63,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
         }
         isQuitting = true
-        model.notes.save()
-        settings?.save()
-        let director = model.director
+        let change = settings?.save(), model = model
         Task {
+            await change?.value
             // Up to half a minute, for the last words.
-            await director.quit()
+            await model.director.quit()
+            // What was typed meanwhile.
+            model.notes.save()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

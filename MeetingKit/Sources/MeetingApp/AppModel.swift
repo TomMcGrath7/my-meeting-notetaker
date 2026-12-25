@@ -12,7 +12,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var recording = RecordingState()
     let notes = Notes()
     /// Called after each change of `state`, with the state before it.
-    var changed: ((DirectorState) -> Void)?
+    var changed: (@MainActor (DirectorState) -> Void)?
 
     let settingsFile = SettingsFile()
     let director: Director
@@ -37,7 +37,9 @@ final class AppModel: ObservableObject {
         Task {
             for await event in events {
                 switch event {
-                case .willSleep: await director.willSleep()
+                case .willSleep:
+                    self.notes.save()
+                    await director.willSleep()
                 case .didWake: await director.didWake()
                 }
             }
@@ -50,8 +52,19 @@ final class AppModel: ObservableObject {
         state = new
         if let now = new.recording {
             recording = now
-            if let id = now.meeting, let files = try? director.store.files(id) { notes.open(files.notes) }
-        } else if recording.phase != .idle, recording.phase != .stopped {
+            // Without a folder there is nothing to write into: it is not there yet, or nothing was recorded.
+            if let id = now.meeting, let files = try? director.store.files(id) { notes.open(files.notes) } else { notes.close() }
+        } else if case .starting(let title) = new.phase {
+            // What is typed from now on is about the new meeting, not about the one before.
+            if recording.phase != .starting {
+                notes.close()
+                recording = RecordingState()
+                recording.phase = .starting
+            }
+            if recording.title != title { recording.title = title }
+        } else if recording.meeting == nil {
+            if recording.phase != .idle { recording = RecordingState() }
+        } else if recording.phase != .stopped {
             recording.phase = .stopped
         }
         if new.isRecording || new.work != nil {
@@ -65,7 +78,11 @@ final class AppModel: ObservableObject {
     // MARK: what the owner does
 
     func startRecording() { Task { await director.startRecording() } }
-    func stopRecording() { Task { await director.stopRecording() } }
+    func stopRecording() {
+        // First: a meeting without any sound is only kept when there are notes in it.
+        notes.save()
+        Task { await director.stopRecording() }
+    }
 
     func answer(_ question: CallWatcher.Question, _ answer: CallWatcher.Answer) {
         Task {
@@ -76,12 +93,17 @@ final class AppModel: ObservableObject {
     }
 
     func answer(_ question: CallWatcher.StopQuestion, stop: Bool) {
+        notes.save()
         Task { await director.answerStop(question.id, stop: stop) }
     }
 
     func summarise(_ id: MeetingID) { Task { await director.summarise(id) } }
     func dismissTroubles() { Task { await director.dismissTroubles() } }
-    func change(_ edit: @escaping @Sendable (inout MeetingSettings) -> Void) { Task { await director.change(edit) } }
+    @discardableResult
+    func change(_ edit: @escaping @Sendable (inout MeetingSettings) -> Void) -> Task<Void, Never> {
+        let director = director
+        return Task { await director.change(edit) }
+    }
 
     // MARK: files
 
@@ -95,6 +117,7 @@ final class AppModel: ObservableObject {
     /// Opens the summary, else the transcript, else the folder.
     func open(_ id: MeetingID) {
         guard let files = try? director.store.files(id) else { return }
+        guard FileManager.default.fileExists(atPath: files.folder.path) else { return tell("This meeting is not there any more", files.folder.path) }
         let texts = [files.summary, files.transcriptText]
         let best = texts.first { FileManager.default.fileExists(atPath: $0.path) }
         if let best, NSWorkspace.shared.open(best) { return }
@@ -102,9 +125,22 @@ final class AppModel: ObservableObject {
     }
 
     func openLibrary() {
-        // Before the first meeting there is no folder yet.
-        try? SafeFile.makeFolder(director.store.root)
-        NSWorkspace.shared.open(director.store.root)
+        let root = director.store.root
+        do {
+            // Before the first meeting there is no folder yet.
+            try SafeFile.makeFolder(root)
+            if !NSWorkspace.shared.open(root) { tell("The folder of the meetings cannot be opened", root.path) }
+        } catch {
+            tell("The folder of the meetings is not there", "\(root.path): \(error.localizedDescription)")
+        }
+    }
+
+    private func tell(_ what: String, _ why: String) {
+        let alert = NSAlert()
+        alert.messageText = what
+        alert.informativeText = why
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 
     func openSettingsFile() {

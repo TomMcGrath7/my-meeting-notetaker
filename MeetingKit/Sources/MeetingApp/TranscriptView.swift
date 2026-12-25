@@ -34,14 +34,18 @@ final class TranscriptPage: NSObject {
     private var open: [AudioChannel: String] = [:]
     private var pieces: [Piece] = []
     private var follows = true
+    /// While the page is moved from here and not by the owner.
+    private var isWriting = false
 
     func watch(_ scroll: NSScrollView) {
-        NotificationCenter.default.addObserver(self, selector: #selector(ownerScrolled(_:)),
-                                               name: NSScrollView.didLiveScrollNotification, object: scroll)
+        // The wheel, the bar at the side and the keyboard all move the part that is seen.
+        scroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(hasScrolled(_:)),
+                                               name: NSView.boundsDidChangeNotification, object: scroll.contentView)
     }
 
-    @objc private func ownerScrolled(_ notification: Notification) {
-        guard let scroll = notification.object as? NSScrollView else { return }
+    @objc private func hasScrolled(_ notification: Notification) {
+        guard !isWriting, let scroll = (notification.object as? NSClipView)?.enclosingScrollView else { return }
         follows = Self.isAtEnd(scroll)
     }
 
@@ -55,8 +59,10 @@ final class TranscriptPage: NSObject {
               let view = scroll.documentView as? NSTextView, let storage = view.textStorage else { return }
         self.lines = lines
         self.open = open
-        // Scrolling with the keyboard is not told.
-        if view.window?.firstResponder === view { follows = Self.isAtEnd(scroll) }
+        isWriting = true
+        defer { isWriting = false }
+        // Another recording begins.
+        if lines.isEmpty { follows = true }
 
         let new = Piece.all(lines, open)
         var same = 0, start = 0
@@ -68,7 +74,10 @@ final class TranscriptPage: NSObject {
         for piece in new[same...] { rest.append(piece.styled) }
         storage.replaceCharacters(in: NSRange(location: start, length: storage.length - start), with: rest)
         pieces = new
-        if follows { view.scrollToEndOfDocument(nil) }
+        guard follows else { return }
+        // First its new height, else the end is not where it will be.
+        if let container = view.textContainer { view.layoutManager?.ensureLayout(for: container) }
+        view.scrollRangeToVisible(NSRange(location: storage.length, length: 0))
     }
 }
 

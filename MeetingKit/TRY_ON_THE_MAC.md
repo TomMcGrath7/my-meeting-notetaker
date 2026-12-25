@@ -106,7 +106,7 @@ This shows whether both sides are heard. Play a video with speech in the browser
 3. Talk for a minute while the video plays, then be quiet and let the video talk. In the window at the side both
    bars must move: "You" when you talk, "Others" with the video.
 4. Type a word in the field for your own notes.
-5. Click the wave, then "Stop Recording". Open the meeting under "Last Meetings".
+5. Click the circle with the time, where the wave was, then "Stop Recording". Open the meeting under "Last Meetings".
 
 ```bash
 cd ~/GitHub/my-meeting-notetaker/MeetingKit
@@ -139,7 +139,7 @@ E=~/.local/share/meetingkit
 M=sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11
 python3 -m venv $E/engine
 $E/engine/bin/pip install sherpa-onnx numpy
-curl -L -o $E/model.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$M.tar.bz2
+curl -fL -o $E/model.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$M.tar.bz2
 tar xjf $E/model.tar.bz2 -C $E && rm $E/model.tar.bz2
 $E/engine/bin/python MeetingKit/engines/sherpa_engine.py --model $E/$M --self-test && echo WORKS
 ```
@@ -157,6 +157,7 @@ folder = "~/.local/share/meetingkit/"
 settings["engine"] = [folder + "engine/bin/python",
                       "/Applications/Meetings.app/Contents/Resources/engines/sherpa_engine.py",
                       "--model", folder + "sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11"]
+file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
 file.write_text(json.dumps(settings, indent=2, ensure_ascii=False) + "\n")
 print("written to", file)
 END

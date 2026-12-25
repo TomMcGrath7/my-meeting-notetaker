@@ -36,7 +36,10 @@ done
 [[ "$(uname)" == Darwin ]] || stop "This builds a Mac app, so it needs a Mac."
 command -v swift >/dev/null || stop "Swift is not here. Run xcode-select --install, and then this again."
 # It may be recording, and its files are about to be replaced.
-if pgrep -x Meetings >/dev/null; then stop "Meetings is running. Quit it in its menu, and then run this again."; fi
+refuse_while_it_runs() {
+  if pgrep -x Meetings >/dev/null; then stop "Meetings is running. Quit it in its menu, and then run this again."; fi
+}
+refuse_while_it_runs
 
 # --- build -------------------------------------------------------------------
 echo "building (the first time takes some minutes)"
@@ -112,8 +115,11 @@ if [[ -e "$INSTALLED" ]]; then
 fi
 # First beside the old one: when the copy fails, on a full disk for example, the old app is still there.
 NEW="/Applications/.Meetings.new.app"
+trap 'rm -rf "$NEW"' EXIT
 rm -rf "$NEW"
 ditto "$APP" "$NEW"
+# Once more: the build took minutes.
+refuse_while_it_runs
 rm -rf "$INSTALLED"
 mv "$NEW" "$INSTALLED"
 # So that Spotlight and `open -a Meetings` find it at once.
