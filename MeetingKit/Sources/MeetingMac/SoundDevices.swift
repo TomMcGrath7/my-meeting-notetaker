@@ -85,13 +85,12 @@ private func openMicrophone(io: DispatchQueue, hear: @escaping (Sound) -> Void,
 @Sendable
 private func openSystemSound(io: DispatchQueue, hear: @escaping (Sound) -> Void,
                              control: DispatchQueue, changed: @escaping (DeviceChange) -> Void) throws -> OpenedDevice {
-    try openTap(leavingOut: HAL.thisApp().map { [$0] } ?? [], io: io, hear: hear, control: control, changed: changed)
+    try openTap(withThisApp: false, io: io, hear: hear, control: control, changed: changed)
 }
 
 /// A tap on the sound that programs play, inside a private device of its own. That device holds only the tap
 /// and no loudspeaker, so nothing is pulled out from under it when the owner changes to a headset.
-private func openTap(leavingOut programs: [AudioObjectID], io: DispatchQueue,
-                     hear: @escaping (Sound) -> Void,
+private func openTap(withThisApp: Bool, io: DispatchQueue, hear: @escaping (Sound) -> Void,
                      control: DispatchQueue, changed: @escaping (DeviceChange) -> Void) throws -> OpenedDevice {
     func loudspeaker() -> AudioObjectID? {
         HAL.read(HAL.system, kAudioHardwarePropertyDefaultOutputDevice, as: AudioObjectID(0))
@@ -99,13 +98,17 @@ private func openTap(leavingOut programs: [AudioObjectID], io: DispatchQueue,
     let output = loudspeaker()
     let failed = "The Mac's sound could not be tapped"
     let id = UUID()
-    let wish = CATapDescription(monoGlobalTapButExcludeProcesses: programs)
-    wish.uuid = id
-    wish.name = "Meeting notes"
-    wish.isPrivate = true
-    wish.muteBehavior = CATapMuteBehavior.unmuted
+    func wish(leavingOut program: AudioObjectID?) -> CATapDescription {
+        let description = CATapDescription(monoGlobalTapButExcludeProcesses: program.map { [$0] } ?? [])
+        description.uuid = id
+        description.name = "Meeting notes"
+        description.isPrivate = true
+        description.muteBehavior = CATapMuteBehavior.unmuted
+        return description
+    }
+    let own = withThisApp ? nil : HAL.thisApp()
     var tap = AudioObjectID(kAudioObjectUnknown)
-    try check(AudioHardwareCreateProcessTap(wish, &tap), failed)
+    try check(AudioHardwareCreateProcessTap(wish(leavingOut: own), &tap), failed)
     let madeTap = tap
     var device = AudioObjectID(kAudioObjectUnknown)
     do {
@@ -127,19 +130,34 @@ private func openTap(leavingOut programs: [AudioObjectID], io: DispatchQueue,
         let close = try openReader(madeDevice, failed, io: io) { samples, _, time in
             hear(Sound(samples: samples, rate: format.mSampleRate, time: time))
         }
-        let watches = [
+        // Core Audio may know this app only since it opened something, so just now. A running tap can be changed.
+        if !withThisApp, own == nil, let known = HAL.thisApp() {
+            var better = wish(leavingOut: known)
+            var address = HAL.property(kAudioTapPropertyDescription)
+            let status = withUnsafeMutablePointer(to: &better) {
+                AudioObjectSetPropertyData(madeTap, &address, 0, nil, UInt32(MemoryLayout<CATapDescription>.size), $0)
+            }
+            if status != noErr { changed(.another) }   // opened again, it is left out from the start
+        }
+        func isAsItWas() -> Bool {
+            guard let new = HAL.read(madeTap, kAudioTapPropertyFormat, as: AudioStreamBasicDescription()) else {
+                return false
+            }
+            return isPlainFloat(new) && new.mSampleRate == format.mSampleRate
+        }
+        var watches = [
             PropertyWatch(HAL.system, kAudioHardwarePropertyDefaultOutputDevice, on: control) {
                 if loudspeaker() != output { changed(.another) }
             },
             PropertyWatch(HAL.system, kAudioHardwarePropertyServiceRestarted, on: control) { changed(.another) },
-            PropertyWatch(madeTap, kAudioTapPropertyFormat, on: control) {
-                let new = HAL.read(madeTap, kAudioTapPropertyFormat, as: AudioStreamBasicDescription())
-                if new?.mSampleRate != format.mSampleRate { changed(.newRate) }
-            },
+            PropertyWatch(madeTap, kAudioTapPropertyFormat, on: control) { if !isAsItWas() { changed(.newRate) } },
         ]
-        if loudspeaker() != output { changed(.another) }   // it changed while we were not watching yet
+        // They may have changed while we were not watching yet.
+        if loudspeaker() != output { changed(.another) }
+        if !isAsItWas() { changed(.newRate) }
         return OpenedDevice(name: "the Mac's sound") {
-            withExtendedLifetime(watches) { close() }
+            watches.removeAll()   // while the tap is still there to be asked
+            close()
             _ = AudioHardwareDestroyAggregateDevice(madeDevice)
             _ = AudioHardwareDestroyProcessTap(madeTap)
         }
@@ -222,7 +240,7 @@ func systemSoundIsHeard() -> Bool? {
     let heard = Locked(false)
     let io = DispatchQueue(label: "meetingkit.sound.test")
     let control = DispatchQueue(label: "meetingkit.sound.test.control")
-    guard let tap = try? openTap(leavingOut: [], io: io, hear: { sound in
+    guard let tap = try? openTap(withThisApp: true, io: io, hear: { sound in
         if sound.samples.contains(where: { $0 != 0 }) { heard.use { $0 = true } }
     }, control: control, changed: { _ in }) else { return nil }
     defer { tap.close() }

@@ -125,7 +125,7 @@ enum HAL {
         !(list(device, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput) ?? []).isEmpty
     }
 
-    /// Core Audio's object for this app; nil until the app has used sound.
+    /// Core Audio's object for this app; nil when it does not know the app yet.
     static func thisApp() -> AudioObjectID? {
         var address = property(kAudioHardwarePropertyTranslatePIDToProcessObject)
         var pid = getpid()
