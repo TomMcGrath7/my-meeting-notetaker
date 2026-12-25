@@ -63,11 +63,12 @@ final class SQLite {
         return out
     }
 
-    /// All of it or nothing.
-    func together(_ work: () throws -> Void) throws {
+    /// All of it or nothing. `work` is given this connection: Swift 6.2 takes a closure of the actor that
+    /// brings it along itself for a data race.
+    func together(_ work: (SQLite) throws -> Void) throws {
         try run("BEGIN IMMEDIATE")
         do {
-            try work()
+            try work(self)
             try run("COMMIT")
         } catch {
             try? run("ROLLBACK")
