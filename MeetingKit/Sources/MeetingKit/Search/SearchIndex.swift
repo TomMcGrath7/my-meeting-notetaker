@@ -101,23 +101,22 @@ public actor SearchIndex {
                 try await Task.sleep(for: .milliseconds(20))
                 waited += 0.02
             }
-            // Released when `lock` goes, and by the system when this program dies.
-            return try withExtendedLifetime(lock) {
-                do {
-                    let db = try opened()
-                    return try work(db, catchUp(db))
-                } catch let e as SQLiteError where Self.isDamage(e) {
-                    open = nil
-                    // SQLite makes its helper files by their name. A reader that still had the old index open would
-                    // put its own beside the new one, so wait for it. One search takes a moment.
-                    let reading = try reader()
-                    while !reading.tryLock(LOCK_EX) { usleep(20_000) }
-                    let db = try withExtendedLifetime(reading) {
-                        for end in ["", "-wal", "-shm", "-journal"] { try? FileManager.default.removeItem(atPath: file.path + end) }
-                        return try opened()
-                    }
-                    return try work(db, catchUp(db))
+            // Released when `lock` goes, at the end of this, and by the system when this program dies.
+            defer { withExtendedLifetime(lock) {} }
+            do {
+                let db = try opened()
+                return try work(db, catchUp(db))
+            } catch let e as SQLiteError where Self.isDamage(e) {
+                open = nil
+                // SQLite makes its helper files by their name. A reader that still had the old index open would
+                // put its own beside the new one, so wait for it. One search takes a moment.
+                let reading = try reader()
+                while !reading.tryLock(LOCK_EX) { try await Task.sleep(for: .milliseconds(20)) }
+                let db = try withExtendedLifetime(reading) {
+                    for end in ["", "-wal", "-shm", "-journal"] { try? FileManager.default.removeItem(atPath: file.path + end) }
+                    return try opened()
                 }
+                return try work(db, catchUp(db))
             }
         } catch let e as SQLiteError {
             let why = e.text.trimmingCharacters(in: CharacterSet(charactersIn: ". "))

@@ -363,10 +363,11 @@ final class SearchBench {
         #expect(flock(fd, LOCK_SH) == 0)
         let store = b.store, file = b.file
         async let found = SearchIndex(store: store, file: file).search(SearchQuery("needle")).hits.count
-        try await Task.sleep(for: .milliseconds(300))
-        let versions = try SQLite(file, readOnly: true).rows("PRAGMA user_version") { $0.int(0) }
-        close(fd)
-        #expect(versions == [99])
+        do {
+            defer { close(fd) }   // Whatever happens here, or the search would be waited for without end.
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(try SQLite(file, readOnly: true).rows("PRAGMA user_version") { $0.int(0) } == [99])
+        }
         #expect(try await found == 1)
     }
 

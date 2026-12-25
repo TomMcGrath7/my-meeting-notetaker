@@ -383,6 +383,10 @@ private let goodAnswer = """
         let first = model.calls[0].user
         #expect(first.contains("[200]") && model.calls.filter { $0.user == first }.count == 1)
         #expect(summary.actions.count == 2)
+        // And the smallest parts are tried before it gives up.
+        let never = ScriptedModel { _, _ in throw PromptTooLong("too long") }
+        #expect(await sentence { try await Summariser(model: never).summarise(self.facts(), Array(self.longTalk.prefix(200))) } == "too long")
+        #expect(never.calls.count < 10 && never.calls.last.map { estimatedTokens($0.user) < 1800 } == true)
     }
 
     @Test func endlessNotesOfTheOwnerDoNotCrowdOutTheMeeting() async throws {

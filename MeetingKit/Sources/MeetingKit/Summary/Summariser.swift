@@ -80,7 +80,7 @@ public struct Summariser: Sendable {
                 // The estimate was too low for this text, or the server gave less than it promised.
                 let whole = error as? RefusedWhole
                 guard let problem = whole?.problem ?? (error as? PromptTooLong) else { throw error }
-                guard room / 2 >= 2048 else { throw problem }
+                guard room > 2048 else { throw problem }
                 // With more room than the refused text has tokens, the same text would go out once more.
                 room = max(2048, min(room / 2, whole?.tokens ?? room))
                 progress("The text did not fit. Trying again in smaller parts.")
