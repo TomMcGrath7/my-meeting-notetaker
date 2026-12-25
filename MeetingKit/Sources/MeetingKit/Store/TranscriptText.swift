@@ -33,10 +33,10 @@ public enum TranscriptText {
     /// that the times stay useful in a long monologue. A stretch that was not transcribed stands alone.
     public static func blocks(_ lines: [TranscriptLine]) -> [Block] {
         var out: [Block] = []
-        var lastEnd = 0.0
         for line in lines {
-            if let last = out.indices.last, line.missing == nil, out[last].missing == nil, out[last].speaker == line.speaker, out[last].unsure == line.unsure,
-               line.start - lastEnd <= 30, out[last].text.count < 1200 {
+            if let last = out.indices.last, line.missing == nil, out[last].missing == nil,
+               out[last].speaker == line.speaker, out[last].unsure == line.unsure,
+               line.start - out[last].end <= 30, out[last].text.count < 1200 {
                 out[last].text += " " + line.text
                 out[last].end = max(out[last].end, line.end)
                 out[last].lineIDs.append(line.id)
@@ -44,13 +44,15 @@ public enum TranscriptText {
                 out.append(Block(speaker: line.speaker, start: line.start, end: line.end, text: line.text,
                                  unsure: line.unsure, missing: line.missing, lineIDs: [line.id]))
             }
-            lastEnd = max(lastEnd, line.end)
         }
         return out
     }
 
-    /// Text from outside must not be able to add headings or lines of its own to a file.
+    /// Text from outside (a guest wrote the title of the invitation) must not be able to add headings or
+    /// lines of its own to a file, nor make a viewer fetch a picture from the internet when it is opened.
     static func oneLine(_ s: String) -> String {
         s.split(whereSeparator: \.isNewline).joined(separator: " ").trimmingCharacters(in: .whitespaces)
+            .replacingOccurrences(of: "![", with: "! [")
+            .replacingOccurrences(of: "<(?=[A-Za-z/!?])", with: "< ", options: .regularExpression)
     }
 }

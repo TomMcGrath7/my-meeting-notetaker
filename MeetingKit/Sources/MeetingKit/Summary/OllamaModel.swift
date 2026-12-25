@@ -140,7 +140,7 @@ public struct OllamaServer: Sendable, Equatable {
     static func errorText(_ reply: HTTPReply) -> String {
         struct Problem: Decodable { var error: ErrorText }
         if let p = try? JSONDecoder().decode(Problem.self, from: reply.body) { return p.error.text }
-        let body = TranscriptText.oneLine(String(decoding: reply.body.prefix(300), as: UTF8.self))
+        let body = one(String(decoding: reply.body.prefix(300), as: UTF8.self))
         return body.isEmpty ? "status \(reply.status)" : "status \(reply.status), \(body)"
     }
 }
@@ -152,7 +152,7 @@ private struct ErrorText: Decodable {
         struct Long: Decodable { var message: String }
         let c = try decoder.singleValueContainer()
         let raw = try (try? c.decode(String.self)) ?? c.decode(Long.self).message
-        text = String(TranscriptText.oneLine(raw).prefix(300))
+        text = String(one(raw).prefix(300))
     }
 }
 

@@ -158,10 +158,11 @@ struct SummaryPrompt {
     }
 }
 
-/// Text from outside as one line without anything a terminal, a file or a prompt could trip over.
+/// Text from outside as one line without anything a terminal or a prompt could trip over. It keeps its signs:
+/// Markdown is taken apart where a file is written (`TranscriptText.oneLine`, `Summary.harmless`).
 func one(_ s: String) -> String {
     let clean = String(String.UnicodeScalarView(s.unicodeScalars.map {
         $0.properties.generalCategory == .control && !$0.properties.isWhitespace ? " " : $0
     }))
-    return TranscriptText.oneLine(clean)
+    return clean.split(whereSeparator: \.isNewline).joined(separator: " ").trimmingCharacters(in: .whitespaces)
 }
