@@ -5,10 +5,11 @@ the MIT License, whose text is at the end.
 
 | From | Commit | What | Where it is here |
 |---|---|---|---|
-| Anarlog, https://github.com/fastrepl/anarlog, `tools/meeting-capture/Sources/CaptureCore/CallAudio.swift` and `AudioTrack.swift` | `3756b2a4c7c2dc6d374704cf06a67b8f9d77d8c8` | how to tap the Mac's sound in a private device of its own, when to open that tap again, and how to place sound on one clock | `Sources/MeetingMac/CallSound.swift` |
+| Anarlog, https://github.com/fastrepl/anarlog, `tools/meeting-capture/Sources/CaptureCore/CallAudio.swift` and `AudioTrack.swift` | `3756b2a4c7c2dc6d374704cf06a67b8f9d77d8c8` | how to tap the Mac's sound in a private device of its own, when to open that tap again, and how to place sound on one clock | `Sources/MeetingMac/SoundDevices.swift`, `SoundRules.swift`, `CallSound.swift` |
 | Anarlog, `crates/detect/src/list/macos.rs` | the same | the end of a Teams call is read from the note with which Teams keeps the Mac awake | `Sources/MeetingMac/MicUse.swift` |
-| amanu, https://github.com/gsamat/amanu, `Sources/amanu/Audio/AudioProcesses.swift` and `Setup/Permissions.swift` | `968ee277d4efd19d4a23deaa1738d2ae4661c02e` | which questions to Core Audio are cheap enough to repeat, and trying the permission for system sound with a tick | `Sources/MeetingMac/MicUse.swift`, `CallSound.swift`, `Permissions.swift` |
+| amanu, https://github.com/gsamat/amanu, `Sources/amanu/Audio/AudioProcesses.swift` and `Setup/Permissions.swift` | `968ee277d4efd19d4a23deaa1738d2ae4661c02e` | which questions to Core Audio are cheap enough to repeat, and trying the permission for system sound with a tick | `Sources/MeetingMac/MicUse.swift`, `SoundDevices.swift`, `Permissions.swift` |
 | Meeting Transcriber, https://github.com/pasrom/meeting-transcriber, `Detection/PowerAssertionDetector.swift` | `03b7dd5fe81f76790cc6c9df60718df371d350a9` | how macOS lists the keep-awake notes of all programs; that the microphone must be opened before the tap | `Sources/MeetingMac/MicUse.swift`, `CallSound.swift` |
+| Meeting Transcriber, `tools/audiotap/Sources/MicRawArrayGain.swift` and `MicRawArrayDetector.swift` | the same | how to recognise a built-in microphone that delivers raw, far too quiet sound, and how to make it louder | `Sources/MeetingMac/SoundRules.swift`, `SoundDevices.swift` |
 
 Anarlog's meeting capture is itself a port from Char, by the same company (commit
 `d4608723d8ac328ab91091803a08c4585a0dc244`), which it allowed under the MIT License on 2026-11-19.
