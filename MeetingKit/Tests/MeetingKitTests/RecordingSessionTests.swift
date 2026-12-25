@@ -233,6 +233,39 @@ import Glibc
         #expect(try them.read(from: 5 * rate - 1, count: 2) == [2000, 0] && them.read(from: 15 * rate - 1, count: 2) == [0, 2000])
     }
 
+    /// Sound behind a silence that covers the same time would be out of order, and lost if the engine died then.
+    private func isInOrder(_ r: Rig) -> Bool {
+        AudioChannel.allCases.allSatisfy { channel in
+            let fed = r.engine.fed.filter { $0.channel == channel }
+            return zip(fed, fed.dropFirst()).allSatisfy { $0.end <= $1.start + 0.001 }
+        }
+    }
+
+    /// The Mac slept: the clock went on, the sound did not.
+    @Test func afterASleepTheEngineStillGetsTheSoundInOrder() async throws {
+        let r = Rig()
+        try await r.session.start()
+        try await r.play(0..<5)
+        r.clock.advance(3600)
+        try await eventually("a second of the clock") { r.clock.advance(1); return await r.session.state.elapsed > 3000 }
+        try await r.play(5..<7)
+        try await eventually("the sound") { r.engine.fed.last { $0.channel == .them }?.end == 7 }
+        #expect(isInOrder(r))
+        await r.session.stop()
+    }
+
+    @Test func aSideThatArrivesALittleLateIsStillInOrder() async throws {
+        let r = Rig()
+        try await r.session.start()
+        try await r.play(0..<5)
+        try await r.play(5..<7, them: nil)
+        try await eventually("the silence") { (r.engine.fed.last { $0.channel == .them }?.end ?? 0) > 5 }
+        r.source.send(block(.them, 6.5, 1, value: 2000))
+        try await eventually("the sound") { r.engine.fed.last { $0.channel == .them }?.end == 7.5 }
+        #expect(isInOrder(r))
+        await r.session.stop()
+    }
+
     @Test func recordingWithoutLiveTextHasNoHoles() async throws {
         let r = Rig(live: false)
         let m = try await r.session.start()
@@ -536,6 +569,21 @@ import Glibc
         let done = try #require(await r.session.stop())
         #expect(done.problems == [] && done.state == .recorded)
         #expect(try r.store.transcript(m.id).map(\.id) == [1, 2, 3])
+    }
+
+    /// Nobody says a word after the disk has room again.
+    @Test func aLineTheDiskRefusedIsWrittenWithoutWaitingForTheNextOne() async throws {
+        let r = Rig()
+        let m = try await r.session.start(), path = try r.store.files(m.id).transcript.path
+        try await r.play(0..<3)
+        try r.fillDisk { $0 == path }
+        r.engine.say.yield(said(.me, 0, 2, "one"))
+        try await r.play(3..<10)
+        try await eventually("the warning") { await r.session.state.warnings.contains { $0.contains("cannot be written") } }
+        #expect(try r.store.transcript(m.id) == [])
+        try await eventually("the line", within: 20) { r.clock.advance(1); return try r.store.transcript(m.id).map(\.text) == ["one"] }
+        try await eventually("no warning") { r.clock.advance(1); return await !r.session.state.warnings.contains { $0.contains("cannot be written") } }
+        await r.session.stop()
     }
     #endif
 

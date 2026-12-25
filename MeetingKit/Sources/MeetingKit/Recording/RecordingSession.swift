@@ -186,6 +186,7 @@ public actor RecordingSession {
             lastDiskLook = elapsed
             if let low = diskWarning() { warn("disk", low) } else { takeBack("disk") }
         }
+        write([], again: true)
         moveOn()
     }
 
@@ -328,11 +329,16 @@ public actor RecordingSession {
     /// While the other side plays nothing, macOS sends nothing at all. The engine must still hear that a
     /// sentence is over: its last words would stay a guess and hold up every line after them. So it gets
     /// the first four seconds of the silence, which the file gets when the sound goes on.
+    ///
+    /// The engine must never get sound behind a silence that covers the same time. So only the other side's
+    /// sound says that time has passed, not the clock, which also runs while the Mac sleeps; and the last
+    /// second is left out, since one side may arrive a little after the other.
     private func feedSilence() {
         guard state.live == .loading || state.live == .listening else { return }
-        for (channel, last) in given where position - last.until >= 1.5 && !tooFarBehind.contains(channel) {
-            let count = Int((min(position, last.sound + 4) - last.until) * Double(AudioBlock.sampleRate))
-            guard count > 0 else { continue }
+        for (channel, last) in given where !tooFarBehind.contains(channel) {
+            let end = min(soundUntil - 1, last.sound + 4)
+            guard end - last.until >= 0.5 else { continue }
+            let count = Int(((end - last.until) * Double(AudioBlock.sampleRate)).rounded())
             let silence = AudioBlock(channel: channel, start: last.until, samples: [Int16](repeating: 0, count: count))
             given[channel] = (last.sound, silence.end)
             hand(silence)
@@ -365,10 +371,10 @@ public actor RecordingSession {
         show(always: true)
     }
 
-    /// Lines that the disk refuses are tried again with the next ones, and `last` of all at the end.
-    private func write(_ lines: [TranscriptLine], last: Bool = false) {
+    /// Lines that the disk refuses are tried `again` once a second and at the end, and with the next ones.
+    private func write(_ lines: [TranscriptLine], again: Bool = false) {
         unwritten += lines
-        guard !lines.isEmpty || last, !unwritten.isEmpty, let id = meeting?.id else { return }
+        guard !lines.isEmpty || again, !unwritten.isEmpty, let id = meeting?.id else { return }
         defer {
             state.lines.sort { ($0.start, $0.id) < ($1.start, $1.id) }
             state.lines.removeFirst(max(0, state.lines.count - options.linesShown))
@@ -523,18 +529,18 @@ public actor RecordingSession {
     private func finishLive() async {
         guard let engine = transcriber, let livePump, let liveEvents else { return }
         liveIn?.finish()
-        let done = await time.finishes(within: options.engineLimit) {
-            if isReady { await livePump.value }
-            await engine.finish()
-            if let why = await engine.failure { await self.liveFailed(why) }
-            await liveEvents.value
-        }
         if state.live == .loading {
             // The sound is safe, and nobody waits for a model whose call is over.
             endedUnready = true
             unheard.takeMissed("the speech engine was not ready when the call ended").forEach(add)
         }
         let isReady = !endedUnready
+        let done = await time.finishes(within: options.engineLimit) {
+            if isReady { await livePump.value }
+            await engine.finish()
+            if let why = await engine.failure { await self.liveFailed(why) }
+            await liveEvents.value
+        }
         guard !done else { return }
         livePump.cancel()
         liveEvents.cancel()
@@ -543,7 +549,7 @@ public actor RecordingSession {
     }
 
     private func finishFiles() -> Meeting? {
-        write(transcript.finish(now: position), last: true)
+        write(transcript.finish(now: position), again: true)
         if transcript.echoes > 0 {
             report("echo", "\(transcript.echoes) \(transcript.echoes == 1 ? "line" : "lines") from your microphone only repeated the other side (sound from the loudspeakers) and were left out. With headphones this does not happen.")
         }
