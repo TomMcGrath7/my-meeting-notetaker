@@ -45,6 +45,9 @@ import Testing
         typealias W = CallWatcher
         /// `event` is the one the calendar has now, `was` the one it had last.
         typealias Open = (id: W.QuestionID, app: String?, since: Double, event: CalendarEvent?, was: CalendarEvent?)
+        /// The owner does not want this meeting. A call that began after `until` is not meant by that. The time that is
+        /// added when an app lets go is not in `atFirst`, since only the watcher knows for sure when it adds it.
+        typealias No = (event: CalendarEvent, app: String?, until: Date, atFirst: Date)
         var watcher: W
         var faults: [String] = [], log: [String] = []
         /// Writing it all down takes most of the time, so that is done only for a seed that failed.
@@ -63,6 +66,8 @@ import Testing
         var users: [String: Bool] = [:]
         /// When each app took the microphone, and when it let go of it.
         var onSince: [String: Double] = [:], offSince: [String: Double] = [:]
+        /// Like `onSince`, but a short break does not count.
+        var callSince: [String: Double] = [:]
         /// Apps whose call is over by the hint, and since when, while they still hold the microphone.
         var over: [String: Double] = [:]
 
@@ -82,6 +87,10 @@ import Testing
         var goOnAt: Double?
         /// The recorded app was away and is back, just when this event begins: is it the next call?
         var next: (app: String, event: CalendarEvent)?
+        /// Apps that seemed to be in the next call, by their link, when the owner was asked about it.
+        var joined: Set<String> = []
+        /// Since that question only the watcher knows which app carries the recording, until it says so.
+        var hasMoved = false
         /// Events of which the owner said that they are not the next call.
         var wentOn: Set<String> = []
 
@@ -93,18 +102,39 @@ import Testing
         var refused: Set<String> = []
         /// Meetings that were turned down or let pass: a call that may belong to one needs no question. With an app it
         /// was before its time, and holds for the call in that app only.
-        var turnedDown: [(event: CalendarEvent, app: String?)] = []
+        var turnedDown: [No] = []
         /// Apps that had a question or a recording for this use of the microphone.
         var covered: Set<String> = []
         /// Apps in the next call when the owner ended the recording: no answer to anything before counts for them.
         var free: Set<String> = []
+        /// Apps that were on the microphone when the owner last pressed stop, and when that was. That press starts
+        /// nothing, so they are asked about even when they are always recorded.
+        var afterStop: Set<String> = [], stoppedAt = -Double.infinity
 
         // MARK: what it knows
 
-        func kind(_ app: String) -> KnownApp.Kind { known[app]?.kind ?? .unknown }
+        func kind(_ app: String) -> KnownApp.Kind { DetectionRandomTests.known[app]?.kind ?? .unknown }
         func fits(_ app: String, _ event: CalendarEvent) -> Bool { fit(app, event) > 0 }
         func fit(_ app: String, _ event: CalendarEvent) -> Int { DetectionRandomTests.fits[app]?[event.joinLink] ?? 0 }
         func rule(_ app: String) -> W.Rule { watcher.settings.rules[app] ?? (kind(app) == .never ? .never : .ask) }
+
+        /// How long it must hold the microphone before it is asked about.
+        func hold(_ app: String) -> Double {
+            switch kind(app) {
+            case .never: return .infinity
+            case .call: return watcher.settings.holdCallApp
+            case .messenger: return watcher.settings.holdMessenger
+            case .browser, .unknown: return watcher.settings.holdOther
+            }
+        }
+        func hasHeld(_ app: String, slack: Double = 1e-6) -> Bool {
+            guard users[app] != nil, over[app] == nil, let since = onSince[app] else { return false }
+            return passed - since >= hold(app) + slack
+        }
+        /// When it took the microphone, on the clock.
+        func onWall(_ app: String) -> Date { wall.addingTimeInterval((onSince[app] ?? passed) - passed) }
+        /// Whether the no may be about the call in this app.
+        func isMeant(_ app: String, by no: No) -> Bool { (no.app == nil || no.app == app) && fits(app, no.event) && onWall(app) <= no.until }
 
         func isGone(_ app: String) -> Bool { offSince[app].map { passed - $0 >= watcher.settings.letGo - 1e-6 } ?? (users[app] == nil) || over[app] != nil }
         /// When it last held the microphone for its call.
@@ -115,10 +145,10 @@ import Testing
         /// The apps that may be the one named here. A page in a browser goes by the name of its service.
         func carriers(_ context: CallContext) -> Set<String> {
             guard let name = context.app else { return [] }
-            let service = context.event?.joinLink.flatMap { services[$0] }
-            return Set(apps.filter { app in
+            let service = context.event?.joinLink.flatMap { DetectionRandomTests.services[$0] }
+            return Set(DetectionRandomTests.apps.filter { app in
                 let isPage = kind(app) == .browser || kind(app) == .unknown
-                return known[app]?.name == name || (isPage && service?.name == name)
+                return DetectionRandomTests.known[app]?.name == name || (isPage && service?.name == name)
             })
         }
 
@@ -129,6 +159,16 @@ import Testing
         func isStill(_ event: CalendarEvent, _ old: CalendarEvent) -> Bool {
             (old.id == event.id && event.start < old.start.addingTimeInterval(60)) || isSame(old, event)
         }
+        /// The event as the calendar has it now. Moved to a later time it is another one.
+        func current(_ old: CalendarEvent) -> CalendarEvent? {
+            let new = calendar.first { $0.id == old.id } ?? calendar.first { isSame($0, old) }
+            return new.flatMap { $0.start < old.start.addingTimeInterval(60) ? $0 : nil }
+        }
+        /// `next`, while the calendar has it and it is not over.
+        func nextNow() -> (app: String, event: CalendarEvent)? {
+            guard let next, let event = current(next.event), wall < CalendarRules.end(of: event) else { return nil }
+            return (next.app, event)
+        }
         func isTime(_ event: CalendarEvent) -> Bool { wall >= event.start.addingTimeInterval(-watcher.settings.askBefore) }
         func isDue(_ event: CalendarEvent) -> Bool {
             isTime(event) && wall < min(CalendarRules.end(of: event), event.start.addingTimeInterval(watcher.settings.askAfterStart))
@@ -137,7 +177,29 @@ import Testing
             dealtWith.contains { isStill(event, $0.event) && $0.at >= min($0.event.start, event.start).addingTimeInterval(-watcher.settings.askBefore) }
         }
         /// The apps that are, or were a moment ago, in a call that may belong to this event.
-        func near(_ event: CalendarEvent) -> [String] { apps.filter { (users[$0] != nil || !isGone($0)) && fits($0, event) } }
+        func near(_ event: CalendarEvent) -> [String] {
+            DetectionRandomTests.apps.filter { (users[$0] != nil || !isGone($0)) && fits($0, event) }
+        }
+
+        /// Calls that belong to another event by their link, in a recording that no app carries, or carries any more.
+        func nextCalls(slack: Double = 1e-6) -> Set<String> {
+            guard recording != nil else { return [] }
+            let old = context.event, mine = carriers(context).intersection(members)
+            // Its app had let go when the owner said "go on".
+            let isLeft = !hasMoved && mine.count == 1 && mine.allSatisfy { isGone($0) && lastUse($0) <= goOnAt ?? -Double.infinity }
+            guard isLeft || (old != nil && context.app == nil) else { return [] }
+            return Set(users.keys.filter { app in
+                guard hasHeld(app, slack: slack), [.call, .messenger, .browser].contains(kind(app)), rule(app) != .never,
+                      !covered.contains(app), !refused.contains(app), !turnedDown.contains(where: { isMeant(app, by: $0) }) else { return false }
+                // It was there before the recording, or is a page that may only listen.
+                if isLeft, onSince[app] ?? passed < recordedSince || kind(app) == .browser { return false }
+                let others = users.keys.filter { $0 != app && over[$0] == nil }.map { EventMatcher.Call(app: KnownApps.find($0), since: wall) }
+                guard let event = EventMatcher.event(for: .init(app: KnownApps.find(app), since: onWall(app)), others: others, among: calendar),
+                      !wentOn.contains(event.id), wall < CalendarRules.end(of: event) else { return false }
+                if let old, event.id == old.id || isStill(event, old) { return false }
+                return fit(app, event) >= 2 && fit(app, event) > (old.map { fit(app, $0) } ?? 0)
+            })
+        }
 
         // MARK: what it writes down
 
@@ -154,21 +216,21 @@ import Testing
             dealtWith = dealtWith.filter { !isStill(event, $0.event) }
         }
 
-        mutating func turnDown(_ event: CalendarEvent, by app: String? = nil) {
+        /// `isOver`: its call has ended, so the next one with the same link is another one.
+        mutating func turnDown(_ event: CalendarEvent, by app: String? = nil, isOver: Bool = false) {
             let isOnTime = isTime(event)
             guard isOnTime || app != nil else { return }
-            turnedDown.append((event, isOnTime ? nil : app))
+            let until = !isOnTime ? wall.addingTimeInterval(300) : isOver ? wall : max(wall, event.start.addingTimeInterval(900))
+            turnedDown.append((event, isOnTime ? nil : app, until, until))
             free = free.filter { !fits($0, event) }
         }
 
-        /// It is asked about or recorded after all, and a no from before excuses nothing any more. The calls that run
-        /// now have had their question.
-        mutating func reopen(_ event: CalendarEvent?, onlyEarly: Bool = false) {
+        /// It is recorded after all, and a no from before excuses nothing any more, unless it was to one call only. The
+        /// calls that run now have had their question.
+        mutating func reopen(_ event: CalendarEvent?) {
             guard let event else { return }
-            let isOld = turnedDown.map { isStill(event, $0.event) && ($0.app != nil || !onlyEarly) }
-            for (no, isOld) in zip(turnedDown, isOld) where isOld {
-                covered.formUnion(users.keys.filter { (no.app == nil || no.app == $0) && fits($0, no.event) })
-            }
+            let isOld = turnedDown.map { $0.app == nil && isStill(event, $0.event) }
+            for (no, isOld) in zip(turnedDown, isOld) where isOld { covered.formUnion(users.keys.filter { fits($0, no.event) }) }
             turnedDown = zip(turnedDown, isOld).filter { !$0.1 }.map { $0.0 }
         }
 
@@ -189,18 +251,24 @@ import Testing
             passed += max(0, seconds)
             jumps += max(0, seconds - 1)
             if seconds >= 10 { gapEnd = passed }
-            for app in refused where isGone(app) && users[app] == nil { refused.remove(app) }
+            for app in DetectionRandomTests.apps where isGone(app) && users[app] == nil {
+                refused.remove(app)
+                afterStop.remove(app)
+            }
             // It may be back with this very input, after it was gone for good.
             let wasGone = members.contains { isGone($0) }, usesBefore = lastUses()
 
-            let askedApp = question?.app
-            var isYes = false, isStop = false
+            let askedApp = question?.app, openCause = stopQuestion?.cause, wasRecording = recording != nil
+            var isYes = false, isStop = false, isSameCall = false
             switch input {
             case .micUsers(let all):
-                for app in apps {
+                for app in DetectionRandomTests.apps {
                     if let user = all.first(where: { $0.bundleID == app }) {
                         if users[app] == nil {
-                            if isGone(app) { over[app] = nil }
+                            if isGone(app) {
+                                over[app] = nil
+                                callSince[app] = passed
+                            }
                             let away = passed - (offSince[app] ?? -Double.infinity)
                             if away >= watcher.settings.mutedPage { covered.remove(app) }
                             onSince[app] = passed
@@ -211,7 +279,14 @@ import Testing
                         users[app] = user.isPlaying
                         offSince[app] = nil
                         if recording != nil { members.insert(app) }
-                    } else if users.removeValue(forKey: app) != nil { offSince[app] = passed }
+                    } else if users[app] != nil {
+                        // Who is back soon is still in the same call.
+                        for i in turnedDown.indices where isMeant(app, by: turnedDown[i]) {
+                            turnedDown[i].until = max(turnedDown[i].until, wall.addingTimeInterval(300))
+                        }
+                        users[app] = nil
+                        offSince[app] = passed
+                    }
                 }
             case .callEnded(let app): if over[app] == nil, users[app] != nil || !isGone(app) { over[app] = offSince[app] ?? passed }
             case .answer(let id, let answer) where id == question?.id:
@@ -221,8 +296,11 @@ import Testing
                     if let event = open.event {
                         turnDown(event, by: open.app)
                         dealWith(event)
-                        // A no before its time was to one call, and only the watcher knows to which.
-                        if open.app == nil, !isTime(event) { covered.formUnion(near(event)) }
+                    }
+                    // A no before its time, or after the event was moved, was to one call. Only the watcher knows to which
+                    // when the calendar asked, or when the app in the question has gone.
+                    if open.app.map({ isGone($0) }) != false, open.event.map({ isTime($0) }) != true, let event = open.event ?? open.was {
+                        covered.formUnion(near(event))
                     }
                 }
                 question = nil
@@ -231,8 +309,9 @@ import Testing
                 if !stop {
                     goOnAt = passed
                     if stopQuestion?.cause == .nextCall {
+                        isSameCall = true
                         // When the call joined a meeting in a room, only the watcher knows which event it meant.
-                        wentOn.formUnion(next.map { [$0.event.id] } ?? calendar.map(\.id))
+                        wentOn.formUnion(nextNow().map { [$0.event.id] } ?? calendar.map(\.id))
                         next = nil
                     }
                 }
@@ -249,18 +328,20 @@ import Testing
                 askedEvents = [:]
                 // Whoever held the microphone must hold it again for the full time.
                 for app in onSince.keys { onSince[app] = passed }
+                callSince = onSince
             // Whoever presses record has changed his mind.
             case .startByHand: isAsleep = false; refused = []
+            case .stopByHand:
+                afterStop = Set(DetectionRandomTests.apps.filter { users[$0] != nil || !isGone($0) })
+                stoppedAt = passed
             case .calendar(let all):
                 askedEvents = [:]
                 calendar = CalendarRules.meetings(all)
             case .settings: askedEvents = [:]
             default: break
             }
-            // The event of an open question as the calendar has it now. Moved to a later time it is another one.
             if let old = question?.event {
-                let new = calendar.first { $0.id == old.id } ?? calendar.first { isSame($0, old) }
-                question?.event = new.flatMap { $0.start < old.start.addingTimeInterval(60) ? $0 : nil }
+                question?.event = current(old)
                 question?.was = old
             }
 
@@ -283,10 +364,10 @@ import Testing
                     if let app = q.app?.id {
                         judgedCalls += 1
                         check(users[app] != nil && over[app] == nil, "a question about an app without a call")
-                        check(rule(app) == .ask, "a question against the rule")
+                        check(rule(app) == .ask || (rule(app) == .always && afterStop.contains(app)), "a question against the rule")
                         check(!refused.contains(app), "not now was forgotten")
                         if let event {
-                            let isRefused = turnedDown.contains { $0.app == app && isStill(event, $0.event) }
+                            let isRefused = turnedDown.contains { $0.app == app && isStill(event, $0.event) && onWall(app) <= $0.atFirst }
                             check(!isRefused, "a call was asked about again after a not now")
                         }
                         covered.insert(app)
@@ -295,12 +376,15 @@ import Testing
                         check(askedEvents[event.id] != event.start, "an event was asked about twice")
                         askedEvents[event.id] = event.start
                     } else { check(false, "a question about nothing") }
-                    reopen(event, onlyEarly: true)
                     question = (q.id, q.app?.id, passed, event, event)
                     dealWith(event)
                 case .askToStop(let q):
                     stopQuestions += 1
-                    if q.cause == .nextCall { nextQuestions += 1 }
+                    if q.cause == .nextCall {
+                        nextQuestions += 1
+                        joined.formUnion(nextCalls(slack: -1e-6))
+                        hasMoved = true
+                    }
                     check(question == nil && stopQuestion == nil, "two questions")
                     check(q.recording == recording, "a question about another recording")
                     check(numbers.insert(q.id.number).inserted, "a number twice")
@@ -318,7 +402,10 @@ import Testing
                             check(hasStarted || open.event.map { isDue($0) } != true, "a question about a meeting that is due was taken away")
                             dealWith(open.event)
                             // Pushed aside by a recording, and not answered.
-                            if hasStarted { forget(open.event) }
+                            if hasStarted {
+                                forget(open.event)
+                                if let app = open.app { covered.remove(app) }
+                            }
                         }
                     } else if let open = stopQuestion, open.id == id {
                         ranOut = open.countdown.map { passed - open.since >= $0 - 1e-6 } ?? false
@@ -328,17 +415,22 @@ import Testing
                     starts += 1
                     check(question == nil && stopQuestion == nil && recording == nil, "a start with something else open")
                     check(numbers.insert(id.number).inserted, "a number twice")
-                    let always = users.keys.contains { watcher.settings.rules[$0] == .always && over[$0] == nil }
+                    let always = users.keys.contains { app in
+                        watcher.settings.rules[app] == .always && over[app] == nil && (!afterStop.contains(app) || onSince[app] ?? passed > stoppedAt)
+                    }
                     check(isYes || input == .startByHand || always, "a start without a yes")
                     recording = id
                     recordedSince = passed
-                    isByHand = input == .startByHand
+                    // During a recording that press does nothing.
+                    isByHand = input == .startByHand && !wasRecording
                     // It may have pushed aside a question that nobody has answered, and that may come back.
                     if !isYes { askedEvents = [:] }
                     // A yes may come just after the app let go.
-                    members = Set(apps.filter { users[$0] != nil || !isGone($0) || $0 == askedApp })
+                    members = Set(DetectionRandomTests.apps.filter { users[$0] != nil || !isGone($0) || $0 == askedApp })
                     context = new
                     next = nil
+                    joined = []
+                    hasMoved = false
                     wentOn = []
                     goOnAt = nil
                     jumps = 0
@@ -347,8 +439,11 @@ import Testing
                     reopen(new.event)
                 case .update(let id, let new):
                     check(id == recording, "news about another recording")
-                    checkTakeover(from: context, to: new)
+                    if !isSameCall { checkTakeover(from: context, to: new) }
                     context = new
+                    // In another app than that one it is no question any more: two calls at once are one recording.
+                    if let app = next?.app, !carriers(new).contains(app) { next = nil }
+                    hasMoved = false
                     // By its link the app belongs to a call that got a yes since.
                     refused.subtract(carriers(new))
                     covered.formUnion(carriers(new))
@@ -365,8 +460,12 @@ import Testing
                         check(isStop || !isByHand || ranOut, "what was started by hand ended without a question")
                         check(isStop || wasGone || members.contains { isGone($0) }, "stopped although nobody let go for long enough")
                     }
-                    let mine = carriers(context)
+                    let mine = hasMoved ? members : carriers(context), carrying = carriers(context).intersection(members)
                     dealWith(context.event)
+                    // The next call has had no question of its own yet, unless the owner turned that event down before.
+                    var asNext = nextNow().map { [$0.app] } ?? []
+                    if asNext.isEmpty, openCause == .nextCall, context.app == nil, joined.count == 1 { asNext = Array(joined) }
+                    asNext = asNext.filter { app in users[app] != nil && !turnedDown.contains { isMeant(app, by: $0) } }
                     if reason == .sleep { forget(context.event) } else {
                         // In the time that waits are measured in, since the clock may have been set back.
                         let ago = wall.timeIntervalSince(at), end = passed - ago
@@ -376,15 +475,22 @@ import Testing
                         check(reason != .callEnded || end <= max(recordedSince, last) + 1e-6, "ended later than the call")
                         check(end >= (goOnAt ?? -Double.infinity) - 1e-6, "ended before the owner said go on")
                         check(ago <= watcher.settings.letGo + watcher.settings.countdown + 2 + jumps, "ended long before now")
-                        if reason == .owner, let event = context.event, wall >= event.start { turnDown(event) }
+                        if reason == .owner, let event = context.event, wall >= event.start {
+                            let there = mine.intersection(members)
+                            turnDown(event, isOver: !there.isEmpty && there.allSatisfy { users[$0] == nil })
+                        }
                     }
                     if reason == .sleep || (reason == .nextCall && isStop) {
                         // The app that still holds the microphone is asked about anew, if there is no doubt which one it is.
-                        if mine.intersection(members).count == 1 { covered.subtract(mine.filter { users[$0] != nil }) }
-                    } else { covered.formUnion(mine) }
-                    if reason == .owner, let app = next?.app, users[app] != nil {
-                        covered.remove(app)
-                        free.insert(app)
+                        if carrying.count == 1 { covered.subtract(carriers(context).filter { users[$0] != nil }) }
+                    } else { covered.formUnion(carriers(context)) }
+                    if reason == .owner {
+                        covered.subtract(asNext)
+                        free.formUnion(asNext)
+                        // The recorded call itself is not asked about again.
+                        if openCause != .nextCall, !hasMoved, carrying.count == 1 {
+                            refused.formUnion(carrying.filter { users[$0] != nil && over[$0] == nil })
+                        }
                     }
                     recording = nil
                 case .saveRule(_, let rule): check(rule == .never, "a rule the owner did not choose")
@@ -401,6 +507,11 @@ import Testing
                 let isTooLong = question.map { passed - $0.since >= watcher.settings.showQuestion + 1e-6 } == true
                 check(!isTooLong || passed - gapEnd < 10 + 1e-6, "a question stays open")
                 check(stopQuestion.map { passed - $0.since < ($0.countdown ?? .infinity) + 1e-6 } ?? true, "the countdown ran out")
+                if stopQuestion?.cause == .nextCall {
+                    let isOn = members.contains { kind($0) != .never && !isGone($0) }
+                    let isThere = calendar.contains { event in wall < CalendarRules.end(of: event) && context.event.map { isStill(event, $0) } != true }
+                    check(isOn && isThere, "a question about a next call that is not there")
+                }
                 checkNothingIsMissed()
             }
         }
@@ -422,7 +533,7 @@ import Testing
         private mutating func checkTakeover(from old: CallContext, to new: CallContext) {
             let before = carriers(old)
             guard !before.isEmpty, before.isDisjoint(with: carriers(new)),
-                  let app = users.keys.first(where: { known[$0]?.name == new.app && [.call, .messenger].contains(kind($0)) }) else { return }
+                  let app = users.keys.first(where: { DetectionRandomTests.known[$0]?.name == new.app && [.call, .messenger].contains(kind($0)) }) else { return }
             let mine = old.event.map { fit(app, $0) } ?? 0
             let better = calendar.contains {
                 fit(app, $0) >= 2 && fit(app, $0) > mine && wall >= $0.start.addingTimeInterval(-900) && wall < CalendarRules.end(of: $0)
@@ -435,38 +546,41 @@ import Testing
         /// While nothing goes on, a meeting that is due and a call that has run for long enough lead to a question.
         /// During a recording the next call in the same app does.
         mutating func checkNothingIsMissed() {
-            // The page the owner said no to is still on when the meeting begins: that is the same question.
+            // The call the owner said no to is still on when the meeting begins: that is the same question. After the Mac
+            // slept it must first hold the microphone for the full time again.
+            var waiting: [CalendarEvent] = []
             for event in calendar where isDue(event) {
-                let isRefused = turnedDown.contains { no in no.app.map { users[$0] != nil && over[$0] == nil } == true && isStill(event, no.event) }
-                if isRefused { dealWith(event) }
+                let same = turnedDown.compactMap { no -> String? in
+                    guard let app = no.app, users[app] != nil, over[app] == nil, isStill(event, no.event), isMeant(app, by: no) else { return nil }
+                    return app
+                }
+                if same.isEmpty { continue }
+                waiting.append(event)
+                if same.contains(where: { passed - (callSince[$0] ?? passed) >= hold($0) - 1e-6 }) { dealWith(event) }
             }
             guard watcher.state == .idle else {
-                if recording != nil, let app = next?.app, users[app] != nil, over[app] == nil {
+                guard recording != nil else { return }
+                if let next = nextNow(), users[next.app] != nil, over[next.app] == nil {
                     check(stopQuestion?.cause == .nextCall, "the next call began without a question")
                 }
+                if stopQuestion == nil { check(nextCalls().isSubset(of: joined), "a call for the next meeting joined without a question") }
                 return
             }
             let settings = watcher.settings, live = users.keys.filter { over[$0] == nil }
             // What is always recorded comes before any question.
-            let always = live.contains { settings.rules[$0] == .always }
-            for event in calendar where isDue(event) && !always {
+            let always = live.contains { settings.rules[$0] == .always && !afterStop.contains($0) }
+            for event in calendar where isDue(event) && !always && !waiting.contains(event) {
                 // An app that is always or never recorded needs no question from the calendar.
-                let service = event.joinLink.flatMap { services[$0] }
+                let service = event.joinLink.flatMap { DetectionRandomTests.services[$0] }
                 if let app = service.flatMap(KnownApps.app(for:)), (settings.rules[app.id] ?? .ask) != .ask { continue }
                 dueMeetings += 1
                 check(isDealtWith(event), "a meeting was not asked about")
             }
-            for app in live where rule(app) != .never && !covered.contains(app) {
-                let hold: Double
-                switch kind(app) {
-                case .never: continue
-                case .call: hold = settings.holdCallApp
-                case .messenger: hold = settings.holdMessenger
-                case .browser, .unknown: hold = settings.holdOther
-                }
-                guard passed - (onSince[app] ?? passed) >= hold + 1e-6 else { continue }
-                let isRefused = turnedDown.contains { ($0.app == nil || $0.app == app) && fits(app, $0.event) }
+            for app in live where rule(app) != .never && !covered.contains(app) && hasHeld(app) {
+                let isRefused = turnedDown.contains { isMeant(app, by: $0) }
                 check(isRefused && !free.contains(app), "a call was not asked about")
+                // That no was to this call, for as long as it runs.
+                covered.insert(app)
             }
         }
 
@@ -495,7 +609,16 @@ import Testing
             let at = dice.pick([-1, 0, 1, 1, 2, 3]), length = dice.pick([1, 2, 3])
             events.append(CalendarRulesTests.event("E\(i)", at: Double(isFull ? 2 * i : at), for: Double(isFull ? 2 : length), guests: 1, link: dice.pick(links)))
         }
+        // Or a meeting in a room has been running for a while, and is recorded.
+        let isRoom = dice.chance(0.25)
+        if isRoom {
+            for (i, (at, length)) in [(-20, 22), (3, 2), (5, 2)].enumerated() {
+                events[i].start = christmasEve.addingTimeInterval(Double(at) * 60)
+                events[i].end = christmasEve.addingTimeInterval(Double(at + length) * 60)
+            }
+        }
         line.send(.calendar(events))
+        if isRoom { line.send(.startByHand) }
         for _ in 0..<40 {
             // Ticks until something happens, a second apart.
             var gap = dice.pick([0, 0.2, 0.4, 1, 2, 3.5, 4.9, 5.1, 7, 14])
@@ -507,7 +630,17 @@ import Testing
                 if users[app] == nil || dice.chance(0.1) { users[app] = dice.chance(0.6) } else { users[app] = nil }
                 line.send(.micUsers(Set(users.map { MicUser(bundleID: $0.key, isPlaying: $0.value) })), after: gap)
             case 11..<17:
-                if let open = line.question?.id { line.send(.answer(open, dice.pick([.yes, .yes, .yes, .notNow, .notNow, .neverForApp])), after: gap) }
+                if let open = line.question {
+                    let isEarly = open.app != nil && open.event.map { !line.isTime($0) } == true
+                    line.send(.answer(open.id, dice.pick([.yes, .yes, .yes, .notNow, .notNow, .neverForApp])), after: gap)
+                    // Whoever says no early may close the lid and open it again when the meeting runs. Only then does the
+                    // Mac say who has let go of the microphone.
+                    if isEarly, line.watcher.state == .idle, dice.chance(0.3) {
+                        line.send(.willSleep, after: 1)
+                        line.send(.didWake, after: dice.pick([30, 60, 200]))
+                        line.send(.micUsers([]), after: 0.2)
+                    }
+                }
                 if let open = line.stopQuestion?.id { line.send(.answerStop(open, stop: dice.chance(0.4)), after: gap) }
             case 17:
                 let old = CallWatcher.QuestionID(number: Int.random(in: 0...20, using: &dice))
@@ -526,11 +659,13 @@ import Testing
             case 25:
                 line.send(.willSleep, after: gap)
                 line.send(.didWake, after: dice.pick([1, 30, 200]))
+                if dice.chance(0.5) { line.send(.micUsers([]), after: 0.2) }
             case 26:
                 // Nobody said that it goes to sleep. A tick may come before the word that it is awake.
                 let isTick = dice.chance(0.5)
                 line.send(isTick ? .tick : .didWake, after: dice.pick([1, 30, 200]))
                 line.send(.didWake, after: 0.5)
+                if dice.chance(0.5) { line.send(.micUsers([]), after: 0.2) }
             case 27: line.send(.tick, after: dice.pick([-600, -20, -1, 20]))
             case 28:
                 let id = dice.chance(0.5) ? line.recording : nil
@@ -562,12 +697,14 @@ import Testing
                 line.send(.settings(settings), after: gap)
             }
         }
-        // Everybody goes home. No question may be left.
+        // Everybody goes home. No question may be left, except whether a meeting in a room is over: that one waits for an
+        // answer.
         line.send(.micUsers([]))
         line.send(.calendar([]))
         line.send(.silence(me: 0, them: 0))
         for _ in 0..<20 { line.send(.tick, after: 1) }
-        line.check(line.question == nil, "a question is left")
+        let isLeft = line.stopQuestion.map { $0.cause != .microphoneFree || $0.countdown != nil } ?? false
+        line.check(line.question == nil && !isLeft, "a question is left")
         line.send(.stopByHand)
         line.check(line.watcher.state == .idle, "it does not come to rest")
         return line
