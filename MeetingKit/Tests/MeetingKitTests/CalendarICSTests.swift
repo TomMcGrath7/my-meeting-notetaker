@@ -164,7 +164,10 @@ func vevent(_ lines: String..., uid: String = "a@example.com") -> String {
         ("20260610T090000", "FREQ=YEARLY;BYMONTH=6,7;COUNT=2", ["06-10", "07-10"]),
         ("20260329T090000", "FREQ=YEARLY;BYDAY=-1SU;BYMONTH=3,10;COUNT=2", ["03-29", "10-25"]),
         ("20260518T090000", "FREQ=YEARLY;BYDAY=20MO;COUNT=2", ["05-18"]),
-        ("20260101T090000", "FREQ=YEARLY;BYMONTHDAY=1;COUNT=3", ["01-01", "02-01", "03-01"]),
+        // The month comes from the start when the rule names none: once a year, not once a month.
+        ("20260101T090000", "FREQ=YEARLY;BYMONTHDAY=1;COUNT=3", ["01-01"]),
+        ("20260101T090000", "FREQ=YEARLY;BYMONTHDAY=1,15;COUNT=3", ["01-01", "01-15"]),
+        ("20260213T090000", "FREQ=YEARLY;BYDAY=FR;BYMONTHDAY=13;COUNT=3", ["02-13"]),
         // The first date counts, also when the rule does not name it.
         ("20260107T090000", "FREQ=WEEKLY;BYDAY=MO;COUNT=2", ["01-07", "01-12"]),
         ("20260107T090000", "FREQ=WEEKLY;UNTIL=20260114", ["01-07", "01-14"]),
@@ -278,6 +281,26 @@ func vevent(_ lines: String..., uid: String = "a@example.com") -> String {
         #expect(read("METHOD:CANCEL\n" + vevent("DTSTART:20261224T130000Z")).events.first?.isDeclined == true)
     }
 
+    /// The calendar of a team does not know who said no, and a no does not make a new version.
+    @Test func aNoInOneFileCountsInAll() {
+        let team = vevent("DTSTART:20261224T130000Z", "SEQUENCE:1", "LOCATION:https://zoom.us/j/87636383039",
+                          "ATTENDEE:mailto:anna@example.com", "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:owner@example.com")
+        let mine = vevent("DTSTART:20261224T130000Z", "SEQUENCE:1", "ATTENDEE;PARTSTAT=DECLINED:mailto:owner@example.com")
+        let newer = vevent("DTSTART:20261224T140000Z", "SEQUENCE:2", "ATTENDEE:mailto:anna@example.com")
+        func files(_ bodies: String...) -> [CalendarEvent] {
+            var reader = ICSReader(from: day("2026-01-01"), to: day("2027-01-01"), timeZone: .current, owner: ["owner@example.com"])
+            for body in bodies { reader.read(Array("BEGIN:VCALENDAR\n\(body)\nEND:VCALENDAR\n".utf8), name: "test") }
+            return reader.reading.events
+        }
+        for events in [files(team, mine), files(mine, team)] {
+            #expect(events.map(\.isDeclined) == [true])
+            #expect(events.first?.joinLink != nil && events.first?.guests.count == 1)
+        }
+        // A new version replaces the old one, and the no with it.
+        #expect(files(mine, newer).map(\.isDeclined) == [false])
+        #expect(files(newer, mine).map(\.isDeclined) == [false])
+    }
+
     @Test func severalFilesAreOneCalendar() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ics-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -307,6 +330,11 @@ func vevent(_ lines: String..., uid: String = "a@example.com") -> String {
             return reader.reading.events.count
         }
         #expect(count(-60, 0) == 0 && count(-60, 1) == 1 && count(30, 40) == 1 && count(60, 90) == 0)
+    }
+
+    @Test func anEventWithTooManyOpenPartsHidesNoOther() {
+        let broken = "BEGIN:VEVENT\n" + String(repeating: "BEGIN:X\n", count: 5)
+        #expect(read(broken + vevent("DTSTART:20261224T130000Z", uid: "good")).events.map(\.id) == ["good"])
     }
 
     /// Rules without an end, absurd numbers and a hundred thousand open brackets: an answer in bounded time, and

@@ -81,7 +81,9 @@ extension CallWatcher {
             /// recording began without a call and may be about something else.
             case microphoneFree
             /// The app was gone from the microphone for a moment, just when another event in the calendar begins:
-            /// the next call, or the same one after the page was loaded anew. Without a countdown.
+            /// the next call, or the same one after the page was loaded anew. Or a call of the next event joined the
+            /// recording of a meeting in a room, or of one that went on without its app. Without a countdown, and
+            /// withdrawn when that event is over or cancelled.
             case nextCall
             /// Nothing was heard on either side for a long time.
             case silence
@@ -150,7 +152,8 @@ extension CallWatcher {
         /// for a question that was answered.
         case withdraw(QuestionID)
         case start(RecordingID, CallContext)
-        /// More is known about the running recording than at its start: the app, or the event.
+        /// More is known about the running recording than at its start: the app, or the event. An app that may be in
+        /// the next call is not named while the question about that is open.
         case update(RecordingID, CallContext)
         /// `at` is when the call ended if that is known, less than a minute before now with the usual settings.
         /// Otherwise it is now, or the moment the Mac went to sleep.
