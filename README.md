@@ -13,6 +13,9 @@ each stage loads one model, runs, and releases it before the next starts, so
 peak memory ≈ the single largest model, and every stage gets the whole
 recording for context instead of trading accuracy for latency.
 
+For notes during a call there is a second, separate part, [MeetingKit](MeetingKit/README.md), with a menu bar app that
+was never tried on a Mac yet: [the first try, step by step](MeetingKit/TRY_ON_THE_MAC.md).
+
 ## Pipeline
 
 ```

@@ -83,12 +83,17 @@ open /Applications/Meetings.app
 ```
 
 - If macOS asks whether codesign may use a key: your password, then "Always Allow".
-- **Good:** `installed /Applications/Meetings.app`, a line with `certificate leaf`, and a small wave in the menu bar
-  at the top right. Click it: "Waiting for a call". The app has no icon in the Dock.
+- **Good:** `installed /Applications/Meetings.app`, a line with `certificate leaf`, a window "Meetings Settings", and a
+  small wave in the menu bar at the top right. Click it: "Waiting for a call". The app has no icon in the Dock.
+- **In the settings window, from the top:** "Allow..." for the microphone, "Test the Sound" for the sound of this Mac,
+  "Allow..." for the calendar, and your name. macOS asks each time; its question can be behind another window. The
+  first sound test may say "not allowed" while macOS is still asking: answer, and test again. All three should
+  end as "allowed". The calendar may stay off: then calls have no title.
 - **`cdhash` in place of `certificate leaf`:** it was built without the certificate, see step 4.
 - **Lines with `error:`:** as in step 2.
-- **No wave in the menu bar:** on a Mac with a notch it can be hidden behind the notch when there are many icons; quit
-  a few other menu bar apps. If it is not that, this shows why the app ended (Ctrl-C ends the app):
+- **No wave in the menu bar:** on a Mac with a notch it can be hidden behind the notch when there are many icons. Run
+  the `open` line once more: if the settings window comes, the app runs, and quitting a few other menu bar apps
+  makes room. If nothing comes, this shows why the app ended (Ctrl-C ends the app):
   `/Applications/Meetings.app/Contents/MacOS/Meetings`. Use that only to read the error, never to record: started
   like this the app has the permissions of Terminal.
 
@@ -97,8 +102,7 @@ open /Applications/Meetings.app
 This shows whether both sides are heard. Play a video with speech in the browser, without headphones first.
 
 1. Click the wave, then "Start Recording".
-2. macOS asks for the microphone, and for the sound of this Mac. Allow both. This question can stand behind
-   another window.
+2. If macOS asks for something now, allow it.
 3. Talk for a minute while the video plays, then be quiet and let the video talk. In the window at the side both
    bars must move: "You" when you talk, "Others" with the video.
 4. Type a word in the field for your own notes.
@@ -178,8 +182,8 @@ ollama pull qwen3:8b
   another model already, leave out the line with `pull` and use its name.
 - **Good:** a summary whose points end in numbers like `[12]`: the lines of the transcript they come from.
 - **"Nothing was said that could be summarised":** the last meeting has no transcript. Do step 7 first, and record again.
-- **To have it made after every call:** put `"summaryModel": "qwen3:8b"` in `~/Meetings/settings.json`. All
-  settings are in the [README](README.md#settings).
+- **To have it made after every call:** click the wave, "Settings...", and choose the model under "Model for summaries".
+  All other settings are in the [README](README.md#settings).
 
 ## 9. Ask an agent about your meetings
 
@@ -214,5 +218,5 @@ as they are now, joined together, have never been compiled anywhere.
 | Summaries, search, `meetings`, the server for agents | in parts, with made-up answers; no real model yet | never |
 | `Director`, settings, `watch`, `record`, `import` | never compiled | never |
 | Microphone, sound of the Mac, calendar, permissions | cannot be compiled there | never |
-| The app: menu, question, live window | cannot be compiled there | never |
+| The app: menu, question, live window, settings | cannot be compiled there | never |
 | `build_meetings_app.sh` | read by a checker for shell scripts, never run to the end | never |
