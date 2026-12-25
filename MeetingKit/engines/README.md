@@ -31,7 +31,8 @@ up, the transcript gets marked holes and the recording is not touched. `--thread
 cores it uses (2).
 
 `Tests/MeetingKitTests/EngineSherpaTests.swift` measures word errors, delay and memory with your own
-recordings; how to start it is written at its top.
+recordings; how to start it is written at its top. `tests/test_sherpa_engine.py` in the repo's root checks without a
+model when the engine listens and when it saves the work.
 
 ## The protocol, version 1
 
@@ -66,10 +67,12 @@ What the app does and an engine should count on:
 - **Not reading is how an engine says "slower".** The app never waits: it keeps up to 60 seconds of each side
   while the model loads and up to 90 seconds after that, then drops what it kept and marks it as `missed`. So
   work in one loop that reads, listens and writes, and do not collect sound inside the engine.
-- **A side may stop sending.** macOS gives no sound at all while nothing plays. The app then puts four seconds of
-  silence behind it, so that the engine can end the line. After that the next sound is a jump in `start`.
+- **A side may stop sending.** macOS gives no sound at all while nothing plays. As long as the other side goes on,
+  the app then puts up to four seconds of silence behind it, so that the engine can end the line. After that the next
+  sound is a jump in `start`.
 - An engine that takes no sound for 20 seconds, or crashes, is started again, at most 3 times per call.
-- After `finish` it has 15 seconds; then it and everything it started is ended.
+- After `finish` it has 15 seconds; then it and everything it started is ended. An engine that is not `ready` when
+  the call ends gets no `finish`: it is ended at once, and what was said is marked as `missed`.
 - **When standard input ends without `finish`, exit at once**: the app is gone.
 - Text is shown and stored, never run.
 
