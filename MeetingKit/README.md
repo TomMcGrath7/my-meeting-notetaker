@@ -82,7 +82,7 @@ meetings doctor                             # what is there and what is missing
 ```
 
 - A meeting is named by its id, by a part of it that fits only one, or by `last`.
-- `--json` works on every command that reads, and on `record` for its lines. Exit codes: 0 good, 1 not found or failed, 2 typed wrongly.
+- `--json` works on every command that reads, on `import`, and on `record` for its lines. Exit codes: 0 good, 1 not found or failed, 2 typed wrongly.
 - **Summaries** go to Ollama directly, never through a proxy. The address comes from `--server` or `OLLAMA_HOST`,
   else it is `127.0.0.1:11434`. If it names another computer, the transcript goes there without encryption; the
   command says so first, and so does `doctor`. There is no default model, and a model that Ollama only passes on
