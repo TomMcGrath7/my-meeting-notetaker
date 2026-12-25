@@ -177,6 +177,15 @@ def load_config(path: Path) -> dict:
                  f"`context:` at the top level, as in config.example.yaml.")
     return cfg or {}
 
+def find_config(named: str | None) -> dict:
+    """The config that was named, else config.yaml in this folder. Who starts
+    with the notetaker has neither, and gets a transcript all the same."""
+    if named is None and not Path("config.yaml").exists():
+        print("• no config.yaml, so the speakers keep their numbers. To have them named, "
+              "copy config.example.yaml to config.yaml and fill in who was there.")
+        return {}
+    return load_config(Path(named or "config.yaml"))
+
 def read_roster(cfg: dict) -> list[str]:
     """The `participants` of the config as names. YAML reads `No` as false and
     `Viswa: client` as a mapping; a name lost that way would match nobody."""
@@ -2823,7 +2832,7 @@ def cmd_run(args):
         _run(args, until_done)
 
 def _run(args, until_done: contextlib.ExitStack):
-    cfg = load_config(Path(args.config))
+    cfg = find_config(args.config)
     roster = read_roster(cfg)
     context = str(cfg.get("context") or "").strip()
     if args.keep_speakers and not args.from_json:
@@ -3075,8 +3084,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     r = sub.add_parser("run", parents=[common], help="full pipeline")
     r.add_argument("file", nargs="?", help="audio file (m4a/wav/mp3/caf)")
-    r.add_argument("--config", default="config.yaml",
-                   help="participants + context (YAML or JSON)")
+    r.add_argument("--config", default=None,
+                   help="participants + context (YAML or JSON). Not given: "
+                        "config.yaml in this folder, if there is one")
     r.add_argument("--out-dir", default="./out")
     r.add_argument("--denoise", action="store_true",
                    help="run speech denoise first (good for noisy calls)")

@@ -2679,6 +2679,19 @@ class TestParticipants(unittest.TestCase):
             self.assertIn("config.yaml", said)
         self.assertIn("config.json", self._run("{", name="config.json"))
 
+    def test_no_config_is_fine_unless_one_was_named(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.addCleanup(os.chdir, os.getcwd())
+            os.chdir(d)
+            said = io.StringIO()
+            with contextlib.redirect_stdout(said):
+                self.assertEqual(N.find_config(None), {})
+            self.assertIn("config.example.yaml", said.getvalue())
+            with self.assertRaises(SystemExit):
+                N.find_config("config.yaml")
+            Path("config.yaml").write_text("context: Budget\n")
+            self.assertEqual(N.find_config(None), {"context": "Budget"})
+
     def test_what_is_fine(self):
         for given, names in ((None, []), ([], []), (["Tom", " Ana ", "", None, 7], ["Tom", "Ana", "7"]),
                              (["José"], ["José"])):
@@ -2761,11 +2774,16 @@ class TestDefaults(unittest.TestCase):
 class TestProcessSh(unittest.TestCase):
     """scripts/process.sh for real, with a `uv` that writes down what it gets."""
 
-    STUB = ('uv() { printf "%s\\n" "$@" > "$SEEN"; '
+    STUB = ('caffeinate() { printf "%s\\n" "$@" > "$SEEN.awake"; }; '
+            'uv() { echo "$@" >> "$SEEN.uv"; '
+            '[ "$1" != sync ] || return "${NO_ACCESS:-0}"; '
+            # caffeinate is started beside this, so give it a moment
+            'for i in 1 2 3 4 5 6 7 8 9; do [ -s "$SEEN.awake" ] && break; sleep 0.1; done; '
+            'echo $$ > "$SEEN.pid"; printf "%s\\n" "$@" > "$SEEN"; '
             '[ -z "$WRITES" ] || { mkdir -p "$OUT_ROOT/made"; '
             'for o in "$@"; do case "$o" in */out-*) mkdir -p "$o"; '
             'echo "{}" > "$o/pipeline.json";; esac; done; }; return "${FAILS:-0}"; }; '
-            'export -f uv; exec bash "$0" "$@"')
+            'export -f uv caffeinate; exec bash "$0" "$@"')
 
     def _run(self, *flags, **env):
         """(the notetaker's arguments, the output lines, the exit code)"""
@@ -2779,6 +2797,10 @@ class TestProcessSh(unittest.TestCase):
                 env={**clean, "OUT_ROOT": d, "SEEN": str(tmp / "seen"), "WRITES": "",
                      **env}, capture_output=True, text=True)
             args = (tmp / "seen").read_text().splitlines()
+            self.uv = (tmp / "seen.uv").read_text().splitlines()
+            self.awake = (tmp / "seen.awake").read_text().split()
+            self.pid = (tmp / "seen.pid").read_text().strip()
+            self.err = done.stderr
             return args[args.index("run", 1):], done.stdout.splitlines(), done.returncode
 
     def test_a_model_is_sent_only_when_somebody_picked_one(self):
@@ -2808,6 +2830,30 @@ class TestProcessSh(unittest.TestCase):
         _, out, code = self._run(FAILS="1")
         self.assertEqual(code, 1)
         self.assertFalse([line for line in out if line.startswith("OUT_DIR=")])
+
+    def test_llm_seam_is_fetched_only_for_a_backend_that_uses_it(self):
+        for wanted, flags, env in (
+                (True, (), {}),
+                (True, (), {"LLM_BACKEND": "openai"}),      # means Ollama here
+                (True, ("--llm-backend", "claude-cli"), {"LLM_BACKEND": "anthropic"}),
+                (False, (), {"LLM_BACKEND": "anthropic"}),
+                (False, ("--denoise", "--llm-backend", "anthropic"), {}),
+                (False, ("--llm-backend=openai",), {})):
+            with self.subTest(flags=flags, env=env):
+                self._run(*flags, **env)
+                self.assertEqual([c for c in self.uv if "llm-seam" in c],
+                                 self.uv[:1] if wanted else [])
+                self.assertEqual(len(self.uv), 2 if wanted else 1)
+
+    def test_no_access_to_llm_seam_does_not_stop_the_run(self):
+        args, out, code = self._run(NO_ACCESS="1")
+        self.assertEqual((code, args[0]), (0, "run"))
+        self.assertTrue(out[-1].startswith("OUT_DIR="), out)
+        self.assertIn("llm-seam could not be installed", self.err)
+
+    def test_the_mac_is_kept_awake_until_the_script_ends(self):
+        self._run()
+        self.assertEqual(self.awake, ["-i", "-w", self.pid])
 
 
 # --------------------------------------------------------------------------- #

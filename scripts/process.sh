@@ -48,8 +48,7 @@ REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 # uv owns the environment (pyproject.toml + uv.lock): `uv run` builds or repairs
 # .venv on demand, so a deleted venv no longer stops a recording. Until
 # 2026-11-25 this was a hand-made pip venv, and when .venv vanished every run
-# died on "venv python not found". The llm-seam extra is included because the
-# default backend (claude-cli) needs it.
+# died on "venv python not found".
 UV="$(command -v uv || true)"
 NOTETAKER="$REPO/notetaker.py"
 
@@ -103,6 +102,7 @@ fi
 [[ -n "$MODEL" ]] && ARGS+=(--model-llm "$MODEL")
 
 # Use config.yaml automatically if the user has filled one in (it's gitignored).
+# Without one the speakers keep their numbers, and the run says so.
 if [[ -f "$REPO/config.yaml" ]]; then
   ARGS+=(--config "$REPO/config.yaml")
 fi
@@ -123,9 +123,32 @@ fi
 echo "  out-dir : $OUT_DIR"
 echo
 
+# A Mac left alone falls asleep in the middle of an hour of work. This holds that
+# off until this script ends; closing the lid still sends it to sleep. It must
+# not hold on to our output, or the app would wait for more of it.
+if command -v caffeinate >/dev/null; then
+  caffeinate -i -w $$ >/dev/null 2>&1 </dev/null &
+fi
+
+# llm-seam is a private repo, so it is fetched only for the two backends that use
+# it, and not being allowed to is no reason to stop: ollama has another way, and
+# for claude-cli notetaker.py says what to do, before it starts on the audio.
+# The last --llm-backend counts, as in notetaker.py.
+BACKEND="$NOTETAKER_BACKEND"
+PREVIOUS=""
+for ARG in "$@"; do
+  if [[ "$PREVIOUS" == "--llm-backend" ]]; then BACKEND="$ARG"; fi
+  if [[ "$ARG" == --llm-backend=* ]]; then BACKEND="${ARG#*=}"; fi
+  PREVIOUS="$ARG"
+done
+if [[ "$BACKEND" == "claude-cli" || "$BACKEND" == "ollama" ]]; then
+  GIT_TERMINAL_PROMPT=0 "$UV" sync --inexact --project "$REPO" --extra llm-seam --quiet </dev/null ||
+    echo "note: llm-seam could not be installed (the reason is above). Going on without it." >&2
+fi
+
 # -u keeps python unbuffered so the app's live log view streams in real time.
 STATUS=0
-"$UV" run --project "$REPO" --extra llm-seam --quiet python -u "$NOTETAKER" "${ARGS[@]}" || STATUS=$?
+"$UV" run --project "$REPO" --quiet python -u "$NOTETAKER" "${ARGS[@]}" || STATUS=$?
 
 # A run that failed half way still has a folder worth opening, once the
 # transcript's pipeline.json is in it.

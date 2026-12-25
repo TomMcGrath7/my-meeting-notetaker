@@ -87,9 +87,9 @@ uv sync --extra llm-seam
 That pins llm-seam to a release tag (`v0.21.0`; the context-size option the
 notetaker needs arrived in `v0.8.0`). With llm-seam checked out beside this repo,
 `uv pip install -e ../llm-seam` follows that checkout instead (until the next
-`uv sync`). `scripts/process.sh`, which DropMemo and the Shortcut call, runs
-through `uv run --extra llm-seam`, so it rebuilds `.venv` itself if it is ever
-deleted. When bumping the tag, change it in `pyproject.toml` and
+`uv sync`). `scripts/process.sh`, which DropMemo and the Shortcut call, installs
+the extra itself for the two backends that use it, and rebuilds `.venv` if it is
+ever deleted. Without access it says so and goes on. When bumping the tag, change it in `pyproject.toml` and
 `requirements-llm-seam.txt` together, then `uv lock`.
 
 ## Recording the meeting
@@ -130,7 +130,8 @@ error-prone. Don't. Drag the memo out instead and let macOS name it for you.
 #    confirm the formats match (and tweak parse_diarize/parse_align if not):
 python3 notetaker.py check meeting.m4a
 
-# 1. copy the config template and fill in who was there
+# 1. copy the config template and fill in who was there (without a config.yaml
+#    the speakers keep their numbers, and everything else works)
 cp config.example.yaml config.yaml && $EDITOR config.yaml
 
 # 2. full run
@@ -523,9 +524,13 @@ So you never deal with paths, three layers all call the **same**
 flags:
 
 ```bash
-scripts/process.sh "~/Desktop/Weekly sync.m4a"            # uses your defaults
+scripts/process.sh ~/"Desktop/Weekly sync.m4a"            # uses your defaults
 scripts/process.sh call.m4a --denoise --cluster-threshold 0.55
 ```
+
+The last line it prints is `OUT_DIR=<folder>`, also when a later step failed and
+only the transcript is there. The Mac stays awake until it is done, unless you
+close the lid.
 
 Override via env: `LLM_BACKEND` (default `claude-cli`), `CLAUDE_MODEL`,
 `OLLAMA_MODEL` (see [Default models](#default-models)), `OLLAMA_URL`, `OUT_ROOT`.
