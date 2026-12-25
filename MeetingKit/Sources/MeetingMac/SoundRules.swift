@@ -118,6 +118,8 @@ struct RawArrayGain {
     /// Where speech belongs, and the peak that no sample passes (-3 dB).
     static let target: Float = -28
     static let ceiling: Float = 0.708
+    /// Less than one step of 24 bit. No microphone hears that, and squared it can become a plain zero.
+    static let nothing: Float = 1e-7
 
     /// In dB.
     private(set) var gain = RawArrayGain.start
@@ -144,7 +146,7 @@ struct RawArrayGain {
             if abs(loud) * limiter > Self.ceiling { limiter = Self.ceiling / abs(loud) }
             sum += sample * sample
             count += 1
-            if sample == 0 { zeros += 1 }
+            if abs(sample) < Self.nothing { zeros += 1 }
             if count == piece {
                 measure()
                 factor = Self.factor(gain)

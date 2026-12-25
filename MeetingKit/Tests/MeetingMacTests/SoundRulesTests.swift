@@ -228,6 +228,14 @@ private func decibels(_ samples: [Float]) -> Double {
         #expect(gain.gain == RawArrayGain.start)
     }
 
+    /// The remains of a filter, for example. They say nothing about how quiet the room is.
+    @Test(arguments: [Float(1e-25), 1e-22, 1e-9]) func nextToNothingDoesNotPumpUpTheRoom(sample: Float) {
+        var gain = RawArrayGain()
+        let sound = [Float](repeating: sample, count: 320) + wave(300, rate: 16_000, seconds: 1, loudness: 0.000_02)
+        for _ in 0..<10 { _ = gain.lift(sound, rate: 16_000) }
+        #expect(gain.gain == RawArrayGain.start)
+    }
+
     @Test func nothingIsLouderThanTheLimitAndABangIsForgotten() {
         var gain = RawArrayGain()
         let bang = gain.lift(wave(300, rate: 16_000, seconds: 0.1), rate: 16_000)
