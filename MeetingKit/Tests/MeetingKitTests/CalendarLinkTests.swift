@@ -25,8 +25,10 @@ import Testing
         ("https://example.webex.com/example/j.php?MTID=m1234abcd", .webex, "m1234abcd"),
         ("https://example.webex.com/wbxmjs/joinservice/sites/example/meeting/download/1234abcd", .webex, "1234abcd"),
         ("https://whereby.com/anna-example", .whereby, "whereby.com/anna-example"),
+        ("https://www.whereby.com/anna-example", .whereby, "whereby.com/anna-example"),
         ("https://example.whereby.com/team", .whereby, "example.whereby.com/team"),
         ("https://meet.jit.si/ExampleStandup", .jitsi, "meet.jit.si/examplestandup"),
+        ("https://meet.jit.si/Büro", .jitsi, "meet.jit.si/büro"),
         ("https://8x8.vc/example/standup", .jitsi, "8x8.vc/example/standup"),
         ("https://jitsi.example.org/standup", .jitsi, "jitsi.example.org/standup"),
         ("https://global.gotomeeting.com/join/123456789", .goTo, "123456789"),
@@ -49,6 +51,16 @@ import Testing
         let html = address.replacingOccurrences(of: "&", with: "&amp;")
         #expect(JoinLink.find(notes: "<p><a href=\"\(html)\">Join</a></p>")?.url == link.url)
         #expect(JoinLink.find(location: "Link:" + address.replacingOccurrences(of: "https://", with: ""))?.room == room)
+    }
+
+    @Test func aLetterBeyondASCIIBelongsToTheRoom() {
+        #expect(JoinLink.find(notes: "Raum: https://meet.jit.si/Büro")?.url.absoluteString == "https://meet.jit.si/B%C3%BCro")
+        #expect(JoinLink.find(notes: "https://zoom.us/my/müller")?.room == "müller")
+        #expect(JoinLink.find(notes: "https://meet.jit.si/Büro")?.room != JoinLink.find(notes: "https://meet.jit.si/Bäckerei")?.room)
+        // The quotation marks, dashes and blanks of other languages end it, and so does a text without blanks.
+        for text in ["„https://zoom.us/j/87636383039“", "https://zoom.us/j/87636383039–14:00", "https://zoom.us/j/87636383039\u{A0}PIN", "参加：https://zoom.us/j/87636383039に"] {
+            #expect(JoinLink.find(notes: text)?.room == "87636383039", "\(text)")
+        }
     }
 
     @Test(arguments: [
@@ -161,6 +173,10 @@ import Testing
         let mine = Self.event("Weekly sync", link: zoom, declined: true, calendar: "Work"), copy = Self.event("Weekly sync", link: zoom, calendar: "Team")
         #expect(CalendarRules.meetings([mine, copy]).isEmpty)
         #expect(CalendarRules.meetings([copy, mine]).isEmpty)
+        // Also when the copies lie a second apart, on both sides of a full minute.
+        let early = Self.event("Weekly sync", at: -1.0 / 60, link: zoom, declined: true, calendar: "Work")
+        #expect(CalendarRules.meetings([early, copy]).isEmpty)
+        #expect(CalendarRules.meetings([copy, early]).isEmpty)
         // Another meeting at the same time is not touched by it.
         #expect(CalendarRules.meetings([mine, Self.event("Talk", guests: 1)]).map(\.title) == ["Talk"])
     }

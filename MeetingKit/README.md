@@ -287,22 +287,38 @@ for action in watcher.handle(.micUsers(users), at: now) { ... }   // also .tick 
   20 s without, since that may be a voice message. One call gets one question, whoever saw it first. There
   are three exceptions: a call in an app that the event does not name is asked about also after a "not now" to
   the event; a question of the calendar that nobody answered comes once more when the call begins; and a
-  recording that ended, or a question that nobody answered, more than a minute before a meeting does not
-  count for that meeting.
-- **"Not now"** is for this call, also when it is joined again within 5 minutes. For a meeting it covers every
-  call that seems to belong to it and begins no later than 15 minutes after its start.
+  recording that ended, or a question that got a no or no answer, more than a minute before a meeting does not
+  count for that meeting. When the app lets go of the microphone its question goes too, unless it is time to ask
+  about the meeting anyway.
+- **"Not now"** is for this call. For a meeting it covers every call that seems to belong to it and begins no
+  later than 15 minutes after its start, or within 5 minutes after the last one was left. Said more than a minute
+  before the meeting it covers only the call in that app, for 5 minutes: the calendar still asks, unless that call
+  runs on. A call that is in no calendar counts as a new one once a call app has let go for 5 s, or a browser for
+  2 minutes.
 - **It records** only after a yes, a press on "record", or for an app whose rule is `always`. A yes to the
   question of the calendar starts at once, also when nobody has joined yet.
 - **It stops** when a call app has let go of the microphone for 5 s. A browser may only be muted, so there it
   asks, and stops after 30 s without an answer. It asks in the same way about a call app when the recording was
-  started by hand, or when it was started from the calendar before the call and either the meeting is less than
-  5 minutes old or its link is not one of this app. When it is not clear that the app carries the call, as with
-  a web page used during a meeting in a room, it asks and goes on until there is an answer. Silence for 10
-  minutes and the end in the calendar are only reasons to ask. Sleep ends a recording.
+  started by hand, when the owner said "go on" after its app had let go, or when it was started from the calendar
+  before the call and either the meeting is less than 5 minutes old or its link is not one of this app. When it is
+  not clear that the app carries the call, as with a web page used during a meeting in a room, it asks and goes on
+  until there is an answer. Silence for 10 minutes and the end in the calendar are only reasons to ask. Sleep ends
+  a recording. A press on "stop" is a no to the recorded call only: another app on the microphone is asked about
+  next. That press never starts a recording, so an app whose rule is `always` gets a question too if it is on the
+  microphone at that moment.
 - **Two calls in a row** become two meetings when the app is off the microphone for 5 s between them. Another
-  call app that takes over within that time continues the same recording, unless the calendar has a next event for
-  it. If a browser is gone for 5 s and comes back when the next event begins, it asks whether this is the next
-  call, and records on until there is an answer. A browser that never lets go stays one recording.
+  call app that takes over within that time continues the same recording, unless its link belongs to a later
+  event, which may be joined up to 15 minutes early, or the calendar has a next event for it. If a browser is gone
+  for 5 s and comes back when the next event begins, it asks whether this is the next call, and records on until
+  there is an answer. A browser that never lets go stays one recording, and so do two calls that run at the same
+  time.
+- **A recording without an app** is one of a meeting in a room, or one that the owner told to go on after its app
+  had let go. Any call app or browser joins it once it has held the microphone for its usual time, also when the
+  event has the link of another app. If that call belongs to the next event, it asks whether this is the next call.
+  The app is not named as part of the recording until the owner says "go on" or the question goes, which it does
+  when that one event is over or cancelled.
+- **The ticks are its clock.** Only a tick can set the time back. Anything else that comes with an earlier time is
+  taken as late news and counts from the last tick.
 - `CallWatcher.Settings` holds all these times, and `rules`: `ask`, `always` or `never` for each app, by the
   ids in `KnownApps.swift`. That file also lists what is never a call, such as dictation and recorders.
 
