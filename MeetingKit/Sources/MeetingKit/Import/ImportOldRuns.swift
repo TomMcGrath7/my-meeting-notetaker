@@ -51,7 +51,8 @@ public struct ImportOldRuns: Sendable {
         if found.isEmpty { throw FileProblem(sentence: "There is no output of notetaker.py (pipeline.json) in \(folder.path).") }
         let yard = store.hidden(Self.yard), lock = try dryRun ? nil : Self.open(yard.root)
         defer {
-            if !dryRun { try? FileManager.default.removeItem(at: yard.root) }
+            // The empty folder stays: the lock is on it, and whoever waits for that must find the same one.
+            if !dryRun { try? Self.empty(yard.root) }
             withExtendedLifetime(lock) {}
         }
         var known: [String: String] = [:]
@@ -78,14 +79,18 @@ public struct ImportOldRuns: Sendable {
 
     /// Empties it too: what is in there was left by an import that was killed.
     private static func open(_ yard: URL) throws -> MeetingLock {
-        let fm = FileManager.default
         try SafeFile.makeFolder(yard)
         switch try MeetingLock.take(yard) {
         case .held(let lock), .unsupported(let lock):
-            for name in try fm.contentsOfDirectory(atPath: yard.path) { try fm.removeItem(at: yard.appendingPathComponent(name)) }
+            try empty(yard)
             return lock
         case .busy: throw FileProblem(sentence: "Another import is running. Start this one again when that one is done.")
         }
+    }
+
+    private static func empty(_ yard: URL) throws {
+        let fm = FileManager.default
+        for name in try fm.contentsOfDirectory(atPath: yard.path) { try fm.removeItem(at: yard.appendingPathComponent(name)) }
     }
 
     // MARK: finding

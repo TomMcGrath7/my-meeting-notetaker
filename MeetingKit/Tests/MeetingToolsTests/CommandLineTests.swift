@@ -247,6 +247,14 @@ import MeetingKit
         #expect(Set(checks.map { $0["text"]! }).count == checks.count, "\(checks)")
     }
 
+    /// As behind `| less` when nobody turns the page: the pipe is full, and nobody closes it.
+    @Test func aReaderWhoStopsReadingIsGivenUp() {
+        let pipe = Pipe(), end = pipe.fileHandleForWriting.fileDescriptor
+        #expect(Console.put("one line\n", end, patience: 200))
+        #expect(!Console.put(String(repeating: "x", count: 1 << 20), end, patience: 200))
+        #expect(pipe.fileHandleForReading.availableData.starts(with: Data("one line\n".utf8)))
+    }
+
     @Test func theDoctorLooksForOllamaWhereTheSettingsSay() async throws {
         let ollama = FakeOllama.server { _, _ in [] }, address = ollama.address, b = Bench()
         try SettingsFile(in: b.store.root).change { $0.summaryServer = address }

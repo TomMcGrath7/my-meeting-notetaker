@@ -132,7 +132,7 @@ public struct MeetingStore: Sendable {
             let id = MeetingID(n == 1 ? base : "\(base) \(n)")
             let files = try files(id)
             // Refused when the name is taken, so two programs can never share a folder.
-            guard try SafeFile.makeNewFolder(files.folder) else { continue }
+            guard try SafeFile.alone(in: year, { try SafeFile.makeNewFolder(files.folder) }) else { continue }
             let shown = title.trimmingCharacters(in: .whitespacesAndNewlines)
             let meeting = Meeting(id: id, title: shown.isEmpty ? "Meeting" : shown, start: start,
                                   app: context?.app, calendarEventID: context?.event?.id,
@@ -268,14 +268,18 @@ public struct MeetingStore: Sendable {
         try SafeFile.makeFolder(year)
         for n in 1...999 {
             let new = MeetingID(n == 1 ? id.rawValue : "\(id.rawValue) \(n)"), to = try files(new).folder
-            // The name first. A folder may be moved onto an empty one, and this empty one is ours.
-            guard try SafeFile.makeNewFolder(to) else { continue }
-            let (done, code) = SafeFile.call(from, to) { rename($0, $1) }
-            guard done == 0 else {
-                _ = SafeFile.call(to) { rmdir($0) }
-                throw FileProblem("cannot move the meeting to", to, errno: code)
+            // `create` takes its names under the same lock, so nobody gets this one in between.
+            let isMoved = try SafeFile.alone(in: year) { () -> Bool in
+                if FileManager.default.fileExists(atPath: to.path) { return false }
+                let (done, code) = SafeFile.call(from, to) { rename($0, $1) }
+                guard done == 0 else { throw FileProblem("cannot move the meeting to", to, errno: code) }
+                return true
             }
+            guard isMoved else { continue }
             SafeFile.syncFolder(year)
+            SafeFile.syncFolder(root)
+            // The id in the file is the name of the folder.
+            if n > 1 { _ = try? update(new) { _ in } }
             return new
         }
         throw FileProblem(sentence: "There are already 999 meetings called \"\(id.rawValue)\".")

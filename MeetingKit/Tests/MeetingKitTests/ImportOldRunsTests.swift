@@ -96,10 +96,10 @@ import Testing
         #expect(meeting.id == id && meeting.state == .summarised)
         #expect(try t.store.transcript(id).count == 3)
         #expect(try Set(t.store.ids()) == [other, id])
-        #expect(!FileManager.default.fileExists(atPath: yard.root.path))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: yard.root.path) == [])
+        #expect(try String(contentsOf: t.store.files(id).facts, encoding: .utf8).contains("\"\(id.rawValue)\""))
 
         // Two at once would both bring in the same recording.
-        try SafeFile.makeFolder(yard.root)
         let lock = try MeetingLock.hold(yard.root)
         #expect(throws: FileProblem.self) { try runner.run(from.url) }
         withExtendedLifetime(lock) {}
