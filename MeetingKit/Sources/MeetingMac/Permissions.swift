@@ -1,7 +1,8 @@
+import Foundation
 #if os(macOS)
 import AVFoundation
 import EventKit
-import Foundation
+#endif
 
 /// The three things macOS lets the owner refuse. Ask from the app itself, started by a double click or with
 /// `open`: a program started in Terminal asks in Terminal's name, and the app then records silence.
@@ -11,6 +12,73 @@ public enum Permission: String, CaseIterable, Sendable {
     /// `unknown`: macOS does not say, which is always so for system sound until it was heard once.
     public enum State: String, Sendable { case granted, denied, notAsked, unknown }
 
+    /// The key in Info.plist that must hold `reason`. Without it macOS never asks.
+    public var infoKey: String {
+        switch self {
+        case .microphone: return "NSMicrophoneUsageDescription"
+        case .systemSound: return "NSAudioCaptureUsageDescription"
+        case .calendar: return "NSCalendarsFullAccessUsageDescription"
+        }
+    }
+
+    /// Why the app wants it, for Info.plist and for the owner.
+    public var reason: String {
+        switch self {
+        case .microphone: return "Your side of a call is recorded and written down on this Mac."
+        case .systemSound: return "The other side of a call is recorded and written down on this Mac."
+        case .calendar: return "You are asked about taking notes when a call in your calendar begins."
+        }
+    }
+
+    /// What goes on without it.
+    public var without: String {
+        switch self {
+        case .microphone: return "Without it only the other side is recorded and written down."
+        case .systemSound: return "Without it only your own voice is recorded and written down."
+        case .calendar:
+            return "Without it calls are still noticed by the microphone, but they have no title and no names."
+        }
+    }
+
+    /// What the owner has to do after a no. Not while something is recorded: it would end that.
+    public var howToAllow: String { "Allow it in \(page), then start the app again." }
+
+    /// Where in System Settings it is allowed.
+    var page: String {
+        let name: String
+        switch self {
+        case .microphone: name = "Microphone"
+        case .systemSound:
+            // macOS 15 gave the page another name.
+            if #available(macOS 15, *) { name = "Screen & System Audio Recording" } else { name = "Screen Recording" }
+        case .calendar: name = "Calendars"
+        }
+        return "System Settings > Privacy & Security > \(name)"
+    }
+
+    /// Opens that page of System Settings. A name macOS does not know opens System Settings at the top.
+    public var settings: URL? {
+        let page: String
+        switch self {
+        case .microphone: page = "Privacy_Microphone"
+        case .systemSound: page = "Privacy_ScreenCapture"
+        case .calendar: page = "Privacy_Calendars"
+        }
+        return URL(string: "x-apple.systempreferences:com.apple.preference.security?\(page)")
+    }
+
+    /// Whether system sound that was heard at some time still proves the permission. Good for a month: long enough
+    /// not to nag, short enough to notice that it was taken back. And only for the build that heard it: a new one can
+    /// have lost the permission without a word, see Signing.md.
+    static func isFresh(heard: Date?, built: Date?, now: Date) -> Bool {
+        guard let heard, heard > built ?? .distantPast else { return false }
+        let age = now.timeIntervalSince(heard)
+        return age >= 0 && age < 30 * 86_400
+    }
+}
+
+#if os(macOS)
+extension Permission {
     /// What macOS says now, without asking the owner.
     public var state: State {
         switch self {
@@ -21,8 +89,8 @@ public enum Permission: String, CaseIterable, Sendable {
             default: return .denied
             }
         case .systemSound:
-            return Self.isFresh(heard: UserDefaults.standard.object(forKey: Self.heardKey) as? Date, now: Date())
-                ? .granted : .unknown
+            let heard = UserDefaults.standard.object(forKey: Self.heardKey) as? Date
+            return Self.isFresh(heard: heard, built: Self.built, now: Date()) ? .granted : .unknown
         case .calendar:
             // macOS can go on saying "not determined" after a yes until the app is started again, so the
             // answer to our own question counts more (amanu, measured in August 2026).
@@ -60,69 +128,13 @@ public enum Permission: String, CaseIterable, Sendable {
         }
     }
 
-    /// The key in Info.plist that must hold `reason`. Without it macOS never asks.
-    public var infoKey: String {
-        switch self {
-        case .microphone: return "NSMicrophoneUsageDescription"
-        case .systemSound: return "NSAudioCaptureUsageDescription"
-        case .calendar: return "NSCalendarsFullAccessUsageDescription"
-        }
-    }
-
-    /// Why the app wants it, for Info.plist and for the owner.
-    public var reason: String {
-        switch self {
-        case .microphone: return "Your side of a call is recorded and written down on this Mac."
-        case .systemSound: return "The other side of a call is recorded and written down on this Mac."
-        case .calendar: return "You are asked about taking notes when a call in your calendar begins."
-        }
-    }
-
-    /// What goes on without it.
-    public var without: String {
-        switch self {
-        case .microphone: return "Without it only the other side is recorded and written down."
-        case .systemSound: return "Without it only your own voice is recorded and written down."
-        case .calendar:
-            return "Without it calls are still noticed by the microphone, but they have no title and no names."
-        }
-    }
-
-    /// What the owner has to do after a no.
-    public var howToAllow: String {
-        let pane: String
-        switch self {
-        case .microphone: pane = "Microphone"
-        case .systemSound:
-            // macOS 15 gave the page another name.
-            if #available(macOS 15, *) { pane = "Screen & System Audio Recording" } else { pane = "Screen Recording" }
-        case .calendar: pane = "Calendars"
-        }
-        return "Allow it in System Settings > Privacy & Security > \(pane), then start the app again."
-    }
-
-    /// Opens that page of System Settings. A name macOS does not know opens System Settings at the top.
-    public var settings: URL? {
-        let page: String
-        switch self {
-        case .microphone: page = "Privacy_Microphone"
-        case .systemSound: page = "Privacy_ScreenCapture"
-        case .calendar: page = "Privacy_Calendars"
-        }
-        return URL(string: "x-apple.systempreferences:com.apple.preference.security?\(page)")
-    }
-
-    // MARK: system sound, remembered
-
     private static let heardKey = "MeetingMac.systemSoundHeard"
 
     /// Sound that was heard is the only proof there is.
     static func rememberSystemSound() { UserDefaults.standard.set(Date(), forKey: heardKey) }
 
-    /// Good for a month: long enough not to nag, short enough to notice that it was taken back.
-    static func isFresh(heard: Date?, now: Date) -> Bool {
-        guard let age = heard.map({ now.timeIntervalSince($0) }) else { return false }
-        return age >= 0 && age < 30 * 86_400
+    private static var built: Date? {
+        try? Bundle.main.executableURL?.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
     }
 }
 #endif

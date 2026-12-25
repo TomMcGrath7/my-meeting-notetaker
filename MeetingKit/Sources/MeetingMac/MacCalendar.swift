@@ -1,7 +1,7 @@
-#if os(macOS)
-import EventKit
 import Foundation
 import MeetingKit
+#if os(macOS)
+import EventKit
 
 /// The calendars of this Mac: everything that is set up in System Settings > Internet Accounts.
 ///
@@ -50,7 +50,8 @@ public final class MacCalendar: CalendarSource, @unchecked Sendable {
             // EventKit answers while we wait, which can take long with many calendars.
             Self.queue.async {
                 let range = Self.store.predicateForEvents(withStart: from, end: to, calendars: nil)
-                answer.resume(returning: Self.store.events(matching: range).compactMap { convert($0, findLink) })
+                let found = Self.store.events(matching: range).compactMap { convert($0, findLink) }
+                answer.resume(returning: oneOfEach(found))
             }
         }
     }
@@ -63,7 +64,7 @@ public final class MacCalendar: CalendarSource, @unchecked Sendable {
 }
 
 /// Nil for an entry without a time, which EventKit's own types allow.
-private func convert(_ event: EKEvent, _ findLink: MacCalendar.FindLink) -> CalendarEvent? {
+private func convert(_ event: EKEvent, _ findLink: MacCalendar.FindLink) -> FoundEvent? {
     guard let start = event.startDate, let end = event.endDate else { return nil }
     let everybody = event.attendees ?? []
     var guests = everybody
@@ -72,7 +73,7 @@ private func convert(_ event: EKEvent, _ findLink: MacCalendar.FindLink) -> Cale
     // Some calendars do not list the one who invited among the guests.
     if let host = event.organizer, !host.isCurrentUser { guests.append(guest(name: host.name, address: host.url)) }
     let repeats = event.hasRecurrenceRules || event.isDetached
-    return CalendarEvent(
+    let found = CalendarEvent(
         id: occurrenceID(event.calendarItemExternalIdentifier ?? event.calendarItemIdentifier,
                          occurrence: repeats ? (event.occurrenceDate ?? start) : nil),
         title: event.title ?? "",
@@ -82,7 +83,9 @@ private func convert(_ event: EKEvent, _ findLink: MacCalendar.FindLink) -> Cale
         guests: withoutDoubles(guests.compactMap { $0 }),
         joinLink: findLink(event.url, event.location, event.notes),
         calendarName: event.calendar?.title)
+    return FoundEvent(event: found, invitesOwner: everybody.contains { $0.isCurrentUser })
 }
+#endif
 
 // MARK: - Small rules, free of EventKit
 
@@ -114,4 +117,22 @@ func withoutDoubles(_ people: [Person]) -> [Person] {
     var seen = Set<String>()
     return people.filter { seen.insert(($0.email ?? $0.name).lowercased()).inserted }
 }
-#endif
+
+struct FoundEvent {
+    var event: CalendarEvent
+    /// The owner is among the guests of this copy, so it knows whether he said no.
+    var invitesOwner: Bool
+}
+
+/// The same event can be there more than once, under one id: in a calendar that a colleague shares and also as
+/// an invitation, or in two accounts. The copy that invites the owner counts, and of two such the accepted one.
+func oneOfEach(_ found: [FoundEvent]) -> [CalendarEvent] {
+    func weight(_ one: FoundEvent) -> Int { (one.invitesOwner ? 2 : 0) + (one.event.isDeclined ? 0 : 1) }
+    var best: [String: FoundEvent] = [:]
+    for one in found {
+        if let other = best[one.event.id], weight(other) >= weight(one) { continue }
+        best[one.event.id] = one
+    }
+    var seen = Set<String>()
+    return found.compactMap { seen.insert($0.event.id).inserted ? best[$0.event.id]?.event : nil }
+}

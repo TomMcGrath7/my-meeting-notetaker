@@ -1,10 +1,78 @@
-#if os(macOS)
-import CoreAudio
+// What the files in this folder share: values that several threads use, handing news to more than one listener,
+// and asking Core Audio for a property or watching one.
+
 import Foundation
 import MeetingKit
+#if os(macOS)
+import CoreAudio
+#endif
 
-// What the files in this folder share: asking Core Audio for a property, watching one, and handing
-// news to more than one listener.
+/// A value that several threads use.
+/// Safe to share: the value is only reached with the lock held.
+final class Locked<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+    init(_ value: Value) { self.value = value }
+
+    func use<Result>(_ body: (inout Value) throws -> Result) rethrows -> Result {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body(&value)
+    }
+}
+
+/// Hands news to every listener; an `AsyncStream` by itself serves only one.
+final class Broadcast<Value: Sendable>: Sendable {
+    private struct State {
+        var listeners: [UUID: AsyncStream<Value>.Continuation] = [:]
+        var kept: [Value] = []
+    }
+    private let state = Locked(State())
+    private let keeping: Int
+
+    /// `keeping`: how many of the latest values somebody who starts to listen later still gets.
+    init(keeping: Int) { self.keeping = keeping }
+
+    deinit {
+        // Taken out first: ending a listener must not happen with the lock held.
+        let listeners = state.use { $0.listeners }
+        listeners.values.forEach { $0.finish() }
+    }
+
+    func listen() -> AsyncStream<Value> {
+        let (stream, listener) = AsyncStream<Value>.makeStream()
+        let id = UUID()
+        listener.onTermination = { [weak self] _ in self?.state.use { $0.listeners[id] = nil } }
+        state.use {
+            $0.kept.forEach { listener.yield($0) }
+            $0.listeners[id] = listener
+        }
+        return stream
+    }
+
+    func send(_ value: Value) {
+        let listeners = state.use {
+            $0.kept = Array(($0.kept + [value]).suffix(keeping))
+            return $0.listeners
+        }
+        // Without the lock: a listener that is just being cancelled holds a lock that `yield` needs, and
+        // wants this one to leave.
+        listeners.values.forEach { $0.yield(value) }
+    }
+
+    func forget() { state.use { $0.kept = [] } }
+}
+
+/// An error number of Core Audio the way people search for it: '!obj' when it spells four letters.
+func errorCode(_ status: Int32) -> String {
+    let bits = UInt32(bitPattern: status)
+    let letters = [24, 16, 8, 0].map { UInt8((bits >> UInt32($0)) & 0xff) }
+    guard letters.allSatisfy({ (32...126).contains($0) }) else { return "error \(status)" }
+    return "error '\(String(decoding: letters, as: UTF8.self))'"
+}
+
+#if os(macOS)
+// MARK: - Core Audio
 
 /// Questions to Core Audio. A device can vanish between two questions, so every answer is optional.
 enum HAL {
@@ -70,14 +138,6 @@ enum HAL {
     }
 }
 
-/// An error number of Core Audio the way people search for it: '!obj' when it spells four letters.
-func errorCode(_ status: OSStatus) -> String {
-    let bits = UInt32(bitPattern: status)
-    let letters = [24, 16, 8, 0].map { UInt8((bits >> UInt32($0)) & 0xff) }
-    guard letters.allSatisfy({ (32...126).contains($0) }) else { return "error \(status)" }
-    return "error '\(String(decoding: letters, as: UTF8.self))'"
-}
-
 func check(_ status: OSStatus, _ what: String) throws {
     guard status == noErr else { throw FileProblem(sentence: "\(what) (\(errorCode(status))).") }
 }
@@ -106,61 +166,5 @@ final class PropertyWatch {
     deinit {
         if let block { _ = AudioObjectRemovePropertyListenerBlock(object, &address, queue, block) }
     }
-}
-
-/// A value that several threads use.
-/// Safe to share: the value is only reached with the lock held.
-final class Locked<Value>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: Value
-    init(_ value: Value) { self.value = value }
-
-    func use<Result>(_ body: (inout Value) throws -> Result) rethrows -> Result {
-        lock.lock()
-        defer { lock.unlock() }
-        return try body(&value)
-    }
-}
-
-/// Hands news to every listener; an `AsyncStream` by itself serves only one.
-final class Broadcast<Value: Sendable>: Sendable {
-    private struct State {
-        var listeners: [UUID: AsyncStream<Value>.Continuation] = [:]
-        var kept: [Value] = []
-    }
-    private let state = Locked(State())
-    private let keeping: Int
-
-    /// `keeping`: how many of the latest values somebody who starts to listen later still gets.
-    init(keeping: Int) { self.keeping = keeping }
-
-    deinit {
-        // Taken out first: ending a listener must not happen with the lock held.
-        let listeners = state.use { $0.listeners }
-        listeners.values.forEach { $0.finish() }
-    }
-
-    func listen() -> AsyncStream<Value> {
-        let (stream, listener) = AsyncStream<Value>.makeStream()
-        let id = UUID()
-        listener.onTermination = { [weak self] _ in self?.state.use { $0.listeners[id] = nil } }
-        state.use {
-            $0.kept.forEach { listener.yield($0) }
-            $0.listeners[id] = listener
-        }
-        return stream
-    }
-
-    func send(_ value: Value) {
-        let listeners = state.use {
-            $0.kept = Array(($0.kept + [value]).suffix(keeping))
-            return $0.listeners
-        }
-        // Without the lock: a listener that is just being cancelled holds a lock that `yield` needs, and
-        // wants this one to leave.
-        listeners.values.forEach { $0.yield(value) }
-    }
-
-    func forget() { state.use { $0.kept = [] } }
 }
 #endif
