@@ -511,88 +511,118 @@ def every_word(said: str, words: list[Word],
     `speech align` is silent about what goes wrong. When it cannot time the rest of a
     chunk (too little sound left, or ten tries) it gives up. And each new try may begin
     a few words too early, which come back twice, or too late, which leaves a gap. So
-    `said` leads, and `words` only say when: the two are laid side by side so that as
-    much as possible stands in both, in the same order. What is missing in `words` is
-    put back where it was said, with a guessed time."""
+    `said` leads, and `words` only say when. What is missing in `words` is put back
+    where it was said, with a guessed time."""
     text = _by_key(_UNIT.findall(said), str)
-    got = _by_key(words, lambda w: w.text)
-    sent = "".join(key for key, _ in text)
-    if not sent:
+    if not text:
         return words, [], 0
-
-    def pair(n: int, u: int) -> tuple[int, int] | None:
-        """The same letters from word n and from text u on: up to where? Words may be cut
-        in another way: "3" and "5" are one "3.5"."""
-        a, b, n, u = got[n][0], text[u][0], n + 1, u + 1
-        while a != b:
-            if len(a) < len(b) and n < len(got) and b.startswith(a):
-                a, n = a + got[n][0], n + 1
-            elif len(b) < len(a) and u < len(text) and a.startswith(b):
-                b, u = b + text[u][0], u + 1
-            else:
-                return None
-        return n, u
-
-    n = u = 0
-    while n < len(got) and u < len(text) and (after := pair(n, u)):
-        n, u = after
-    if (n, u) == (len(got), len(text)):
-        return words, [], 0         # nearly always
-
-    # How many letters can still find each other from word n and text u on.
-    best = [[0] * (len(text) + 1) for _ in range(len(got) + 1)]
-    for n in reversed(range(len(got))):
-        for u in reversed(range(len(text))):
-            best[n][u] = max(best[n + 1][u], best[n][u + 1])
-            if after := pair(n, u):
-                letters = sum(len(key) for key, _ in text[u:after[1]])
-                best[n][u] = max(best[n][u], letters + best[after[0]][after[1]])
-
     whole: list[Word] = []
     lost: list[str] = []
-    twice = n = u = 0
-    while n < len(got) or u < len(text):
-        extra, gone, after = [], [], None
-        while n < len(got) or u < len(text):
-            if n < len(got) and u < len(text) and (after := pair(n, u)):
-                letters = sum(len(key) for key, _ in text[u:after[1]])
-                if best[n][u] == letters + best[after[0]][after[1]]:
-                    break           # so of two copies the first one counts
-            after = None
-            if u < len(text) and best[n][u] == best[n][u + 1]:
-                gone.append(text[u])
-                u += 1
-            else:
-                extra.append(got[n])
+    twice = 0
+    seen = {key for key, _ in text}
+    for extra, gone, same in _side_by_side(_by_key(words, lambda w: w.text), text):
+        # Not a copy of anything in the text, also not in parts.
+        strange, n = [], 0
+        while n < len(extra):
+            pairs = (_pair(extra, text, n, u) for u in range(len(text)))
+            if extra[n][0] in seen:
                 n += 1
-        put_back = [x for _, group in gone for x in group]
-        if extra and not any(key in sent for key, _ in extra):
-            # Written in another way, as "20" for "twenty": the text has the word, this the time.
-            strange = [w for _, group in extra for w in group]
-            whole += spread(put_back, strange[0].start, strange[-1].end) if gone else strange
+            elif copy := next(filter(None, pairs), None):
+                n = copy[0]
+            else:
+                strange.append(extra[n])
+                n += 1
+        if gone:
+            twice += len(extra) - len(strange)
+            texts = [x for _, group in gone for x in group]
+            start = strange[0][1][0].start if strange else 0.0
+            end = strange[-1][1][-1].end if strange else 0.0
+            # "20" for "twenty", or a part of a word: the text has the word, this the
+            # time. Nobody says more than eight words a second: then some were lost.
+            if strange and len(gone) <= max(len(strange), 8 * (end - start)):
+                whole += spread(texts, start, end)
+            else:
+                since = max((w.end for w in whole), default=0.0)
+                until = same[0][1][0].start if same else max(length, since)
+                whole += spread(texts, min(since, until), until)
+                lost += texts
         else:
-            # A part of a missing word is not a second copy of anything.
-            missing = "".join(key for key, _ in gone)
-            twice += sum(key not in missing for key, _ in extra)
-            since = max((w.end for w in whole), default=0.0)
-            until = got[n][1][0].start if after else max(length, since)
-            whole += spread(put_back, min(since, until), until)
-            lost += put_back
-        if after:
-            whole += [w for _, group in got[n:after[0]] for w in group]
-            n, u = after
+            # Nothing is missing here, so what the text does not have is something more.
+            first = extra.index(strange[0]) if strange else len(extra)
+            twice += first
+            whole += [w for _, group in extra[first:] for w in group]
+        whole += [w for _, group in same for w in group]
+        seen.update(key for key, _ in strange + same)
     return whole, lost, twice
 
 def _by_key(items: list, text) -> list[tuple[str, list]]:
     """Each with its letters. A mark on its own ("-") goes with the word before it."""
     out: list[tuple[str, list]] = []
+    first: list = []
     for x in items:
-        key = _word_key(text(x))
-        if key or not out:
-            out.append((key, [x]))
+        if key := _word_key(text(x)):
+            out.append((key, first + [x]))
+            first = []
         else:
-            out[-1][1].append(x)
+            (out[-1][1] if out else first).append(x)
     return out
+
+SIDE_BY_SIDE = 1000      # words that are compared at once: some minutes of speech
+
+def _side_by_side(got: list, text: list):
+    """Lays two rows from _by_key next to each other, so that as many letters as possible
+    stand in both, in the same order. Yields again and again: what only `got` has here,
+    what only `text` has here, and what of `got` comes next in both."""
+    extra, gone = [], []
+    n = u = from_n = from_u = 0
+    best = None
+    while n < len(got) and u < len(text):
+        if after := _pair(got, text, n, u):
+            yield extra, gone, got[n:after[0]]
+            extra, gone = [], []
+            n, u = after
+            continue
+        if best is None or max(n - from_n, u - from_u) >= SIDE_BY_SIDE // 2:
+            from_n, from_u = n, u
+            best = _in_both(got[n:n + SIDE_BY_SIDE], text[u:u + SIDE_BY_SIDE])
+        row = best[n - from_n]
+        if row[u - from_u] == row[u - from_u + 1]:
+            gone.append(text[u])
+            u += 1
+        else:
+            extra.append(got[n])
+            n += 1
+    yield extra + got[n:], gone + text[u:], []
+
+def _pair(got: list, text: list, n: int, u: int) -> tuple[int, int] | None:
+    """The same letters from got[n] and from text[u] on: up to where? Words may be cut in
+    another way: "3" and "5" are one "3.5"."""
+    a, b = got[n][0], text[u][0]
+    most = n + u + 32
+    n, u = n + 1, u + 1
+    while a != b:
+        if len(a) < len(b) and n < len(got) and b.startswith(a) and n + u < most:
+            a, n = a + got[n][0], n + 1
+        elif len(b) < len(a) and u < len(text) and a.startswith(b) and n + u < most:
+            b, u = b + text[u][0], u + 1
+        else:
+            return None
+    return n, u
+
+def _in_both(got: list, text: list) -> list[list[int]]:
+    """[n][u]: so many letters can still find each other from got[n] and text[u] on."""
+    letters = list(itertools.accumulate((len(key) for key, _ in text), initial=0))
+    begins = [key[0] for key, _ in text]
+    best = [[0] * (len(text) + 1) for _ in range(len(got) + 1)]
+    for n in reversed(range(len(got))):
+        begin, row, below, most = got[n][0][0], best[n], best[n + 1], 0
+        for u in reversed(range(len(text))):
+            if below[u] > most:
+                most = below[u]
+            if begins[u] == begin and (after := _pair(got, text, n, u)):
+                most = max(most, letters[after[1]] - letters[u] + best[after[0]][after[1]])
+            row[u] = most
+    return best
 
 def spread(texts: list[str], start: float, end: float) -> list[Word]:
     """Words of which only the stretch is known, each with its share by letters."""
