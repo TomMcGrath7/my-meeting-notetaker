@@ -33,6 +33,19 @@ import Testing
         #expect(judge(timed(5.2, "the warehouse in cooper needs a new roof this year"), timed(5, "The warehouse in Kuopio needs a new roof this year.")) == .echo)
     }
 
+    /// Word times come in steps, so the echo may seem to be a little early.
+    @Test func anEchoThatSeemsToBeEarlyByOneStepIsAnEcho() {
+        #expect(judge(timed(9.95, "we should send the offer before the end of the week"), timed(10, "We should send the offer before the end of the week.")) == .echo)
+    }
+
+    /// The other side has the owner's voice: a colleague in the same room, or a loudspeaker over there.
+    @Test(arguments: [0.1, 0.2, 0.3, 0.4, 0.5]) func whoSpokeFirstIsNoEcho(later: Double) {
+        let mine = "I will send you the signed contract tomorrow morning", theirs = "I will send you the signed contract tomorrow morning."
+        #expect(judge(timed(10, mine), timed(10 + later, theirs)) != .echo)
+        #expect(judge(Speech(start: 10, end: 13.2, text: mine), Speech(start: 10 + later, end: 13.2 + later, text: theirs)) != .echo)
+        #expect(judge(timed(10, "Yes."), timed(10 + later, "Yes.")) == .own)
+    }
+
     @Test func aPieceOfALongSentenceIsAnEcho() {
         let them = timed(0, "First we look at the budget then at the people and after that at the building in the north")
         #expect(judge(timed(8 * 0.35 + 0.2, "the people and after that at the building"), them) == .echo)
@@ -76,6 +89,27 @@ import Testing
     ])
     func ownWordsInAnEchoKeepTheLine(me: String) {
         #expect(judge(timed(10.1, me), timed(10, "We send the offer on Friday.")) == .doubtful)
+    }
+
+    /// A short word is easily taken for a part of the long one before it.
+    @Test(arguments: [
+        ("We talk about the new building.", "we talk about the new building no"),
+        ("We talk about the new building tomorrow.", "we talk about the new building no tomorrow"),
+        ("Wir verschieben den Kundentermin.", "wir verschieben den Kundentermin nein"),
+    ])
+    func aShortWordBehindALongOneIsNotLost(them: String, me: String) {
+        #expect(judge(timed(10.1, me), timed(10, them)) == .doubtful)
+    }
+
+    /// The owner talks over the other side, and the microphone has his words in place of theirs.
+    @Test(arguments: [
+        ("So we send the offer on Friday to the whole team then.", "so we send the offer not Monday to the whole team then"),
+        ("The budget for the new building is two million euros this year.", "the budget for the new building no way million euros this year"),
+        ("The meeting with the architect is on the fourth floor.", "the meeting stop the architect is on the wait floor"),
+        ("Das Angebot geht am Freitag an das ganze Team.", "das Angebot geht nicht Montag an das ganze Team"),
+    ])
+    func ownWordsInPlaceOfTheirsKeepTheLine(them: String, me: String) {
+        #expect(judge(timed(10.1, me), timed(10, them)) == .doubtful)
     }
 
     @Test func theSameWordsAtAnotherTimeAreTheOwners() {

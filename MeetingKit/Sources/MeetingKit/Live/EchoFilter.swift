@@ -4,9 +4,10 @@ import Foundation
 /// call too, so everything the others say would stand in the transcript twice, once under the owner's
 /// name.
 ///
-/// The rule behind every decision: a line is only dropped when every word of it is accounted for by what
-/// the other side said at that very moment. A word more than that may be the owner's own, and then the
-/// line stays, marked as unsure.
+/// The rule behind every decision: a line is only dropped when it holds nothing but what the other side said
+/// at that very moment, and not before the other side said it. One word may differ, since a recogniser hears
+/// a name through a loudspeaker differently. Anything more may be the owner's own, and then the line stays,
+/// marked as unsure.
 public enum EchoFilter {
     public enum Verdict: Sendable, Equatable {
         /// The owner's own words.
@@ -33,7 +34,13 @@ public enum EchoFilter {
 
     /// How much later than the call the microphone may have a word: the way through the loudspeaker and
     /// the room, and that two passes of a recogniser put the same word at slightly different times.
-    static let latest = 1.2, earliest = -0.5
+    static let latest = 1.2
+    /// Words of both sides this much the other way round still count as the same words, but no longer as an
+    /// echo: a microphone cannot hear a word before the Mac has played it. The other side then has the
+    /// owner's voice, from somebody in the same room or a loudspeaker over there.
+    static let earliest = -0.5
+    /// Word times come in steps of this size, so an echo may seem to be so much too early.
+    static let step = 0.08
 
     public static func judge(_ mine: Speech, against theirs: [Speech]) -> Verdict {
         let near = theirs.filter { $0.end > mine.start - latest - 1 && $0.start < mine.end - earliest + 1 }
@@ -48,7 +55,8 @@ public enum EchoFilter {
         let delay = delays[delays.count / 2]
         let stretch = b[last.1].end - b[first.1].start
         let allowed = min(a.count < 6 ? 0.5 : latest, max(0.4, 0.8 * stretch))
-        let atOnce = delay <= allowed + slack(a[0], b[first.1])
+        // Too early gets no slack: with times that are only roughly known, who was first is not known either.
+        let atOnce = delay >= -step && delay <= allowed + slack(a[0], b[first.1])
 
         // "Yes" and "Yes" at the same moment: an echo, or both of them. Nobody can tell.
         if a.count < 3 || a.reduce(0, { $0 + $1.text.count }) < 8 {
@@ -56,7 +64,10 @@ public enum EchoFilter {
         }
         let extra = match.contains { $0.kind == .extra }
         let edges = match.first?.kind != .other && match.last?.kind != .other
-        if !extra, edges, same.count * 4 >= a.count * 3 {
+        // Two words in a row that differ, or two that are quite different, are the owner talking over it.
+        let differ = match.filter { $0.kind == .other }.count > 1
+            || zip(match, match.dropFirst()).contains { $0.kind != .same && $1.kind != .same }
+        if !extra, !differ, edges, same.count * 4 >= a.count * 3 {
             if atOnce { return .echo }
             return a[0].start < b[last.1].end ? .doubtful : .own
         }
@@ -159,10 +170,10 @@ public enum EchoFilter {
                 // After the last word of `a` the rest of `b` is free.
                 consider(cost[i * w + j - 1] + (i == a.count ? 0 : 0.05), .skip)
                 // One recogniser writes "Kundentermin", the other "Kunden Termin".
-                if near, i > 1, compare(a[i - 2].text + a[i - 1].text, b[j - 1].text) == .same {
+                if near, i > 1, isSplit(b[j - 1].text, a[i - 2].text, a[i - 1].text) {
                     consider(cost[(i - 2) * w + j - 1] + 0.1, .twoOfMine)
                 }
-                if near, j > 1, compare(a[i - 1].text, b[j - 2].text + b[j - 1].text) == .same {
+                if near, j > 1, isSplit(a[i - 1].text, b[j - 2].text, b[j - 1].text) {
                     consider(cost[(i - 1) * w + j - 2] + 0.1, .twoOfTheirs)
                 }
                 cost[i * w + j] = best
@@ -184,12 +195,25 @@ public enum EchoFilter {
         return out.reversed()
     }
 
+    /// Both parts must be needed for it: "building" and "no" are not the word "building".
+    private static func isSplit(_ word: String, _ first: String, _ second: String) -> Bool {
+        compare(first + second, word) == .same
+            && distance(first + second, word) < min(distance(first, word), distance(second, word))
+    }
+
     /// Two recognisers hear one word a little differently: one letter in four may differ and it is still
     /// the same word; up to half, and it is similar.
     static func compare(_ a: String, _ b: String) -> Kind {
         if a == b { return .same }
-        let x = Array(a.unicodeScalars), y = Array(b.unicodeScalars), longest = max(x.count, y.count)
-        guard abs(x.count - y.count) * 2 <= longest else { return .other }
+        let x = a.unicodeScalars.count, y = b.unicodeScalars.count, longest = max(x, y)
+        guard abs(x - y) * 2 <= longest else { return .other }
+        let distance = distance(a, b)
+        return distance * 4 <= longest ? .same : distance * 2 <= longest ? .similar : .other
+    }
+
+    /// How many letters have to be changed, added or left out to make one word the other.
+    private static func distance(_ a: String, _ b: String) -> Int {
+        let x = Array(a.unicodeScalars), y = Array(b.unicodeScalars)
         var row = Array(0...y.count)
         for i in 0..<x.count {
             var diagonal = row[0]
@@ -200,7 +224,6 @@ public enum EchoFilter {
                 row[j + 1] = c
             }
         }
-        let distance = row[y.count]
-        return distance * 4 <= longest ? .same : distance * 2 <= longest ? .similar : .other
+        return row[y.count]
     }
 }
