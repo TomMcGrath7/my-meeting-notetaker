@@ -1,3 +1,4 @@
+import Foundation
 import MeetingTools
 
-print("meetings \(MeetingTools.version)")
+exit(await MeetingTools.run(Array(CommandLine.arguments.dropFirst())))
