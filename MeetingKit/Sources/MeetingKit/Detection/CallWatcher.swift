@@ -428,7 +428,8 @@ public struct CallWatcher: Sendable {
         } else if wait(ask.since) >= ask.question.showFor {
             // During the call the owner saw it and let it pass. Who joined early may be away from the desk until it begins.
             if let app = ask.app {
-                holds[app]?.standing = ask.event.map(isEarly) == true ? .settled : .refused
+                let isEarlyBird = ask.event.map { isEarly($0) } == true
+                holds[app]?.standing = isEarlyBird ? .settled : .refused
                 if let event = ask.event { refuse(event) }
             }
         } else { return }
@@ -444,7 +445,7 @@ public struct CallWatcher: Sendable {
             out.append(.saveRule(app: app.id, .never))
         }
         // Also the app that stands in the question, when another one has taken its place since.
-        for id in [ask.app, ask.question.app?.id].compactMap(\.self) { holds[id]?.standing = .refused }
+        for id in [ask.app, ask.question.app?.id].compactMap({ $0 }) { holds[id]?.standing = .refused }
         if let event = ask.event { refuse(event) }
         phase = .idle
     }
