@@ -962,10 +962,111 @@ import Testing
         10m5s expect ask to stop: microphoneFree
         10m10s go on
         27m teams on
-        27m expect ask to stop: nextCall
+        27m3s expect ask to stop: nextCall
         27m10s it is over
         27m10s expect stop nextCall 27m10s
         27m10s expect ask Microsoft Teams / Budget
+        """)
+    }
+
+    @Test func aPageThatJoinsTheNextMeetingAfterAGoOnIsAskedAbout() {
+        let meet = Calendar.event("Meet", at: 30, link: "https://meet.google.com/abc-defg-hij")
+        play([Calendar.event("Talk", guests: 2), meet], """
+        -10m calendar Talk Meet
+        -1m expect ask Talk
+        0s yes
+        0s expect start Talk
+        5m zoom on
+        5m3s expect update Zoom / Talk
+        10m zoom off
+        10m5s expect ask to stop: microphoneFree 30s
+        10m10s go on
+        27m chrome on
+        27m15s expect ask to stop: nextCall
+        27m20s it is over
+        27m20s expect stop nextCall 27m20s
+        27m20s expect ask Google Meet / Meet
+        """)
+        // Also after a call the calendar knows nothing of.
+        play([meet], """
+        1m calendar Meet
+        1m zoom on
+        1m3s expect ask Zoom
+        2m press record
+        2m expect withdraw
+        2m expect start Zoom
+        10m zoom off
+        10m5s expect ask to stop: microphoneFree 30s
+        10m10s go on
+        27m chrome on
+        27m15s expect ask to stop: nextCall
+        """)
+    }
+
+    @Test func aMomentOnTheMicrophoneNeverEndsAMeetingThatGoesOn() {
+        play([first], """
+        -10m calendar First
+        -1m expect ask First
+        0s chrome on
+        15s yes
+        15s expect start Google Meet / First
+        10m chrome off
+        10m5s expect ask to stop: microphoneFree 30s
+        10m10s go on
+        15m zoom on              # the preview of the camera
+        15m0.5s zoom off
+        20m zoom on
+        20m3s expect update Zoom / First
+        21m zoom off
+        21m5s expect ask to stop: microphoneFree
+        60m wait
+        """)
+        // Nor does it take the question away before the owner has answered.
+        play([first], """
+        -10m calendar First
+        -1m expect ask First
+        0s chrome on
+        15s yes
+        15s expect start Google Meet / First
+        10m chrome off
+        10m5s expect ask to stop: microphoneFree 30s
+        10m10s zoom on
+        10m10.5s zoom off
+        10m20s go on
+        15m wait
+        """)
+    }
+
+    @Test func aRecordedMeetingIsNotRefusedAnyMore() {
+        let sync = Calendar.event("Sync", link: Self.teams)
+        // The early no was to the call in the browser. Then the owner records it after all, and closes the lid.
+        play([sync], """
+        -10m calendar Sync
+        -3m chrome on
+        -2m45s expect ask Microsoft Teams / Sync
+        -2m40s not now
+        -2m press record
+        -2m expect start Microsoft Teams / Sync
+        0s sleep
+        0s expect stop sleep 0s
+        1m wake
+        1m expect ask Sync
+        """)
+        play([sync], """
+        -10m calendar Sync
+        -3m chrome on
+        -2m45s expect ask Microsoft Teams / Sync
+        -2m40s not now
+        -2m35s chrome off
+        -1m expect ask Sync
+        -50s yes
+        -50s expect start Sync
+        -30s chrome on
+        -15s expect update Microsoft Teams / Sync
+        1m sleep
+        1m expect stop sleep 1m
+        2m wake
+        2m expect ask Sync
         """)
     }
 
@@ -1006,6 +1107,29 @@ import Testing
         """)
     }
 
+    @Test func theQuestionAboutTheNextCallIsAboutThatOneEvent() {
+        // Budget is cancelled, and Teams stays. Another meeting on Teams does not bring the question back.
+        play([Calendar.event("Talk", guests: 2), budget, Calendar.event("Later", at: 35, for: 25, link: Self.teams)], """
+        -10m calendar Talk Budget
+        -1m expect ask Talk
+        0s yes
+        0s expect start Talk
+        27m teams on
+        27m3s expect ask to stop: nextCall
+        28m calendar Talk
+        28m expect update Microsoft Teams / Talk
+        28m expect withdraw stop
+        35m calendar Talk Later
+        36m wait
+        """)
+        // Nor does one that is there already keep it.
+        play([first, second, Calendar.event("Third", at: 40, link: "https://meet.google.com/abc-defg-hij")], isItTheNext + """
+        30m10s calendar First Third
+        30m10s expect withdraw stop
+        36m wait
+        """)
+    }
+
     @Test func theQuestionAboutTheNextCallWaitsForTheApp() {
         play([first, second], isItTheNext + """
         31m chrome off
@@ -1013,7 +1137,7 @@ import Testing
         31m5s expect ask to stop: microphoneFree 30s
         31m10s go on
         34m chrome on
-        34m expect ask to stop: nextCall
+        34m15s expect ask to stop: nextCall
         """)
         // Moved by a few minutes, Second is still what the browser is in.
         play([first, second], isItTheNext + """
@@ -1218,9 +1342,9 @@ import Testing
         18m10s go on
         28m quiet 10m 10m
         28m expect ask to stop: silence
-        29m50s chrome on
-        29m50s expect withdraw stop
-        29m50s expect ask to stop: nextCall
+        29m40s chrome on
+        29m55s expect withdraw stop
+        29m55s expect ask to stop: nextCall
         30m it is over
         30m expect stop nextCall 30m
         30m expect ask Google Meet / Second
