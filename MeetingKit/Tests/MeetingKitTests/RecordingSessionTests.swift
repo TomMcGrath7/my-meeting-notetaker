@@ -34,6 +34,12 @@ import Glibc
 
         func isEmpty() throws -> Bool { try store.ids().isEmpty }
 
+        /// `play` is done as soon as one side is that far; the last block of the other may still be on its way.
+        /// A test that takes the disk away needs both in their files.
+        func bothSidesHave(_ end: Double, of id: MeetingID) async throws {
+            try await eventually("\(end) seconds in both files") { try seconds(id, .me) == end && seconds(id, .them) == end }
+        }
+
         #if os(Linux)
         /// The disk is full for the open files whose path fits: from now on they are /dev/full, and the system
         /// itself refuses every write.
@@ -562,6 +568,7 @@ import Glibc
         let r = Rig()
         let m = try await r.session.start()
         try await r.play(0..<7)
+        try await r.bothSidesHave(7, of: m.id)
         let path = try r.store.files(m.id).audio(.them).path
         try r.fillDisk { $0 == path }
         r.source.send(block(.me, 7, 1)); r.source.send(block(.them, 7, 1))
@@ -581,6 +588,7 @@ import Glibc
         let r = Rig()
         let m = try await r.session.start(), files = try r.store.files(m.id), folder = files.folder.path
         try await r.play(0..<7)
+        try await r.bothSidesHave(7, of: m.id)
         try r.fillDisk { $0.hasPrefix(folder + "/") }
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder) }
