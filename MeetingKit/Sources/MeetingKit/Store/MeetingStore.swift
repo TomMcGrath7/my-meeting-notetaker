@@ -19,7 +19,7 @@ public struct MeetingFiles: Sendable, Equatable {
     /// What was shown while the call ran, kept after the careful transcript has replaced it.
     public var liveTranscript: URL { folder.appendingPathComponent("transcript.live.jsonl") }
     public var summary: URL { folder.appendingPathComponent("summary.md") }
-    /// What the owner typed. The app creates it once and never writes to it again.
+    /// What the owner typed. Only the notes field of the live window writes to it after it was created.
     public var notes: URL { folder.appendingPathComponent("notes.md") }
     public var audioFolder: URL { folder.appendingPathComponent("audio", isDirectory: true) }
     public func audio(_ channel: AudioChannel) -> URL { audioFolder.appendingPathComponent("\(channel.rawValue).wav") }

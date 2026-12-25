@@ -64,6 +64,20 @@ scripts/swift_test.sh                    # everything; on Linux set SWIFT_BIN to
 scripts/swift_test.sh --filter Store     # one suite
 ```
 
+## The app
+
+`scripts/build_meetings_app.sh --install` builds `Meetings.app`, signs it and puts it in `/Applications`; it needs a
+Mac. How to go about the first time, step by step, is in [TRY_ON_THE_MAC.md](TRY_ON_THE_MAC.md). **It has never been
+compiled or seen on a screen.**
+
+- It lives in the menu bar: what happens now, start and stop by hand, the last five meetings, settings, quit.
+- When a call begins, a small panel asks whether to take notes. It does not take the keyboard from the call; the
+  answers are in the menu too.
+- During a recording a window at the side shows how loud both sides are, what is wrong, the transcript, and a field
+  for your own notes. Closing it stops nothing. Others see it when you share the whole screen.
+- What you type there is saved in the `notes.md` of the meeting. Text that is in the file already stays, also when
+  another program adds to it meanwhile.
+
 ## The `meetings` command
 
 `swift build -c release --product meetings` in this folder puts it at `.build/release/meetings`. Most
@@ -180,7 +194,7 @@ no database: any program may read these files at any time, also while a call run
   transcript.md           the same for reading; made from transcript.jsonl
   transcript.live.jsonl   what was shown during the call, once a more careful transcript has replaced it
   summary.md              the summary
-  notes.md                what the owner typed; the app never writes to it after creating it
+  notes.md                what the owner typed, in the live window or with any editor; nothing else writes to it
   audio/me.wav            the microphone, 16 kHz, 16 bit
   audio/them.wav          what the Mac played: the other people
   audio/mixed.wav         one recording of everybody, for a meeting that `meetings import` brought in
