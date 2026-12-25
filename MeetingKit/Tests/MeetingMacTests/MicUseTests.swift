@@ -94,6 +94,30 @@ private final class PretendAnswers: MicAnswers {
         #expect(look() == [[]])
     }
 
+    /// The programs come back one by one, and at first without an answer.
+    @Test mutating func aRestartOfTheAudioServiceIsNotTheEndOfACall() {
+        startZoom()
+        watcher.serviceRestarted()
+        mac.running = [:]
+        #expect(look(3).isEmpty)
+        mac.running = [5: .init(name: "zoom", records: nil, plays: true)]
+        #expect(look(2).isEmpty)
+        mac.running?[5]?.records = true
+        #expect(look(20).isEmpty)
+        watcher.serviceRestarted()
+        mac.running = [:]   // this time the call did end
+        #expect(look(6).isEmpty)
+        #expect(look(4) == [[]])
+    }
+
+    @Test mutating func aNumberThatIsGivenOutAgainGetsItsNewName() {
+        startZoom()
+        mac.running = [:]
+        #expect(look() == [[]])
+        mac.running = [1: .init(name: "whatsapp", records: true)]
+        #expect(look() == [["whatsapp"]])
+    }
+
     @Test mutating func nobodyRecordingCostsOneQuestionForEachInput() {
         mac.all = [10: .init(), 11: .init(hasInput: false), 12: .init()]
         for number in 1...40 { mac.running?[UInt32(number)] = .init(name: "quiet \(number)", plays: true) }
@@ -121,6 +145,17 @@ private final class PretendAnswers: MicAnswers {
         #expect(look(18) == [[]] && ended == ["com.microsoft.teams2"])
         mac.teamsNote = true
         #expect(look(3) == [["com.microsoft.teams2"]])
+    }
+
+    /// Its note is there at one look only.
+    @Test mutating func aVeryShortTeamsCallEndsToo() {
+        #expect(look() == [[]])
+        mac.running = [1: .init(name: "com.microsoft.teams2", records: true)]
+        mac.all?[10]?.isRunning = true
+        mac.teamsNote = true
+        #expect(look() == [["com.microsoft.teams2"]])
+        mac.teamsNote = false
+        #expect(look(20) == [[]] && ended == ["com.microsoft.teams2"])
     }
 }
 
