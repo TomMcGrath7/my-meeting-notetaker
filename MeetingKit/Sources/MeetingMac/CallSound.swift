@@ -1,7 +1,8 @@
 #if os(macOS)
 // The tap and its private device are written after Anarlog's `tools/meeting-capture` (`CallAudio.swift`),
 // commit 3756b2a4c7c2dc6d374704cf06a67b8f9d77d8c8, and so are the rules for placing sound on one clock
-// (`AudioTrack.swift`) and for noticing a tap that has gone dead.
+// (`AudioTrack.swift`) and for noticing a tap that has gone dead. That the microphone goes first was measured
+// by Meeting Transcriber (commit 03b7dd5fe81f76790cc6c9df60718df371d350a9, `docs/architecture/recording.md`).
 // MIT, Copyright (c) 2023-present Fastrepl, Inc. The full notice is in MeetingKit/THIRD_PARTY.md.
 
 import AVFoundation
@@ -80,7 +81,8 @@ public final class CallSound: AudioSource, Sendable {
         }
 
         // The microphone first: opening it switches a Bluetooth headset from music to call quality, and a
-        // tap opened just before that switch often stays dead (Anarlog: 9 of 30 times, against 0 of 30).
+        // tap opened just before that switch often stays dead (Meeting Transcriber measured 9 of 30 times,
+        // against 0 of 30 in this order).
         // Not longer than 3 s though: a microphone that hangs must not cost the other side.
         let other = captures.dropFirst().first
         captures.first?.begin(after: 0) { other?.begin(after: 0) {} }
@@ -199,10 +201,12 @@ private final class ChannelCapture: @unchecked Sendable {
         device = nil
         pulse.use { $0 = Pulse(opened: hostNow(), breaks: $0.breaks) }
         watchOpening()
+        // Longer for the tap, so that with a new headset the microphone is first here too; see `start`.
+        let pause = channel == .me ? 0.3 : 1
         do {
             device = try openDevice(io, { [weak self] sound, rate, time in
                 self?.take(sound, rate: rate, at: time)
-            }, control, { [weak self] in self?.openAgain(after: 0.3) })
+            }, control, { [weak self] in self?.openAgain(after: pause) })
             failures = 0
             let wasTold = trouble.use { trouble -> Bool in
                 defer { trouble = Trouble() }
@@ -316,6 +320,9 @@ struct ChannelCare: Equatable {
     /// Seconds without any delivery after which a channel that should have one is opened again.
     static let stall = 3.0
 
+    /// Seconds that others played while a newly opened tap delivered nothing, and how many are too many.
+    private var missing = 0.0
+    private var patienceForTap = ChannelCare.stall
     private var everHeard = false
     private var silence = 0.0
     /// Doubles with every time it was told: some headsets are digitally silent whenever nobody speaks.
@@ -330,10 +337,23 @@ struct ChannelCare: Equatable {
     mutating func look(_ channel: AudioChannel, _ pulse: Pulse, othersPlay: Bool, now: Double) -> [Step] {
         var steps: [Step] = []
 
-        // A microphone always delivers, silence too. A tap does so only while something plays, and one that
-        // never delivered since it was opened would not be better for being opened again.
+        // A microphone always delivers, silence too. A tap does so only while something plays.
         let since = now - (pulse.last ?? pulse.opened)
         if since > Self.stall, channel == .me || (othersPlay && pulse.last != nil) { steps.append(.openAgain) }
+
+        // A tap that delivered nothing since it was opened may be dead from birth, see `CallSound.start`. Or
+        // the permission is missing, and then opening it again is no use: so the pauses double.
+        if channel == .them, othersPlay, pulse.last == nil {
+            missing += 1
+            if missing > patienceForTap {
+                missing = 0
+                patienceForTap = min(patienceForTap * 2, 60)
+                steps.append(.openAgain)
+            }
+        } else {
+            missing = 0
+            if pulse.last != nil { patienceForTap = Self.stall }
+        }
 
         // Digital silence, or nothing at all. On the other side it matters until something was heard once:
         // then the permission is there, and silence is just a call in which nobody speaks.
