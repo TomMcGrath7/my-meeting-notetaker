@@ -519,40 +519,41 @@ def every_word(said: str, words: list[Word],
     whole: list[Word] = []
     lost: list[str] = []
     twice = 0
-    seen = {key for key, _ in text}
+    spelled: dict[str, set[str]] = {}       # "20": the words of the text it stood for
     for extra, gone, same in _side_by_side(_by_key(words, lambda w: w.text), text):
-        # Not a copy of anything in the text, also not in parts.
-        strange, n = [], 0
+        texts = [x for _, group in gone for x in group]
+        strange, n = [], 0                  # what is no copy of anything in the text
         while n < len(extra):
+            key = extra[n][0]
             pairs = (_pair(extra, text, n, u) for u in range(len(text)))
-            if extra[n][0] in seen:
-                n += 1
-            elif copy := next(filter(None, pairs), None):
-                n = copy[0]
-            else:
+            if copy := max(filter(None, pairs), default=None):
+                n = copy[0]                 # as many as belong together: "well" and "known"
+                continue
+            if key not in spelled or any(k in spelled[key] for k, _ in gone):
                 strange.append(extra[n])
-                n += 1
-        if gone:
-            twice += len(extra) - len(strange)
-            texts = [x for _, group in gone for x in group]
-            start = strange[0][1][0].start if strange else 0.0
-            end = strange[-1][1][-1].end if strange else 0.0
-            # "20" for "twenty", or a part of a word: the text has the word, this the
-            # time. Nobody says more than eight words a second: then some were lost.
-            if strange and len(gone) <= max(len(strange), 8 * (end - start)):
-                whole += spread(texts, start, end)
-            else:
-                since = max((w.end for w in whole), default=0.0)
-                until = same[0][1][0].start if same else max(length, since)
-                whole += spread(texts, min(since, until), until)
-                lost += texts
-        else:
-            # Nothing is missing here, so what the text does not have is something more.
-            first = extra.index(strange[0]) if strange else len(extra)
-            twice += first
+            n += 1
+        said_in = [w for _, group in strange for w in group]
+        spoken = sum(w.end - w.start for w in said_in)
+        # "20" for "twenty", or a part of a word: the text has the word, this the time.
+        # Nobody says more than eight words a second: then, or with a long silence in
+        # it, some words were lost.
+        if gone and strange and (len(gone) <= max(len(strange), 8 * spoken)
+                                 and said_in[-1].end - said_in[0].start <= spoken + 2):
+            whole += spread(texts, said_in[0].start, said_in[-1].end)
+            for key, _ in strange:
+                spelled.setdefault(key, set()).update(k for k, _ in gone)
+        elif gone:
+            since = max((w.end for w in whole), default=0.0)
+            until = same[0][1][0].start if same else max(length, since)
+            whole += spread(texts, min(since, until), until)
+            lost += texts
+        elif strange and not same:
+            # The text ends here, and the words go on.
+            first = extra.index(strange[0])
             whole += [w for _, group in extra[first:] for w in group]
+            extra, strange = extra[:first], []
+        twice += len(extra) - len(strange)
         whole += [w for _, group in same for w in group]
-        seen.update(key for key, _ in strange + same)
     return whole, lost, twice
 
 def _by_key(items: list, text) -> list[tuple[str, list]]:
@@ -567,7 +568,7 @@ def _by_key(items: list, text) -> list[tuple[str, list]]:
             (out[-1][1] if out else first).append(x)
     return out
 
-SIDE_BY_SIDE = 1000      # words that are compared at once: some minutes of speech
+SIDE_BY_SIDE = 3000      # words that are compared at once: ten minutes of speech
 
 def _side_by_side(got: list, text: list):
     """Lays two rows from _by_key next to each other, so that as many letters as possible
@@ -612,14 +613,16 @@ def _pair(got: list, text: list, n: int, u: int) -> tuple[int, int] | None:
 def _in_both(got: list, text: list) -> list[list[int]]:
     """[n][u]: so many letters can still find each other from got[n] and text[u] on."""
     letters = list(itertools.accumulate((len(key) for key, _ in text), initial=0))
-    begins = [key[0] for key, _ in text]
+    keys = [key for key, _ in text]
     best = [[0] * (len(text) + 1) for _ in range(len(got) + 1)]
     for n in reversed(range(len(got))):
-        begin, row, below, most = got[n][0][0], best[n], best[n + 1], 0
+        key, row, below, most = got[n][0], best[n], best[n + 1], 0
         for u in reversed(range(len(text))):
             if below[u] > most:
                 most = below[u]
-            if begins[u] == begin and (after := _pair(got, text, n, u)):
+            if keys[u] == key:
+                most = max(most, len(key) + below[u + 1])
+            elif keys[u][0] == key[0] and (after := _pair(got, text, n, u)):
                 most = max(most, letters[after[1]] - letters[u] + best[after[0]][after[1]])
             row[u] = most
     return best

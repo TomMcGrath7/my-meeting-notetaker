@@ -465,6 +465,12 @@ class TestLostWords(unittest.TestCase):
                 # another spelling is one word, not a whole stretch that was lost
                 ("we pay twenty euros in 2026", "we pay 20 euros in 2026", "", 0),
                 ("doctor smith is driving", "- dr smith is driving", "", 0),
+                # a new try that writes or cuts a word in another way adds nothing
+                ("we pay twenty euros now", "we pay twenty euros we pay 20 euros now", "", 3),
+                ("it is 3.5 now", "it is 3.5 it is 3 now", "", 2),
+                ("we pay twenty euros and now", "we pay 20 euros we pay 20 euros now", "and", 4),
+                ("well it is a well-known fact very soon",
+                 "well it is a well-known fact it is a well known fact soon", "very", 6),
                 ("we pay twenty euros and then we all go back home", "we pay 20",
                  "twenty euros and then we all go back home", 0)):
             words = [N.Word(w, i, i + 0.8) for i, w in enumerate(got.split())]
@@ -483,6 +489,25 @@ class TestLostWords(unittest.TestCase):
         self.assertEqual([(w.text, w.start) for w in whole],
                          [("we", 0), ("pay", 1), ("twenty", 2), ("euros", 3), ("now", 8)])
         self.assertEqual((lost, twice), ([], 4))
+
+    def test_another_spelling_keeps_its_time_each_time_it_is_said(self):
+        words = [N.Word("dr", 0, 1), N.Word("smith", 1, 2), N.Word("met", 2, 3),
+                 N.Word("dr", 9, 10), N.Word("jones", 10, 11)]
+        whole, lost, twice = N.every_word("doctor smith met doctor jones", words, 20)
+        self.assertEqual([(w.text, w.start) for w in whole],
+                         [("doctor", 0), ("smith", 1), ("met", 2), ("doctor", 9), ("jones", 10)])
+        self.assertEqual((lost, twice), ([], 0))
+
+    def test_what_was_lost_between_two_other_spellings_is_told(self):
+        words = [N.Word("20", 2, 2.5), N.Word("30", 22, 22.5), N.Word("minutes", 22.5, 23)]
+        said = "twenty euros and the whole plan for thirty minutes"
+        self.assertEqual(" ".join(N.every_word(said, words, 30)[1]), said.removesuffix(" minutes"))
+
+    def test_a_chunk_of_ten_minutes_is_compared_as_a_whole(self):
+        said = ["the" if i % 4 == 0 else f"w{i}" for i in range(1500)]
+        words = [N.Word(w, i, i + 0.3) for i, w in enumerate(said[1001:])]
+        whole, lost, twice = N.every_word(" ".join(said), words, 600)
+        self.assertEqual((whole[1001:], len(lost), twice), (words, 1001, 0))
 
     def test_a_text_that_ends_too_early_costs_none_of_the_words_after_it(self):
         for said, got in (("we pay", "we pay 20 euros"), ("we pay", "we pay a lot of money we have"),
