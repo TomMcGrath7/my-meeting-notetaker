@@ -281,9 +281,15 @@ import Testing
 
         /// The app that carries the recording was away for a while. Is it in the next call now?
         mutating func comesBack(_ app: String, among all: [String]) {
+            let old = nextNow()
             next = nil
-            guard let other = event(of: app, among: all), !wentOn.contains(other.id), !isRecorded(other), hasBegun(other) else { return }
-            next = (app, other)
+            guard let other = event(of: app, among: all), !isRecorded(other), hasBegun(other) else {
+                // The calendar names no other one now, so what was asked before it went away still waits for an answer.
+                // After a "go on" without the app nothing does.
+                if !isLeft, old?.app == app { next = old }
+                return
+            }
+            if !wentOn.contains(other.id) { next = (app, other) }
         }
 
         // MARK: one thing happens
@@ -439,7 +445,7 @@ import Testing
                     stopQuestions += 1
                     if q.cause == .nextCall {
                         nextQuestions += 1
-                        about = eventsNow()
+                        about = eventsNow() + (nextNow().map { [$0.event] } ?? [])
                         if isLeft || context.app == nil {
                             check(hasMoved || DetectionRandomTests.apps.contains { mayHaveHeld($0) }, "an app joined too early")
                         } else if !hasMoved, carrying.count == 1, nextNow() == nil {
@@ -647,7 +653,9 @@ import Testing
                 guard recording != nil else { return }
                 // When the event is gone, so is the question about it.
                 if let event = next?.event, current(event) == nil { next = nil }
-                if let next = nextNow(), users[next.app] != nil, over[next.app] == nil, !isLeft || hasHeld(next.app) {
+                // Without an app, one that is never recorded does not join.
+                if let next = nextNow(), users[next.app] != nil, over[next.app] == nil,
+                   !isLeft || (hasHeld(next.app) && rule(next.app) != .never) {
                     check(stopQuestion?.cause == .nextCall, "the next call began without a question")
                 }
                 if stopQuestion == nil { check(nextCalls().isSubset(of: joined), "a call for the next meeting joined without a question") }
@@ -683,7 +691,7 @@ import Testing
             if isLeft, carrying.contains(where: { hasHeld($0) && rule($0) != .never }) { isLeft = false }
             guard !hasMoved, carrying.count == 1, let app = carrying.first else { return }
             if isLeft {
-                if users[app] != nil, !mayHaveHeld(app) { comesBack(app, among: Array(users.keys)) }
+                if users[app] != nil, !mayHaveHeld(app) || rule(app) == .never { comesBack(app, among: Array(users.keys)) }
             } else if stopQuestion == nil {
                 let isOver = isGone(app) && passed - max(lastUse(app), recordedSince) >= watcher.settings.letGo + 1e-6
                 check(!isOver, "the call is over and nobody is asked")
