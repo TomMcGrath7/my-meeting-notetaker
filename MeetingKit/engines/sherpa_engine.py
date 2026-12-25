@@ -20,7 +20,9 @@ from pathlib import Path
 RATE = 16000
 MODEL = "sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11"
 MODEL_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/%s.tar.bz2" % MODEL
-LANGUAGES = ["en", "nl", "de", "es", "fr", "it", "pt"]
+# The languages NVIDIA calls ready for use, and what the model calls them.
+LANGUAGES = {k: k for k in "en nl de es fr it pt tr ru ar hi ko uk pl sv cs no da bg fi hr sk hu ro et".split()}
+LANGUAGES.update(ja="ja-JP", vi="vi-VN", zh="zh-CN")
 
 QUIET = 0.0004  # Below this nothing is speech.
 LOUDER = 1.8  # Speech is so many times louder than the quietest moment of the last FLOOR blocks.
@@ -105,7 +107,7 @@ class Side:
             self.base = self.end - len(sound) / RATE
             self.stream, self.cut = self.model.create_stream(), 0
             if self.language:
-                self.stream.set_option("language", self.language)
+                self.stream.set_option("language", LANGUAGES.get(self.language, self.language))
         self.stream.accept_waveform(RATE, sound)
         self.listen()
         if self.end - self.loud_until > AFTER and not self.shown:
@@ -177,7 +179,7 @@ class Side:
 
 
 def serve(options, rows, say):
-    say(type="hello", version=1, name="sherpa-onnx nemotron-3.5-asr-streaming-0.6b int8 560ms", languages=LANGUAGES)
+    say(type="hello", version=1, name="sherpa-onnx nemotron-3.5-asr-streaming-0.6b int8 560ms", languages=sorted(LANGUAGES))
     sides, numpy, model, language = {}, None, None, None
     for row in rows:
         m = json.loads(row)
@@ -273,7 +275,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", required=True, help="the unpacked folder of " + MODEL)
     p.add_argument("--language", help="en, nl, de, es, ...; without it the model finds out")
-    p.add_argument("--threads", type=int, default=4)
+    p.add_argument("--threads", type=int, default=2, help="processor cores to use; more than 2 gains little and takes them from the call")
     p.add_argument("--self-test", action="store_true")
     options = p.parse_args()
     if options.self_test:

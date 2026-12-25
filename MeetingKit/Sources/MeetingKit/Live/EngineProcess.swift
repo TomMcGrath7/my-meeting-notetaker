@@ -143,6 +143,7 @@ public actor EngineProcess: LiveTranscriber {
     /// Lines from the engine that made no sense, for a test or a log.
     var rubbish: Int { child?.rubbish ?? 0 }
     var processID: Int32? { child?.pid }
+    var waiting: Int { queue.count }
 
     // MARK: starting
 

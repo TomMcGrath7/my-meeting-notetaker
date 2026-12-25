@@ -6,21 +6,32 @@ engine cannot touch the recording, and its memory is free again when the call en
 
 | File | What it is |
 |---|---|
-| `sherpa_engine.py` | sherpa-onnx with NVIDIA's streaming Nemotron 3.5 model: English, Dutch, German, Spanish and more, on the processor alone |
+| `sherpa_engine.py` | sherpa-onnx with NVIDIA's streaming Nemotron 3.5 model: English, Dutch, German, Spanish and 24 more languages, on the processor alone |
 | `fake_engine.py` | hears nothing and misbehaves on request; for the tests |
 
 ## Setting up `sherpa_engine.py`
 
+From the folder of this repo. It downloads 0.5 GB and takes 0.8 GB on the disk.
+
 ```bash
-python3 -m venv ~/.local/share/meetingkit/engine
-~/.local/share/meetingkit/engine/bin/pip install sherpa-onnx numpy
-cd ~/.local/share/meetingkit
-curl -LO https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11.tar.bz2
-tar xjf sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11.tar.bz2     # 0.7 GB
-~/.local/share/meetingkit/engine/bin/python sherpa_engine.py --model sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11 --self-test
+E=~/.local/share/meetingkit M=sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11
+python3 -m venv $E/engine
+$E/engine/bin/pip install sherpa-onnx numpy
+curl -L -o $E/model.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$M.tar.bz2
+tar xjf $E/model.tar.bz2 -C $E && rm $E/model.tar.bz2
+$E/engine/bin/python MeetingKit/engines/sherpa_engine.py --model $E/$M --self-test
 ```
 
-The self-test runs the recordings that come with the model, and silence, and says whether the engine works.
+The self-test takes about a minute. It runs silence, the hiss of a room and two of the recordings that come
+with the model, and ends with code 0 when the engine works.
+
+The engine needs 1 GB of memory while it runs. Its speed is what to look at on a new machine: two people who
+speak at the same time cost twice as much as one, and a side that is quiet costs almost nothing. When it cannot keep
+up, the transcript gets marked holes and the recording is not touched. `--threads` sets how many processor
+cores it uses (2).
+
+`Tests/MeetingKitTests/EngineSherpaTests.swift` measures word errors, delay and memory with your own
+recordings; how to start it is written at its top.
 
 ## The protocol, version 1
 
