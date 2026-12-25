@@ -1,0 +1,226 @@
+#if os(macOS)
+// The tap and its private device are written after Anarlog's `tools/meeting-capture` (`CallAudio.swift`), commit
+// 3756b2a4c7c2dc6d374704cf06a67b8f9d77d8c8, and how to recognise a microphone that delivers raw sound after
+// Meeting Transcriber (`MicRawArrayDetector.swift`, commit 03b7dd5fe81f76790cc6c9df60718df371d350a9).
+// MIT, see MeetingKit/THIRD_PARTY.md.
+
+import AVFoundation
+import CoreAudio
+import Foundation
+import MeetingKit
+
+public extension CallSound {
+    convenience init() { self.init(.thisMac) }
+}
+
+extension Machine {
+    static let thisMac = Machine(
+        microphone: openMicrophone, systemSound: openSystemSound,
+        mustAskForMicrophone: { Permission.microphone.state == .notAsked },
+        askForMicrophone: { await Permission.microphone.request() == .granted },
+        othersPlay: othersArePlaying,
+        systemSoundIsProven: { Permission.systemSound.state == .granted },
+        rememberSystemSound: { Permission.rememberSystemSound() },
+        now: { AVAudioTime.seconds(forHostTime: mach_absolute_time()) },
+        after: { seconds, queue, work in
+            if seconds > 0 {
+                queue.asyncAfter(deadline: .now() + seconds, execute: work)
+            } else {
+                queue.async(execute: work)
+            }
+        })
+}
+
+// MARK: - The two devices
+
+/// The microphone that is chosen in System Settings. It is read as it is, without Apple's voice processing,
+/// which makes everything else on the Mac quieter; the echo of the other side is dealt with in the core.
+@Sendable
+private func openMicrophone(io: DispatchQueue, hear: @escaping (Sound) -> Void,
+                            control: DispatchQueue, changed: @escaping (DeviceChange) -> Void) throws -> OpenedDevice {
+    func chosen() -> AudioObjectID? {
+        HAL.read(HAL.system, kAudioHardwarePropertyDefaultInputDevice, as: AudioObjectID(0))
+    }
+    guard let device = chosen(), device != kAudioObjectUnknown else {
+        throw FileProblem(sentence: "This Mac has no microphone. Connect one or a headset.")
+    }
+    let name = HAL.text(device, kAudioObjectPropertyName) ?? "unknown"
+    // A headset that is just leaving can still be the chosen one; asking it for sound may hang.
+    guard HAL.isOn(device, kAudioDevicePropertyDeviceIsAlive), HAL.hasInput(device),
+          let now = HAL.read(device, kAudioDevicePropertyNominalSampleRate, as: Float64(0)), now > 0 else {
+        throw FileProblem(sentence: "The microphone (\(name)) is not ready.")
+    }
+    let rate = Locked(now)
+    // Another program can change it to three raw channels at any time, so those are counted at every delivery.
+    let transport = HAL.read(device, kAudioDevicePropertyTransportType, as: UInt32(0))
+    let isBuiltIn = transport == kAudioDeviceTransportTypeBuiltIn
+    let failed = "The microphone (\(name)) could not be opened"
+    let close = try openReader(device, failed, io: io) { samples, channels, time in
+        hear(Sound(samples: samples, rate: rate.use { $0 }, time: time, isRawArray: isBuiltIn && channels == 3))
+    }
+    let watches = [
+        PropertyWatch(HAL.system, kAudioHardwarePropertyDefaultInputDevice, on: control) {
+            if chosen() != device { changed(.another) }
+        },
+        PropertyWatch(HAL.system, kAudioHardwarePropertyServiceRestarted, on: control) { changed(.another) },
+        // A Bluetooth headset changes its rate when its microphone is opened, and back when it is closed.
+        // Opening it again for that would go round in circles, so only the number is taken over.
+        PropertyWatch(device, kAudioDevicePropertyNominalSampleRate, on: control) {
+            if let new = HAL.read(device, kAudioDevicePropertyNominalSampleRate, as: Float64(0)), new > 0 {
+                rate.use { $0 = new }
+            }
+        },
+    ]
+    if chosen() != device { changed(.another) }   // it changed while we were not watching yet
+    return OpenedDevice(name: name) { withExtendedLifetime(watches) { close() } }
+}
+
+/// Everything the Mac plays, except this app.
+@Sendable
+private func openSystemSound(io: DispatchQueue, hear: @escaping (Sound) -> Void,
+                             control: DispatchQueue, changed: @escaping (DeviceChange) -> Void) throws -> OpenedDevice {
+    try openTap(leavingOut: HAL.thisApp().map { [$0] } ?? [], io: io, hear: hear, control: control, changed: changed)
+}
+
+/// A tap on the sound that programs play, inside a private device of its own. That device holds only the tap
+/// and no loudspeaker, so nothing is pulled out from under it when the owner changes to a headset.
+private func openTap(leavingOut programs: [AudioObjectID], io: DispatchQueue,
+                     hear: @escaping (Sound) -> Void,
+                     control: DispatchQueue, changed: @escaping (DeviceChange) -> Void) throws -> OpenedDevice {
+    func loudspeaker() -> AudioObjectID? {
+        HAL.read(HAL.system, kAudioHardwarePropertyDefaultOutputDevice, as: AudioObjectID(0))
+    }
+    let output = loudspeaker()
+    let failed = "The Mac's sound could not be tapped"
+    let id = UUID()
+    let wish = CATapDescription(monoGlobalTapButExcludeProcesses: programs)
+    wish.uuid = id
+    wish.name = "Meeting notes"
+    wish.isPrivate = true
+    wish.muteBehavior = CATapMuteBehavior.unmuted
+    var tap = AudioObjectID(kAudioObjectUnknown)
+    try check(AudioHardwareCreateProcessTap(wish, &tap), failed)
+    let madeTap = tap
+    var device = AudioObjectID(kAudioObjectUnknown)
+    do {
+        guard let format = HAL.read(madeTap, kAudioTapPropertyFormat, as: AudioStreamBasicDescription()),
+              isPlainFloat(format) else {
+            throw FileProblem(sentence: "The Mac's sound comes in a format this app does not know.")
+        }
+        let parts: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "Meeting notes",
+            kAudioAggregateDeviceUIDKey: "meetingkit.\(id.uuidString)",
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceTapAutoStartKey: true,
+            kAudioAggregateDeviceTapListKey: [
+                [kAudioSubTapUIDKey: id.uuidString, kAudioSubTapDriftCompensationKey: true]
+            ],
+        ]
+        try check(AudioHardwareCreateAggregateDevice(parts as CFDictionary, &device), failed)
+        let madeDevice = device
+        let close = try openReader(madeDevice, failed, io: io) { samples, _, time in
+            hear(Sound(samples: samples, rate: format.mSampleRate, time: time))
+        }
+        let watches = [
+            PropertyWatch(HAL.system, kAudioHardwarePropertyDefaultOutputDevice, on: control) {
+                if loudspeaker() != output { changed(.another) }
+            },
+            PropertyWatch(HAL.system, kAudioHardwarePropertyServiceRestarted, on: control) { changed(.another) },
+            PropertyWatch(madeTap, kAudioTapPropertyFormat, on: control) {
+                let new = HAL.read(madeTap, kAudioTapPropertyFormat, as: AudioStreamBasicDescription())
+                if new?.mSampleRate != format.mSampleRate { changed(.newRate) }
+            },
+        ]
+        if loudspeaker() != output { changed(.another) }   // it changed while we were not watching yet
+        return OpenedDevice(name: "the Mac's sound") {
+            withExtendedLifetime(watches) { close() }
+            _ = AudioHardwareDestroyAggregateDevice(madeDevice)
+            _ = AudioHardwareDestroyProcessTap(madeTap)
+        }
+    } catch {
+        if device != kAudioObjectUnknown { _ = AudioHardwareDestroyAggregateDevice(device) }
+        _ = AudioHardwareDestroyProcessTap(madeTap)
+        throw error
+    }
+}
+
+/// Lets a device deliver to `io` (samples of one channel, how many channels there were, the time of the first
+/// sample) and returns what ends that. After it nothing more arrives.
+private func openReader(_ device: AudioObjectID, _ failed: String, io: DispatchQueue,
+                        hear: @escaping ([Float], Int, Double) -> Void) throws -> () -> Void {
+    var made: AudioDeviceIOProcID?
+    try check(AudioDeviceCreateIOProcIDWithBlock(&made, device, io) { _, sound, time, _, _ in
+        let stamp = time.pointee
+        guard stamp.mFlags.contains(.hostTimeValid) else { return }
+        let (samples, channels) = oneChannel(sound)
+        if !samples.isEmpty { hear(samples, channels, AVAudioTime.seconds(forHostTime: stamp.mHostTime)) }
+    }, failed)
+    guard let reader = made else { throw FileProblem(sentence: "\(failed).") }
+    do { try check(AudioDeviceStart(device, reader), failed) } catch {
+        _ = AudioDeviceDestroyIOProcID(device, reader)
+        throw error
+    }
+    return {
+        _ = AudioDeviceStop(device, reader)
+        _ = AudioDeviceDestroyIOProcID(device, reader)
+        io.sync {}   // a last delivery may still be on its way
+    }
+}
+
+private func isPlainFloat(_ format: AudioStreamBasicDescription) -> Bool {
+    format.mFormatID == kAudioFormatLinearPCM && format.mFormatFlags & kAudioFormatFlagIsFloat != 0
+        && format.mBitsPerChannel == 32 && format.mSampleRate > 0
+}
+
+/// One channel out of what a device delivers, as a copy: the memory belongs to Core Audio. And how many there
+/// were, in all its streams.
+/// Two channels are mixed. Of more, the first is taken: the others may be echo references or empty inputs of
+/// an interface, and mixing them in makes the voice quieter or loses it.
+func oneChannel(_ list: UnsafePointer<AudioBufferList>) -> (samples: [Float], channels: Int) {
+    let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: list))
+    guard let buffer = buffers.first(where: { $0.mData != nil && $0.mDataByteSize > 0 }),
+          let data = buffer.mData else { return ([], 0) }
+    let channels = max(1, Int(buffer.mNumberChannels))
+    let frames = Int(buffer.mDataByteSize) / MemoryLayout<Float>.size / channels
+    let samples = data.assumingMemoryBound(to: Float.self)
+    let one = (0..<frames).map { frame -> Float in
+        let first = samples[frame * channels]
+        let value = channels == 2 ? (first + samples[frame * 2 + 1]) / 2 : first
+        return value.isFinite ? value : 0
+    }
+    return (one, buffers.reduce(0) { $0 + Int($1.mNumberChannels) })
+}
+
+/// Whether a program other than this one plays something, be it silence.
+@Sendable
+private func othersArePlaying() -> Bool {
+    let own = HAL.thisApp()
+    return (HAL.list(HAL.system, kAudioHardwarePropertyProcessObjectList) ?? []).contains {
+        $0 != own && HAL.isOn($0, kAudioProcessPropertyIsRunningOutput)
+    }
+}
+
+// MARK: - Trying out the permission
+
+/// The only way to learn whether system sound may be recorded: play a short sound and listen for it. Doing so
+/// for the first time also makes macOS ask. May take seconds, so never on the main thread.
+/// Nil when it could not be tried.
+func systemSoundIsHeard() -> Bool? {
+    let heard = Locked(false)
+    let io = DispatchQueue(label: "meetingkit.sound.test")
+    let control = DispatchQueue(label: "meetingkit.sound.test.control")
+    guard let tap = try? openTap(leavingOut: [], io: io, hear: { sound in
+        if sound.samples.contains(where: { $0 != 0 }) { heard.use { $0 = true } }
+    }, control: control, changed: { _ in }) else { return nil }
+    defer { tap.close() }
+    let tick = URL(fileURLWithPath: "/System/Library/Sounds/Tink.aiff")
+    guard let player = try? AVAudioPlayer(contentsOf: tick), player.play() else { return nil }
+    return withExtendedLifetime(player) {
+        for _ in 0..<30 {
+            if heard.use({ $0 }) { return true }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        return false
+    }
+}
+#endif

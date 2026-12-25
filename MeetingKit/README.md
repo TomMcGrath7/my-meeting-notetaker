@@ -156,3 +156,28 @@ for action in watcher.handle(.micUsers(users), at: now) { ... }   // also .tick 
 Events come from any `CalendarSource`. `ICSCalendar` reads `.ics` files, with repeating events and time
 zones; what it cannot read is in `problems` as plain sentences, which should be shown. `JoinLink` finds the
 link to a call in an event and only knows the services in its list; a link it does not know counts as none.
+
+## What macOS asks for
+
+| Permission | What for | Without it |
+|---|---|---|
+| Microphone | your side of the call | only the other side is recorded |
+| System audio recording | the other side of the call | only your voice is recorded |
+| Calendars, full access | asking about a call when it begins, its title and its guests | calls are still noticed by the microphone |
+
+macOS does not tell an app whether system sound was refused; it delivers silence. Until this build of the app has
+heard something once, it therefore says so when another program plays for 20 seconds and nothing is heard. The other
+side is everything the Mac plays, music too.
+
+While macOS is still asking for the microphone, the other side is recorded already.
+
+A call app can make the Mac's own microphone very quiet for every other program (Apple's voice processing). The app
+then makes your voice louder again, says so once in each recording, and the room is louder with it. A headset avoids
+this.
+
+`swift test` checks the rules of `MeetingMac` with pretend devices, on Linux too. The files that talk to macOS itself
+(`SoundDevices.swift` and what stands behind `#if os(macOS)`) have no test here: try them with a real call.
+
+If macOS asks for everything again after each build, see
+[Signing.md](Sources/MeetingMac/Signing.md). What was taken from other projects is in
+[THIRD_PARTY.md](THIRD_PARTY.md).
