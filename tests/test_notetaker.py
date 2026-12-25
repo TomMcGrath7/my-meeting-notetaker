@@ -2515,8 +2515,9 @@ class TestRunWithASecondRecording(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)
             (tmp / "c.json").write_text("{}")
+            (tmp / "a.m4a").write_bytes(b"sound")       # the first one is there: only the second is missing
             args = N.build_parser().parse_args([
-                "run", "a.m4a", "--second", str(tmp / "nope.m4a"),
+                "run", str(tmp / "a.m4a"), "--second", str(tmp / "nope.m4a"),
                 "--config", str(tmp / "c.json"), "--out-dir", str(tmp / "out")])
             with mock.patch.object(N, "to_wav16k") as wav, \
                     self.assertRaises(SystemExit) as cm:
