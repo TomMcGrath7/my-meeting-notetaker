@@ -1,7 +1,7 @@
 # The first try on a Mac
 
-All of this builds on a Mac (25 December 2026, macOS 26.4, Swift 6.2), but nobody has started it or seen the app
-on a screen. So go step by step, the smallest thing that can fail first, and stop at the first step that does not do
+All of this builds on a Mac and passes its tests there (25 December 2026, macOS 26.4, Swift 6.2). But nobody has
+started the app or seen it on a screen, and no test uses a real microphone, call or calendar. So go step by step, the smallest thing that can fail first, and stop at the first step that does not do
 what "Good" says. Steps 1 to 6 take about half an hour. You need an Apple Silicon Mac with macOS 14.4 or newer.
 
 Every block is one paste into Terminal and starts with `cd ~/GitHub/my-meeting-notetaker`. **Change this line if
@@ -208,15 +208,16 @@ claude mcp list
 ## What was tested, and what was not
 
 As of 25 December 2026. "Tested" means that all parts together were built on Linux and passed the whole suite there
-(`scripts/swift_test.sh`). On a Mac all of it was built once, on that day, and nothing was started.
+(`scripts/swift_test.sh`). On a Mac the same suite passed on that day, but for one test that was left out because it looks
+at which programs use the microphone (`watchRunsUntilCtrlC`).
 
 | Part | On Linux | On a Mac |
 |---|---|---|
-| Files of a meeting, calendar, when to ask and to stop | tested | builds, never run |
-| Recording to files, live transcript, starting the engine | tested, with simulated calls | builds, never run |
+| Files of a meeting, calendar, when to ask and to stop | tested | tested |
+| Recording to files, live transcript, starting the engine | tested, with simulated calls | tested, with simulated calls |
 | `sherpa_engine.py` | run with real recordings; too slow for two people at once on a busy machine | never |
-| Summaries, search, `meetings`, the server for agents | tested with made-up answers; no real model yet | builds, never run |
-| `Director`, settings, `watch`, `record`, `import` | tested, with simulated calls | builds, never run |
-| Microphone, sound of the Mac, calendar, permissions | their rules are tested; the code that talks to macOS cannot be built there | builds, never run |
+| Summaries, search, `meetings`, the server for agents | tested with made-up answers; no real model yet | the same |
+| `Director`, settings, `watch`, `record`, `import` | tested, with simulated calls | tested, with simulated calls |
+| Microphone, sound of the Mac, calendar, permissions | their rules are tested; the code that talks to macOS cannot be built there | the rules are tested, the rest builds; never tried with real sound, a real calendar or a real question from macOS |
 | The app: menu, question, live window, settings | cannot be built there | builds, never run |
-| `build_meetings_app.sh` | read by a checker for shell scripts, never run to the end | never |
+| `build_meetings_app.sh` | read by a checker for shell scripts | ran to the end without `--install` |
