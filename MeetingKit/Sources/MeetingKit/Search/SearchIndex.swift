@@ -57,20 +57,23 @@ public actor SearchIndex {
 
     /// Catches up with the folder of meetings.
     @discardableResult
-    public func update() async throws -> Update { try await use { db, update in try update ?? self.standing(db) } }
+    public func update() async throws -> Update { try await use { db, update in try update ?? self.halfWay(db) } }
 
     public func search(_ query: SearchQuery) async throws -> SearchResults {
         try await use { db, update in
             var out = SearchResults()
             if let db { out = try self.find(query, db) }
-            let now = try update ?? self.standing(db)
-            out.problems = now.problems
-            if update == nil {
-                let all = try self.store.ids().count
-                out.problems.insert("Another program is working on the search index, which holds \(now.meetings) of \(all) meetings so far. Some text may be missing.", at: 0)
-            }
+            out.problems = try (update ?? self.halfWay(db)).problems
             return out
         }
+    }
+
+    /// What can be searched while another program works on the index.
+    private func halfWay(_ db: SQLite?) throws -> Update {
+        var now = try standing(db)
+        let all = try store.ids().count
+        now.problems.insert("Another program is working on the search index, which holds \(now.meetings) of \(all) meetings so far. Some text may be missing.", at: 0)
+        return now
     }
 
     // MARK: one at a time
@@ -85,10 +88,15 @@ public actor SearchIndex {
                 return try FileLock(file.appendingPathExtension("lock"))
             }
             var waited = 0.0
-            while !lock.tryLock() {
+            while !lock.tryLock(LOCK_EX) {
                 if waited >= patience {
-                    // The other program may be making the index anew right now: what cannot be read is not there yet.
-                    do { return try work(readable(), nil) } catch is SQLiteError { return try work(nil, nil) }
+                    // The other program throws nothing away while this lock is held, and what it is throwing away is not read.
+                    let reading = try reader()
+                    guard reading.tryLock(LOCK_SH) else { return try work(nil, nil) }
+                    return try withExtendedLifetime(reading) {
+                        // It may be making the index anew right now: what cannot be read is not there yet.
+                        do { return try work(readable(), nil) } catch is SQLiteError { return try work(nil, nil) }
+                    }
                 }
                 try await Task.sleep(for: .milliseconds(20))
                 waited += 0.02
@@ -100,8 +108,14 @@ public actor SearchIndex {
                     return try work(db, catchUp(db))
                 } catch let e as SQLiteError where Self.isDamage(e) {
                     open = nil
-                    for end in ["", "-wal", "-shm", "-journal"] { try? FileManager.default.removeItem(atPath: file.path + end) }
-                    let db = try opened()
+                    // SQLite makes its helper files by their name. A reader that still had the old index open would
+                    // put its own beside the new one, so wait for it. One search takes a moment.
+                    let reading = try reader()
+                    while !reading.tryLock(LOCK_EX) { usleep(20_000) }
+                    let db = try withExtendedLifetime(reading) {
+                        for end in ["", "-wal", "-shm", "-journal"] { try? FileManager.default.removeItem(atPath: file.path + end) }
+                        return try opened()
+                    }
                     return try work(db, catchUp(db))
                 }
             }
@@ -110,6 +124,9 @@ public actor SearchIndex {
             throw FileProblem(sentence: "The search index \(file.path) cannot be used: \(why). Free some disk space, or set MEETINGS_CACHE to a folder that can be written.")
         }
     }
+
+    /// Shared by all who read without the first lock, and alone for the one who throws the files away.
+    private func reader() throws -> FileLock { try Self.reaching { try FileLock(file.appendingPathExtension("reading")) } }
 
     /// For the steps before SQLite has the file, so that one sentence covers them all.
     private static func reaching<T>(_ step: () throws -> T) throws -> T {
@@ -382,5 +399,5 @@ private final class FileLock {
 
     deinit { close(fd) }
 
-    func tryLock() -> Bool { flock(fd, LOCK_EX | LOCK_NB) == 0 }
+    func tryLock(_ way: Int32) -> Bool { flock(fd, way | LOCK_NB) == 0 }
 }

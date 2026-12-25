@@ -50,9 +50,9 @@ func sentence(_ call: () async throws -> Any) async -> String {
         #expect(!fake.requests.contains { $0.path == "/api/chat" })
     }
 
-    /// 20,000 characters, 4,000 tokens for most models. A server with a window of 4096 drops the beginning and says 4096;
-    /// one that has read the text before may say 700. The answer stays, and the reader is told.
-    @Test(arguments: [(4000, nil), (4096, "counted only 4096 tokens"), (700, "counted only 700 tokens"), (0, "did not say how much"), (nil, "did not say how much")] as [(Int?, String?)])
+    /// 20,000 characters, 4,000 tokens for most models. A server with a window of 4096 drops the beginning and says 4096, or
+    /// 4092 when it keeps room to go on; one that has read the text before may say 700. The answer stays, and the reader is told.
+    @Test(arguments: [(4000, nil), (4096, "counted only 4096 tokens"), (4092, "counted only 4092 tokens"), (4091, nil), (700, "counted only 700 tokens"), (0, "did not say how much"), (nil, "did not say how much")] as [(Int?, String?)])
     func aCountThatDoesNotFitIsADoubtAndNoError(read: Int?, doubt: String?) async throws {
         let fake = FakeOllama.server { r, _ in
             guard let read else { return FakeServer.reply(#"{"message":{"content":"ok"},"done":true}"# + "\n") }
@@ -63,10 +63,12 @@ func sentence(_ call: () async throws -> Any) async -> String {
         if let doubt { #expect(reply.doubt?.contains(doubt) == true, "\(reply)") } else { #expect(reply.doubt == nil) }
     }
 
-    /// Nothing is left for the answer then, so the prompt was longer: that is certain.
-    @Test func aPromptThatFillsTheWindowWasCut() async throws {
+    /// Nothing is left for the answer then, so the prompt was longer. Some servers cut it a little shorter than the window.
+    @Test(arguments: [0, 1, 4, 64])
+    func aPromptThatFillsTheWindowWasCut(left: Int) async throws {
         let fake = FakeOllama.server { r, _ in
-            FakeOllama.stream(.init(text: "ok", read: (r.json["options"] as? [String: Any])?["num_ctx"] as? Int), to: r)
+            let window = (r.json["options"] as? [String: Any])?["num_ctx"] as? Int
+            return FakeOllama.stream(.init(text: "ok", read: window.map { $0 - left }), to: r)
         }
         let model = try await open(fake)
         await #expect(throws: PromptTooLong.self) { try await model.complete(system: "", user: "u", maxTokens: 100) }

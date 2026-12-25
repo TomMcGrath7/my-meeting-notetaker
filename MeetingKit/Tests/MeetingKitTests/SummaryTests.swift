@@ -373,6 +373,18 @@ private let goodAnswer = """
         #expect(await sentence { try await Summariser(model: tiny).summarise(self.facts(), talk) }.contains("too small for this meeting"))
     }
 
+    /// The server gives less than it promised, and the whole meeting would fit into half of the promise too.
+    @Test func aPromptThatWasRefusedIsNotSentASecondTime() async throws {
+        let model = ScriptedModel { call, n in
+            if estimatedTokens(call.user) > 3000 { throw PromptTooLong("too long") }
+            return Self.honest(call, n)
+        }
+        let summary = try await Summariser(model: model).summarise(facts(), Array(longTalk.prefix(200)))
+        let first = model.calls[0].user
+        #expect(first.contains("[200]") && model.calls.filter { $0.user == first }.count == 1)
+        #expect(summary.actions.count == 2)
+    }
+
     @Test func endlessNotesOfTheOwnerDoNotCrowdOutTheMeeting() async throws {
         let model = ScriptedModel(contextTokens: 8192) { _, _ in ModelReply(text: goodAnswer) }
         let summary = try await Summariser(model: model).summarise(facts(), talk, notes: String(repeating: "remember this. ", count: 5000))

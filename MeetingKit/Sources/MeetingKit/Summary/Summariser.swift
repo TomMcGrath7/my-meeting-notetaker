@@ -76,10 +76,13 @@ public struct Summariser: Sendable {
             do {
                 return try await Attempt(model: model, room: room, meeting: meeting, lines: lines, notes: notes,
                                          language: wanted ?? "the language most of the transcript is in", progress: progress).run()
-            } catch let problem as PromptTooLong {
+            } catch {
                 // The estimate was too low for this text, or the server gave less than it promised.
-                room /= 2
-                if room < 2048 { throw problem }
+                let whole = error as? RefusedWhole
+                guard let problem = whole?.problem ?? (error as? PromptTooLong) else { throw error }
+                guard room / 2 >= 2048 else { throw problem }
+                // With more room than the refused text has tokens, the same text would go out once more.
+                room = max(2048, min(room / 2, whole?.tokens ?? room))
                 progress("The text did not fit. Trying again in smaller parts.")
             }
         }
@@ -89,6 +92,12 @@ public struct Summariser: Sendable {
         if let language { return MeetingLanguage.named(language) ?? .en }
         return MeetingLanguage.detect(lines.map(\.text)) ?? .en
     }
+}
+
+/// A meeting that was sent in one piece and did not fit.
+private struct RefusedWhole: Error {
+    let problem: PromptTooLong
+    let tokens: Int
 }
 
 /// One go at a summary, with a given number of tokens for each call.
@@ -127,10 +136,15 @@ private struct Attempt {
         let pieces = SummaryPrompt.pieces(lines, largest: budget / 3)
         func text(_ part: Range<Int>) -> String { pieces[part].map { $0.text + "\n" }.joined() }
         var summary: Summary
-        if pieces.reduce(0, { $0 + $1.tokens }) <= budget {
+        let tokens = pieces.reduce(0) { $0 + $1.tokens }
+        if tokens <= budget {
             progress("Writing the summary.")
             // Not all lines: one without a word was not shown to the model.
-            summary = try await ask(prompt.whole(text(pieces.indices)), reader(Set(pieces.compactMap(\.line))))
+            do {
+                summary = try await ask(prompt.whole(text(pieces.indices)), reader(Set(pieces.compactMap(\.line))))
+            } catch let problem as PromptTooLong {
+                throw RefusedWhole(problem: problem, tokens: tokens)
+            }
         } else {
             let parts = SummaryPrompt.parts(pieces, budget: budget)
             var found: [Notes] = []

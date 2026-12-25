@@ -327,7 +327,9 @@ final class SearchBench {
         let fd = open(b.file.path + ".lock", O_RDWR)
         #expect(flock(fd, LOCK_EX) == 0)
         let results = try await SearchIndex(store: b.store, file: b.file, patience: 0.05).search(SearchQuery("needle"))
+        let update = try await SearchIndex(store: b.store, file: b.file, patience: 0.05).update()
         close(fd)
+        #expect(update.meetings == 1 && update.problems == results.problems)
         #expect(results.hits.map(\.title) == ["Call"])
         #expect(results.problems.first?.contains("holds 1 of 2 meetings so far. Some text may be missing.") == true)
         #expect(try await b.find("needle").count == 2)
@@ -349,6 +351,23 @@ final class SearchBench {
         #expect(results.hits.isEmpty && results.problems.first?.contains("holds 0 of 1 meetings so far") == true, "\(results)")
         #expect((try? Data(contentsOf: b.file)) == before)
         #expect(try await b.find("needle").count == 1)
+    }
+
+    /// SQLite makes its helper files by their name, so those of a reader of the old index would land beside the new one.
+    @Test func anOldIndexIsNotThrownAwayWhileSomebodyReadsIt() async throws {
+        let b = SearchBench()
+        try b.add("Call", [("Me", "needle")])
+        _ = try await b.index.update()
+        try SQLite(b.file).run("PRAGMA user_version = 99")
+        let fd = open(b.file.path + ".reading", O_RDWR | O_CREAT, 0o600)
+        #expect(flock(fd, LOCK_SH) == 0)
+        let store = b.store, file = b.file
+        async let found = SearchIndex(store: store, file: file).search(SearchQuery("needle")).hits.count
+        try await Task.sleep(for: .milliseconds(300))
+        let versions = try SQLite(file, readOnly: true).rows("PRAGMA user_version") { $0.int(0) }
+        close(fd)
+        #expect(versions == [99])
+        #expect(try await found == 1)
     }
 
     @Test func aPlaceThatCannotBeWrittenIsSaid() async throws {
