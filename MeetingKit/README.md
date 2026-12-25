@@ -194,7 +194,7 @@ no database: any program may read these files at any time, also while a call run
   transcript.md           the same for reading; made from transcript.jsonl
   transcript.live.jsonl   what was shown during the call, once a more careful transcript has replaced it
   summary.md              the summary
-  notes.md                what the owner typed; the app never writes to it after creating it
+  notes.md                what the owner typed, in the live window or with any editor; nothing else writes to it
   audio/me.wav            the microphone, 16 kHz, 16 bit
   audio/them.wav          what the Mac played: the other people
   audio/mixed.wav         one recording of everybody, for a meeting that `meetings import` brought in
