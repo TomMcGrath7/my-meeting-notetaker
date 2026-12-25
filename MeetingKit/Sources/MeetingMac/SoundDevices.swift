@@ -64,6 +64,11 @@ private func openMicrophone(io: DispatchQueue, hear: @escaping (Sound) -> Void,
     let close = try openReader(device, failed, io: io) { samples, channels, time in
         hear(Sound(samples: samples, rate: rate.use { $0 }, time: time, isRawArray: isBuiltIn && channels == 3))
     }
+    func takeRate() {
+        if let new = HAL.read(device, kAudioDevicePropertyNominalSampleRate, as: Float64(0)), new > 0 {
+            rate.use { $0 = new }
+        }
+    }
     let watches = [
         PropertyWatch(HAL.system, kAudioHardwarePropertyDefaultInputDevice, on: control) {
             if chosen() != device { changed(.another) }
@@ -71,13 +76,11 @@ private func openMicrophone(io: DispatchQueue, hear: @escaping (Sound) -> Void,
         PropertyWatch(HAL.system, kAudioHardwarePropertyServiceRestarted, on: control) { changed(.another) },
         // A Bluetooth headset changes its rate when its microphone is opened, and back when it is closed.
         // Opening it again for that would go round in circles, so only the number is taken over.
-        PropertyWatch(device, kAudioDevicePropertyNominalSampleRate, on: control) {
-            if let new = HAL.read(device, kAudioDevicePropertyNominalSampleRate, as: Float64(0)), new > 0 {
-                rate.use { $0 = new }
-            }
-        },
+        PropertyWatch(device, kAudioDevicePropertyNominalSampleRate, on: control) { takeRate() },
     ]
-    if chosen() != device { changed(.another) }   // it changed while we were not watching yet
+    // They may have changed while we were not watching yet.
+    takeRate()
+    if chosen() != device { changed(.another) }
     return OpenedDevice(name: name) { withExtendedLifetime(watches) { close() } }
 }
 
@@ -130,8 +133,12 @@ private func openTap(withThisApp: Bool, io: DispatchQueue, hear: @escaping (Soun
         let close = try openReader(madeDevice, failed, io: io) { samples, _, time in
             hear(Sound(samples: samples, rate: format.mSampleRate, time: time))
         }
-        // Core Audio may know this app only since it opened something, so just now. A running tap can be changed.
-        if !withThisApp, own == nil, let known = HAL.thisApp() {
+        // Core Audio may know this app only since it opened or played something, so from now on or later. A running
+        // tap can be changed. All of this happens on `control`.
+        let isSettled = Locked(withThisApp || own != nil)
+        func leaveThisAppOut() {
+            guard !isSettled.use({ $0 }), let known = HAL.thisApp() else { return }
+            isSettled.use { $0 = true }
             var better = wish(leavingOut: known)
             var address = HAL.property(kAudioTapPropertyDescription)
             let status = withUnsafeMutablePointer(to: &better) {
@@ -150,9 +157,11 @@ private func openTap(withThisApp: Bool, io: DispatchQueue, hear: @escaping (Soun
                 if loudspeaker() != output { changed(.another) }
             },
             PropertyWatch(HAL.system, kAudioHardwarePropertyServiceRestarted, on: control) { changed(.another) },
+            PropertyWatch(HAL.system, kAudioHardwarePropertyProcessObjectList, on: control) { leaveThisAppOut() },
             PropertyWatch(madeTap, kAudioTapPropertyFormat, on: control) { if !isAsItWas() { changed(.newRate) } },
         ]
         // They may have changed while we were not watching yet.
+        leaveThisAppOut()
         if loudspeaker() != output { changed(.another) }
         if !isAsItWas() { changed(.newRate) }
         return OpenedDevice(name: "the Mac's sound") {
