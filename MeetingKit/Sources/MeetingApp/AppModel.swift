@@ -54,6 +54,8 @@ final class AppModel: ObservableObject {
             recording = now
             // Without a folder there is nothing to write into: it is not there yet, or nothing was recorded.
             if let id = now.meeting, let files = try? director.store.files(id) { notes.open(files.notes) } else { notes.close() }
+            // It may stop by itself, and a meeting without any sound is only kept when there are notes in it.
+            if now.phase == .stopping { notes.save() }
         } else if case .starting(let title) = new.phase {
             // What is typed from now on is about the new meeting, not about the one before.
             if recording.phase != .starting {
@@ -64,8 +66,20 @@ final class AppModel: ObservableObject {
             if recording.title != title { recording.title = title }
         } else if recording.meeting == nil {
             if recording.phase != .idle { recording = RecordingState() }
+        } else if case .question = new.phase, recording.phase != .stopped {
+            // The next call asks while the last words of this one may still be written down.
+            if recording.phase != .stopping {
+                notes.save()
+                recording.phase = .stopping
+            }
         } else if recording.phase != .stopped {
             recording.phase = .stopped
+            // Without any sound it was thrown away with its folder. The state that says so may have been skipped.
+            if let id = recording.meeting, let files = try? director.store.files(id),
+               !FileManager.default.fileExists(atPath: files.folder.path) {
+                notes.close()
+                recording = RecordingState()
+            }
         }
         if new.isRecording || new.work != nil {
             power.keepAwake("A meeting is being recorded or summarised")

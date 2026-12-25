@@ -13,6 +13,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var live: LiveWindow?
     private var settings: SettingsWindow?
     private var isQuitting = false
+    /// While a question about quitting is open.
+    private var isAsking = false
+    private var startsAgain = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.mainMenu = Self.mainMenu()
@@ -29,7 +32,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Opened again while it runs: perhaps the notch of the screen hides the item in the menu bar.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        settings?.show()
+        // While it still writes down the last words: then a new copy starts as soon as this one is done.
+        if isQuitting { startsAgain = true } else { settings?.show() }
         return false
     }
 
@@ -41,6 +45,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if isQuitting { return .terminateLater }
+        if isAsking {
+            sender.activate(ignoringOtherApps: true)
+            return .terminateCancel
+        }
+        isAsking = true
+        defer { isAsking = false }
         if !model.notes.save() {
             let alert = NSAlert()
             alert.messageText = "Your notes are not saved"
@@ -63,13 +73,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
         }
         isQuitting = true
+        model.notes.lock()
         let change = settings?.save(), model = model
         Task {
             await change?.value
             // Up to half a minute, for the last words.
             await model.director.quit()
-            // What was typed meanwhile.
-            model.notes.save()
+            // The new copy waits in main.swift until this one has ended.
+            if startsAgain {
+                _ = try? Process.run(URL(fileURLWithPath: "/usr/bin/open"), arguments: ["-n", Bundle.main.bundlePath])
+            }
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

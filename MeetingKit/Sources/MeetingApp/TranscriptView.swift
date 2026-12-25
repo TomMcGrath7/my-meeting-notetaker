@@ -5,6 +5,7 @@ import SwiftUI
 
 /// The transcript as text that can be selected and copied, with what is being said right now in grey at its end.
 struct TranscriptView: NSViewRepresentable {
+    let meeting: MeetingID?
     let lines: [TranscriptLine]
     let open: [AudioChannel: String]
 
@@ -14,6 +15,9 @@ struct TranscriptView: NSViewRepresentable {
         let scroll = NSTextView.scrollableTextView()
         if let view = scroll.documentView as? NSTextView {
             view.isEditable = false
+            // Asked for once, and the view works with the older of its two text engines. That one knows how high the
+            // whole text is, not only the part that is seen, so its end is where it says.
+            _ = view.layoutManager
             view.textContainerInset = NSSize(width: 4, height: 6)
             view.setAccessibilityLabel("Transcript")
         }
@@ -22,7 +26,7 @@ struct TranscriptView: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        context.coordinator.write(lines, open, into: scroll)
+        context.coordinator.write(lines, open, of: meeting, into: scroll)
     }
 }
 
@@ -33,19 +37,28 @@ final class TranscriptPage: NSObject {
     private var lines: [TranscriptLine] = []
     private var open: [AudioChannel: String] = [:]
     private var pieces: [Piece] = []
+    private var meeting: MeetingID?
     private var follows = true
     /// While the page is moved from here and not by the owner.
     private var isWriting = false
 
     func watch(_ scroll: NSScrollView) {
-        // The wheel, the bar at the side and the keyboard all move the part that is seen.
+        let center = NotificationCenter.default
+        // The wheel, the trackpad and the bar at the side.
+        center.addObserver(self, selector: #selector(hasScrolled), name: NSScrollView.didLiveScrollNotification, object: scroll)
+        // The keyboard. The page also moves when the window or the text gets another size: that is not the owner.
         scroll.contentView.postsBoundsChangedNotifications = true
-        NotificationCenter.default.addObserver(self, selector: #selector(hasScrolled(_:)),
-                                               name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+        center.addObserver(self, selector: #selector(hasMoved), name: NSView.boundsDidChangeNotification, object: scroll.contentView)
     }
 
     @objc private func hasScrolled(_ notification: Notification) {
-        guard !isWriting, let scroll = (notification.object as? NSClipView)?.enclosingScrollView else { return }
+        guard let scroll = notification.object as? NSScrollView else { return }
+        follows = Self.isAtEnd(scroll)
+    }
+
+    @objc private func hasMoved(_ notification: Notification) {
+        guard !isWriting, NSApplication.shared.currentEvent?.type == .keyDown,
+              let scroll = (notification.object as? NSClipView)?.enclosingScrollView, Self.isInUse(scroll) else { return }
         follows = Self.isAtEnd(scroll)
     }
 
@@ -54,15 +67,23 @@ final class TranscriptPage: NSObject {
         return scroll.documentVisibleRect.maxY >= view.frame.maxY - 40
     }
 
-    func write(_ lines: [TranscriptLine], _ open: [AudioChannel: String], into scroll: NSScrollView) {
+    /// Whether what the owner types goes to the transcript.
+    private static func isInUse(_ scroll: NSScrollView) -> Bool {
+        guard let window = scroll.window, window.isKeyWindow else { return false }
+        return window.firstResponder === scroll.documentView
+    }
+
+    func write(_ lines: [TranscriptLine], _ open: [AudioChannel: String], of meeting: MeetingID?, into scroll: NSScrollView) {
+        if meeting != self.meeting {
+            self.meeting = meeting
+            follows = true
+        }
         guard lines != self.lines || open != self.open,
               let view = scroll.documentView as? NSTextView, let storage = view.textStorage else { return }
         self.lines = lines
         self.open = open
         isWriting = true
         defer { isWriting = false }
-        // Another recording begins.
-        if lines.isEmpty { follows = true }
 
         let new = Piece.all(lines, open)
         var same = 0, start = 0
@@ -74,7 +95,8 @@ final class TranscriptPage: NSObject {
         for piece in new[same...] { rest.append(piece.styled) }
         storage.replaceCharacters(in: NSRange(location: start, length: storage.length - start), with: rest)
         pieces = new
-        guard follows else { return }
+        // Whoever selects something wants to read or copy it, until they go on in another window.
+        guard follows, view.selectedRange().length == 0 || !Self.isInUse(scroll) else { return }
         // First its new height, else the end is not where it will be.
         if let container = view.textContainer { view.layoutManager?.ensureLayout(for: container) }
         view.scrollRangeToVisible(NSRange(location: storage.length, length: 0))

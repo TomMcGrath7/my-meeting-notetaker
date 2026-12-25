@@ -13,8 +13,12 @@ final class Notes: ObservableObject {
     @Published private(set) var problem: String?
     /// False until there is a meeting to write for.
     @Published private(set) var isOpen = false
+    /// The app quits: what is typed from now on might not be saved any more.
+    @Published private(set) var isLocked = false
 
     private var file: URL?
+    /// Whose notes are still in the field because they could not be saved when that meeting was closed.
+    private var leftFrom: URL?
     /// What the file held when it was last read or written.
     private var saved = ""
     private var timer: Task<Void, Never>?
@@ -22,31 +26,41 @@ final class Notes: ObservableObject {
     /// Goes over to the notes of another meeting. What its file holds already is shown, and stays.
     func open(_ url: URL) {
         guard url != file else { return }
-        // Notes that could not be saved for the meeting before come along: better in the wrong place than lost.
-        let left = save() ? "" : text + "\n\n"
+        close()
         file = url
         do {
-            saved = try Self.read(url) ?? ""
+            let now = try Self.read(url) ?? ""
             problem = nil
             isOpen = true
-            text = left + saved
+            // When their own meeting comes back, `text` and `saved` are still right, and only the saving is left to do.
+            if url != leftFrom {
+                saved = now
+                // Notes of the meeting before come along: better in the wrong place than lost.
+                text = text.isEmpty ? now : text + "\n\n" + now
+            }
+            leftFrom = nil
+            if text != saved { saveSoon() }
         } catch {
             problem = "The notes of this meeting cannot be read, so nothing is written to them: \(error.localizedDescription)"
-            isOpen = false
-            text = left
         }
     }
 
     /// Until the next meeting has its folder there is nothing to write into. Notes that cannot be saved stay in the
     /// field, and come along.
     func close() {
-        guard isOpen else { return }
+        guard let was = file else { return }
+        timer?.cancel()
         let isSaved = save()
+        if isOpen, !isSaved { leftFrom = was }
         isOpen = false
         file = nil
-        saved = ""
-        if isSaved { text = "" }
+        if isSaved {
+            text = ""
+            problem = nil
+        }
     }
+
+    func lock() { isLocked = true }
 
     /// False when there is something that is not in the file.
     @discardableResult
@@ -74,7 +88,14 @@ final class Notes: ObservableObject {
 
     private func saveSoon() {
         timer?.cancel()
-        guard isOpen else { return }
+        guard isOpen else {
+            // Copied to another place and taken out of the field: nothing is left to save.
+            if text.isEmpty {
+                leftFrom = nil
+                if file == nil { problem = nil }
+            }
+            return
+        }
         timer = Task { [weak self] in
             // While it fails it is tried again: the disk may be back, or have room again.
             repeat {

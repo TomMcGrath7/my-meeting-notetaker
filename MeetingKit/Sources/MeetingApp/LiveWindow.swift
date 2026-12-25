@@ -59,7 +59,9 @@ final class LiveWindow: NSObject, NSWindowDelegate {
 private final class KeyboardPanel: NSPanel {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if super.performKeyEquivalent(with: event) { return true }
-        return NSApplication.shared.mainMenu?.performKeyEquivalent(with: event) ?? false
+        guard isKeyWindow, !NSApplication.shared.isActive, let menu = NSApplication.shared.mainMenu else { return false }
+        // Not the first menu: whoever presses Cmd-Q then means the app whose menus are at the top.
+        return menu.items.dropFirst().contains { $0.submenu?.performKeyEquivalent(with: event) == true }
     }
 }
 
@@ -78,7 +80,7 @@ private struct LiveView: View {
             if let hint {
                 Text(hint).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            TranscriptView(lines: model.recording.lines, open: model.recording.open)
+            TranscriptView(meeting: model.recording.meeting, lines: model.recording.lines, open: model.recording.open)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             NotesView(notes: notes)
         }
@@ -191,7 +193,7 @@ private struct NotesView: View {
                 .frame(height: 110)
                 .border(.separator)
                 // Notes that found no file can still be copied.
-                .disabled(!notes.isOpen && notes.text.isEmpty)
+                .disabled(notes.isLocked || (!notes.isOpen && notes.text.isEmpty))
                 .accessibilityLabel("Your notes")
             if let problem = notes.problem { ProblemView(text: problem) }
         }
