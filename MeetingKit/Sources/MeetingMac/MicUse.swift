@@ -1,14 +1,14 @@
-#if os(macOS)
-import CoreAudio
-import Darwin
-import Foundation
-import IOKit.pwr_mgt
-import MeetingKit
-
 // Two lessons here come from others, both MIT, see THIRD_PARTY.md; the code is our own.
 // amanu (`AudioProcesses.swift`): ask who runs input first, and only then for names. Asking every
 // silent program for its name every second made macOS's audio service grow without end.
 // Anarlog (`crates/detect/src/list/macos.rs`): the end of a Teams call is read from its power note.
+
+import Foundation
+import MeetingKit
+#if os(macOS)
+import CoreAudio
+import Darwin
+import IOKit.pwr_mgt
 
 /// Which programs use the microphone, read from Core Audio. Never holds this app itself.
 ///
@@ -24,11 +24,8 @@ public final class MicUse: MicUseSource, @unchecked Sendable {
 
     private var timer: DispatchSourceTimer?
     private var systemWatches: [PropertyWatch] = []
-    private var inputs: [AudioObjectID: PropertyWatch] = [:]
-    private var known: [AudioObjectID: AudioProgram] = [:]
-    private var last: Set<MicUser>?
-    private var teams = TeamsCall()
-    private var looks = 0
+    private var inputWatches: [AudioObjectID: PropertyWatch] = [:]
+    private var watcher = MicWatcher()
 
     public init() {
         queue.async { [weak self] in
@@ -50,86 +47,193 @@ public final class MicUse: MicUseSource, @unchecked Sendable {
     /// that. It comes about 20 s after the call; from then on `users` leaves Teams out until its next call.
     public var endedCalls: AsyncStream<String> { ended.listen() }
 
-    // MARK: looking (all on `queue`)
+    // All on `queue`.
 
     private func listen() {
-        known = [:]
-        inputs = [:]
+        inputWatches = [:]
         systemWatches = []   // the old ones go before the new ones come
         systemWatches = [
             PropertyWatch(HAL.system, kAudioHardwarePropertyProcessObjectList, on: queue) { [weak self] in
-                self?.look()
+                self?.soon { $0.look() }
             },
             PropertyWatch(HAL.system, kAudioHardwarePropertyDevices, on: queue) { [weak self] in
-                self?.findInputs()
-                self?.look()
+                self?.soon {
+                    $0.watcher.devicesChanged()
+                    $0.look()
+                }
             },
             // macOS restarted its audio service: it has forgotten everybody who listened.
             PropertyWatch(HAL.system, kAudioHardwarePropertyServiceRestarted, on: queue) { [weak self] in
-                // Not here and now: that would end the watch that is just calling.
-                self?.queue.async { [weak self] in self?.listen() }
+                self?.soon {
+                    $0.watcher.serviceRestarted()
+                    $0.listen()
+                    $0.look()
+                }
             },
         ]
-        findInputs()
     }
 
-    private func findInputs() {
-        guard let devices = HAL.list(HAL.system, kAudioHardwarePropertyDevices) else { return }
-        let now = Set(devices.filter { HAL.hasInput($0) })
-        inputs = inputs.filter { now.contains($0.key) }
-        for device in now where inputs[device] == nil {
-            inputs[device] = PropertyWatch(device, kAudioDevicePropertyDeviceIsRunningSomewhere, on: queue) {
-                [weak self] in self?.look()
-            }
-        }
+    /// Not here and now: that could end the watch that is just calling.
+    private func soon(_ work: @escaping (MicUse) -> Void) {
+        queue.async { [weak self] in if let self { work(self) } }
     }
 
     private func look() {
+        let news = watcher.look(CoreAudioAnswers(), now: ProcessInfo.processInfo.systemUptime)
+        inputWatches = inputWatches.filter { watcher.inputs.contains($0.key) }
+        for device in watcher.inputs where inputWatches[device] == nil {
+            inputWatches[device] = PropertyWatch(device, kAudioDevicePropertyDeviceIsRunningSomewhere, on: queue) {
+                [weak self] in self?.soon { $0.look() }
+            }
+        }
+        if let app = news.endedCall { ended.send(app) }
+        if let users = news.users { found.send(users) }
+    }
+}
+
+// MARK: - The questions to macOS
+
+private struct CoreAudioAnswers: MicAnswers {
+    func devices() -> [UInt32]? { HAL.list(HAL.system, kAudioHardwarePropertyDevices) }
+    func hasInput(_ device: UInt32) -> Bool? {
+        HAL.list(device, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput).map { !$0.isEmpty }
+    }
+    func isRunning(_ device: UInt32) -> Bool { HAL.isOn(device, kAudioDevicePropertyDeviceIsRunningSomewhere) }
+    func programs() -> [UInt32]? { HAL.list(HAL.system, kAudioHardwarePropertyProcessObjectList) }
+    func isRecording(_ program: UInt32) -> Bool? {
+        HAL.read(program, kAudioProcessPropertyIsRunningInput, as: UInt32(0)).map { $0 != 0 }
+    }
+    func isPlaying(_ program: UInt32) -> Bool { HAL.isOn(program, kAudioProcessPropertyIsRunningOutput) }
+    func describe(_ program: UInt32) -> AudioProgram? {
+        guard let pid = HAL.read(program, kAudioProcessPropertyPID, as: pid_t(0)) else { return nil }
+        return AudioProgram(pid: pid, bundleID: HAL.text(program, kAudioProcessPropertyBundleID),
+                            path: programPath(pid), thisApp: (getpid(), Bundle.main.bundleIdentifier),
+                            bundleOf: { Bundle(path: $0)?.bundleIdentifier })
+    }
+    func teamsIsInCall() -> Bool? { teamsSaysItIsInCall() }
+}
+
+/// Where a running program sits on disk; nil when macOS does not say.
+private func programPath(_ pid: pid_t) -> String? {
+    var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+    let length = Int(proc_pidpath(pid, &buffer, UInt32(buffer.count)))
+    guard length > 0 else { return nil }
+    return String(decoding: buffer.prefix(length).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+}
+
+/// Nil when macOS does not answer, which says nothing about the call.
+private func teamsSaysItIsInCall() -> Bool? {
+    var answer: Unmanaged<CFDictionary>?
+    guard IOPMCopyAssertionsByProcess(&answer) == kIOReturnSuccess, let held = answer else { return nil }
+    // One list of notes for each process; each note is a dictionary with its text under "AssertName".
+    let perProcess = (held.takeRetainedValue() as NSDictionary).allValues
+    let notes = perProcess.compactMap { $0 as? [[String: Any]] }.joined()
+    return TeamsCall.isInCall(notes: notes.compactMap { $0["AssertName"] as? String })
+}
+#endif
+
+// MARK: - The rules, free of macOS
+
+/// What macOS says about microphones and programs, both known by a number. Nil: it gave no answer.
+protocol MicAnswers {
+    func devices() -> [UInt32]?
+    func hasInput(_ device: UInt32) -> Bool?
+    /// Whether any program uses the device.
+    func isRunning(_ device: UInt32) -> Bool
+    /// The programs that have to do with sound.
+    func programs() -> [UInt32]?
+    func isRecording(_ program: UInt32) -> Bool?
+    func isPlaying(_ program: UInt32) -> Bool
+    func describe(_ program: UInt32) -> AudioProgram?
+    func teamsIsInCall() -> Bool?
+}
+
+/// Works out from macOS's answers who uses the microphone, with as few questions as possible.
+struct MicWatcher {
+    /// The devices that can record.
+    private(set) var inputs = Set<UInt32>()
+    /// For 15 s after a change `inputs` is found anew at every look: a headset that is just connecting has no
+    /// input for a moment, and macOS does not tell when it gets one.
+    private var hasChanged = true
+    private var changedAt = 0.0
+    private var looks = 0
+    /// Who had the microphone at the last look, this app not counted.
+    private var recording = Set<UInt32>()
+    private var known: [UInt32: AudioProgram] = [:]
+    private var last: Set<MicUser>?
+    private var teams = TeamsCall()
+
+    mutating func devicesChanged() { hasChanged = true }
+
+    /// The numbers mean something else now.
+    mutating func serviceRestarted() {
+        inputs = []
+        known = [:]
+        recording = []
+        hasChanged = true
+    }
+
+    /// Every 1.5 s and whenever macOS says that something changed. `users` is nil when there is no news,
+    /// `endedCall` an app whose call is over although it keeps the microphone.
+    mutating func look(_ mac: some MicAnswers, now: Double) -> (users: Set<MicUser>?, endedCall: String?) {
         looks += 1
-        if looks % 20 == 0 { findInputs() }   // every half minute, in case a device came without a word
-        let running = inputs.keys.contains { HAL.isOn($0, kAudioDevicePropertyDeviceIsRunningSomewhere) }
-        // No answer about the programs: macOS is busy with itself. That is not the end of a call.
-        guard var users = running ? readUsers() : [] else { return }
+        if hasChanged {
+            hasChanged = false
+            changedAt = now
+        }
+        // Every half minute too, in case a device came without a word.
+        if now - changedAt < 15 || looks % 20 == 0 { findInputs(mac) }
+        // No answer: macOS is busy with itself. That is not the end of a call.
+        guard var users = readUsers(mac) else { return (nil, nil) }
+        var endedCall: String?
         if let user = users.first(where: { TeamsCall.isTeams($0.bundleID) }) {
-            if looks % 3 == 0, let inCall = teamsSaysItIsInCall(),
-               teams.hasEnded(inCall: inCall, at: ProcessInfo.processInfo.systemUptime) {
-                ended.send(user.bundleID)
+            if looks % 3 == 0, let inCall = mac.teamsIsInCall(), teams.hasEnded(inCall: inCall, at: now) {
+                endedCall = user.bundleID
             }
             // Taken out until its next call, which would go unnoticed if Teams never seemed to stop.
             if teams.isOver { users = users.filter { !TeamsCall.isTeams($0.bundleID) } }
         } else {
             teams = TeamsCall()   // Teams let go of the microphone by itself
         }
-        if users != last {
-            last = users
-            found.send(users)
+        if users == last { return (nil, endedCall) }
+        last = users
+        return (users, endedCall)
+    }
+
+    private mutating func findInputs(_ mac: some MicAnswers) {
+        guard let devices = mac.devices() else { return }
+        inputs = Set(devices.filter { mac.hasInput($0) ?? inputs.contains($0) })
+    }
+
+    private mutating func readUsers(_ mac: some MicAnswers) -> Set<MicUser>? {
+        // The cheap question first. But not in a call: it may just move to a headset that is not in `inputs` yet,
+        // so then the programs themselves have to say that they are done.
+        guard last?.isEmpty == false || inputs.contains(where: { mac.isRunning($0) }) else { return [] }
+        guard let programs = mac.programs() else { return nil }
+        var now: [UInt32: AudioProgram] = [:]
+        for program in programs {
+            guard let isOn = mac.isRecording(program) else {
+                if recording.contains(program) { return nil }
+                continue
+            }
+            if isOn, let who = describe(program, mac), !who.isThisApp { now[program] = who }
         }
-    }
-
-    private func readUsers() -> Set<MicUser>? {
-        guard let objects = HAL.list(HAL.system, kAudioHardwarePropertyProcessObjectList) else { return nil }
-        let recording = objects.filter { HAL.isOn($0, kAudioProcessPropertyIsRunningInput) }
-            .compactMap(program).filter { !$0.isThisApp }
-        if recording.isEmpty { return [] }
-        let playing = objects.filter { HAL.isOn($0, kAudioProcessPropertyIsRunningOutput) }.compactMap(program)
-        let alive = Set(objects)
+        recording = Set(now.keys)
+        if now.isEmpty { return [] }
+        let playing = programs.filter { mac.isPlaying($0) }.compactMap { describe($0, mac) }
+        let alive = Set(programs)
         known = known.filter { alive.contains($0.key) }
-        return micUsers(recording: recording, playing: playing)
+        return micUsers(recording: Array(now.values), playing: playing)
     }
 
-    /// Who a process object is. Asked once and remembered, see the note at the top of this file.
-    private func program(_ object: AudioObjectID) -> AudioProgram? {
-        if let program = known[object] { return program }
-        guard let pid = HAL.read(object, kAudioProcessPropertyPID, as: pid_t(0)) else { return nil }
-        let program = AudioProgram(pid: pid, bundleID: HAL.text(object, kAudioProcessPropertyBundleID),
-                                   path: programPath(pid), thisApp: (getpid(), Bundle.main.bundleIdentifier),
-                                   bundleOf: { Bundle(path: $0)?.bundleIdentifier })
-        known[object] = program
-        return program
+    /// Asked once and remembered, see the note at the top of this file.
+    private mutating func describe(_ program: UInt32, _ mac: some MicAnswers) -> AudioProgram? {
+        if let who = known[program] { return who }
+        let who = mac.describe(program)
+        known[program] = who
+        return who
     }
 }
-
-// MARK: - Small rules, free of macOS's state
 
 /// A program that Core Audio knows about.
 struct AudioProgram: Equatable {
@@ -195,24 +299,3 @@ struct TeamsCall {
         return true
     }
 }
-
-// MARK: - Two questions to macOS
-
-/// Where a running program sits on disk; nil when macOS does not say.
-private func programPath(_ pid: pid_t) -> String? {
-    var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-    let length = Int(proc_pidpath(pid, &buffer, UInt32(buffer.count)))
-    guard length > 0 else { return nil }
-    return String(decoding: buffer.prefix(length).map { UInt8(bitPattern: $0) }, as: UTF8.self)
-}
-
-/// Nil when macOS does not answer, which says nothing about the call.
-private func teamsSaysItIsInCall() -> Bool? {
-    var answer: Unmanaged<CFDictionary>?
-    guard IOPMCopyAssertionsByProcess(&answer) == kIOReturnSuccess, let held = answer else { return nil }
-    // One list of notes for each process; each note is a dictionary with its text under "AssertName".
-    let perProcess = (held.takeRetainedValue() as NSDictionary).allValues
-    let notes = perProcess.compactMap { $0 as? [[String: Any]] }.joined()
-    return TeamsCall.isInCall(notes: notes.compactMap { $0["AssertName"] as? String })
-}
-#endif
