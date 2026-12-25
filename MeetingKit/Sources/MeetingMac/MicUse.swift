@@ -156,6 +156,11 @@ struct MicWatcher {
     /// input for a moment, and macOS does not tell when it gets one.
     private var hasChanged = true
     private var changedAt = 0.0
+    /// So many seconds after a restart of macOS's audio service nobody is taken to have let go of the microphone:
+    /// the programs come back one by one, and stopping late costs less than stopping early.
+    static let comeback = 10.0
+    private var hasRestarted = false
+    private var allBackAt = 0.0
     private var looks = 0
     /// Who had the microphone at the last look, this app not counted.
     private var recording = Set<UInt32>()
@@ -171,6 +176,7 @@ struct MicWatcher {
         known = [:]
         recording = []
         hasChanged = true
+        hasRestarted = true
     }
 
     /// Every 1.5 s and whenever macOS says that something changed. `users` is nil when there is no news,
@@ -181,13 +187,21 @@ struct MicWatcher {
             hasChanged = false
             changedAt = now
         }
+        if hasRestarted {
+            hasRestarted = false
+            allBackAt = now + Self.comeback
+        }
         // Every half minute too, in case a device came without a word.
         if now - changedAt < 15 || looks % 20 == 0 { findInputs(mac) }
         // No answer: macOS is busy with itself. That is not the end of a call.
         guard var users = readUsers(mac) else { return (nil, nil) }
+        if now < allBackAt, let last, !Set(last.map(\.bundleID)).isSubset(of: users.map(\.bundleID)) {
+            return (nil, nil)
+        }
         var endedCall: String?
         if let user = users.first(where: { TeamsCall.isTeams($0.bundleID) }) {
-            if looks % 3 == 0, let inCall = mac.teamsIsInCall(), teams.hasEnded(inCall: inCall, at: now) {
+            // At every look: a call whose note was never seen has no end.
+            if let inCall = mac.teamsIsInCall(), teams.hasEnded(inCall: inCall, at: now) {
                 endedCall = user.bundleID
             }
             // Taken out until its next call, which would go unnoticed if Teams never seemed to stop.
@@ -210,6 +224,9 @@ struct MicWatcher {
         // so then the programs themselves have to say that they are done.
         guard last?.isEmpty == false || inputs.contains(where: { mac.isRunning($0) }) else { return [] }
         guard let programs = mac.programs() else { return nil }
+        // Before any name is looked up: macOS may give the number of a program that has ended to another one.
+        let alive = Set(programs)
+        known = known.filter { alive.contains($0.key) }
         var now: [UInt32: AudioProgram] = [:]
         for program in programs {
             guard let isOn = mac.isRecording(program) else {
@@ -221,8 +238,6 @@ struct MicWatcher {
         recording = Set(now.keys)
         if now.isEmpty { return [] }
         let playing = programs.filter { mac.isPlaying($0) }.compactMap { describe($0, mac) }
-        let alive = Set(programs)
-        known = known.filter { alive.contains($0.key) }
         return micUsers(recording: Array(now.values), playing: playing)
     }
 

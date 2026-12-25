@@ -168,14 +168,19 @@ func until(_ done: () -> Bool) async {
 /// The tone of all pretend devices.
 func tone(_ time: Double) -> Double { sin(2 * .pi * 440 * time) }
 
-/// Collects what one channel hands over and says.
+/// Collects what one channel hands over and says. It also holds on to the channel: one that nobody holds is gone
+/// after its first job, and a test would then watch over nothing.
 final class Heard {
     var blocks: [AudioBlock] = []
     var said: [String] = []
+    private var captures: [ChannelCapture] = []
 
     func capture(_ channel: AudioChannel, on mac: PretendMac) -> ChannelCapture {
-        ChannelCapture(channel, mac.machine, origin: 1000,
-                       hear: { self.blocks.append($0) }, say: { self.said.append($0) })
+        let capture = ChannelCapture(channel, mac.machine, origin: 1000,
+                                     hear: { [weak self] in self?.blocks.append($0) },
+                                     say: { [weak self] in self?.said.append($0) })
+        captures.append(capture)
+        return capture
     }
 }
 
