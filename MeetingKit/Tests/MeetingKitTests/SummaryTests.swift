@@ -386,7 +386,7 @@ private let goodAnswer = """
         // And the smallest parts are tried before it gives up.
         let never = ScriptedModel { _, _ in throw PromptTooLong("too long") }
         #expect(await sentence { try await Summariser(model: never).summarise(self.facts(), Array(self.longTalk.prefix(200))) } == "too long")
-        #expect(never.calls.count < 10 && never.calls.last.map { estimatedTokens($0.user) < 1800 } == true)
+        #expect(never.calls.count < 10 && never.calls.last.map { estimatedTokens($0.user) < 1200 } == true)
     }
 
     @Test func endlessNotesOfTheOwnerDoNotCrowdOutTheMeeting() async throws {
