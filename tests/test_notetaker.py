@@ -49,6 +49,7 @@ import io
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -1314,7 +1315,7 @@ class TestRunWiresTheCap(unittest.TestCase):
                 "--config", str(tmp / "cfg.json"), "--out-dir", str(tmp / "out"),
                 "--llm-backend", "ollama", "--model-llm", "qwen3:8b"])
             with mock.patch.dict(os.environ), \
-                    mock.patch.object(N, "llm", return_value="notes") as llm, \
+                    mock.patch.object(N, "llm", return_value="# notes") as llm, \
                     contextlib.redirect_stdout(io.StringIO()):
                 os.environ.pop("NOTETAKER_NUM_CTX_MAX", None)
                 args.func(args)
@@ -1322,7 +1323,7 @@ class TestRunWiresTheCap(unittest.TestCase):
             self.assertEqual((kw["backend"], kw["model"]), ("ollama", "qwen3:8b"))
             self.assertEqual(kw["base_url"], "http://localhost:11434")
             self.assertEqual(kw["num_ctx_max"], 16384)
-            self.assertEqual((tmp / "out" / "notes.md").read_text(), "notes")
+            self.assertEqual((tmp / "out" / "notes.md").read_text(), "# notes")
 
 
 # --------------------------------------------------------------------------- #
@@ -1899,12 +1900,14 @@ class TestJudgeWindows(unittest.TestCase):
         self.assertEqual([w.verdict for w in ws], ["same", "", "", "", ""])
         self.assertIn("3 of 4 windows", err.getvalue())
 
-    def test_prose_instead_of_json_leaves_everything_unjudged(self):
-        ws = _windows()
-        with mock.patch.object(N, "llm", return_value="They mostly agree."), \
-                redirect_stderr(io.StringIO()):
-            self.assertEqual(N.judge_windows(ws, **self.KW), 4)
-        self.assertTrue(all(w.verdict == "" for w in ws))
+    def test_an_answer_without_a_verdict_is_an_error_and_leaves_everything_unjudged(self):
+        for answer in ("They mostly agree.", "[]", '[{"id": 99, "verdict": "same"}]'):
+            ws = _windows()
+            with mock.patch.object(N, "llm", return_value=answer), \
+                    self.assertRaises(N.LlmAnswerError) as cm:
+                N.judge_windows(ws, **self.KW)
+            self.assertIn(answer, str(cm.exception))
+            self.assertTrue(all(w.verdict == "" for w in ws))
 
     def test_windows_go_out_in_batches_and_an_id_from_another_batch_is_refused(self):
         ws = [N.MergeWindow(i, i + 1, a=f"a{i}", b=f"b{i}", overlap=0.0)
@@ -2564,7 +2567,9 @@ class _Run(unittest.TestCase):
                  N.TRANSLATE_SYSTEM: "translate", N.JUDGE_SYSTEM: "judge"}
         given = {"label": json.dumps(self.NAMES), "notes": "## Summary",
                  "translate": lambda user: re.sub(r"(?m)^(\[\d+\]) .*", r"\1 in English", user),
-                 "judge": "[]", **answers}
+                 "judge": lambda user: json.dumps([{"id": w["id"], "verdict": "same"}
+                                                   for w in json.loads(user)]),
+                 **answers}
 
         def call(messages, system, **kw):
             step = steps[system]
@@ -2606,6 +2611,12 @@ class _Run(unittest.TestCase):
                 ended = str(e)
         self.said, self.err = out.getvalue(), err.getvalue()
         return ended
+
+    def go_on(self, ended, llm=None, **patches):
+        """What the command at the end of a failed run does, in this process."""
+        command = shlex.split(ended.strip().splitlines()[-1])
+        return self.run_it(*command[command.index("--from-json"):], llm=llm or self.llm(),
+                           audio=False, **patches)
 
     def read(self, name):
         return (self.out / name).read_text(encoding="utf-8")
@@ -2725,6 +2736,111 @@ class TestStepFailure(_Run):
         self.assertEqual(self.read("notes.md"), "## Summary\nmade later")
         self.assertEqual(self.read("transcript_en.md"), before)
         self.assertIn("Tom", self.read("transcript_named.md"))
+
+    def test_the_command_goes_on_with_this_meeting_whatever_the_config_says_by_then(self):
+        """DropMemo writes config.yaml anew for the next memo in its queue, so the
+        command used to name one meeting's speakers from another one's list."""
+        one = dict(participants=["Tom", "Marina"], context="MEETING ONE", num_ctx_max=16384)
+        self.config(**one)
+        with _Server(lambda n, *a: (200, {}, _chat("## Summary" if n else
+                                                   json.dumps(self.NAMES)))) as s:
+            ended = self.run_it("--llm-backend", "openai", "--base-url", s.url,
+                                "--model-llm", "m", "--no-translate",
+                                llm=self.llm(label=self.DOWN, notes=self.DOWN),
+                                _python_again=lambda: [sys.executable])
+            self.assertEqual(json.loads(self.read("config_used.json")), one)
+            self.config(participants=["Ana", "Bob"], context="MEETING TWO")
+            done = subprocess.run(ended.strip().splitlines()[-1], shell=True,
+                                  capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            asked = [json.loads(body)["messages"][1]["content"] for *_, body in s.seen]
+        self.assertEqual(len(asked), 2)
+        self.assertIn('"Tom", "Marina"', asked[0])
+        for prompt in asked:                      # the names, and the notes
+            self.assertIn("MEETING ONE", prompt)
+            self.assertNotIn("MEETING TWO", prompt)
+        self.assertTrue(self.read("transcript_named.md").startswith("**Tom**"))
+
+    def test_the_command_does_not_ask_again_for_finished_translations(self):
+        words = [N.Word(f"palabra{i}.", i * 0.5, i * 0.5 + 0.4) for i in range(4000)]
+        sent = []
+
+        def translate(user):
+            sent.append(user)
+            if len(sent) == 2:
+                raise self.DOWN
+            return re.sub(r"(?m)^(\[\d+\]) .*", r"\1 in English", user)
+        ended = self.run_it(llm=self.llm(translate=translate), words=words)
+        self.assertEqual(len(sent), 2)
+        self.assertIsNone(self.go_on(ended, self.llm(translate=translate)))
+        self.assertEqual(len(sent), 4)            # three batches, one of them asked twice
+        self.assertIn(" palabra0. ", sent[0])
+        self.assertNotIn(" palabra0. ", sent[2] + sent[3])
+        self.assertNotIn("[untranslated]", self.read("transcript_en.md"))
+        self.assertNotIn("palabra", self.read("transcript_en.md"))
+        # finished: whoever asks for the translation now gets a new one
+        self.assertFalse((self.out / "unfinished.json").exists())
+        self.assertIsNone(self.go_on(ended, self.llm(translate=translate)))
+        self.assertEqual(len(sent), 7)
+
+    def test_the_command_does_not_ask_again_for_finished_verdicts(self):
+        (self.tmp / "other.m4a").write_bytes(b"")
+        sent = []
+
+        def judge(user):
+            sent.append([w["id"] for w in json.loads(user)])
+            if len(sent) == 2:
+                raise self.DOWN
+            return json.dumps([{"id": i, "verdict": "differ", "note": f"n{i}"}
+                               for i in sent[-1]])
+        ended = self.run_it("--second", str(self.tmp / "other.m4a"), "--primary", "first",
+                            llm=self.llm(judge=judge), JUDGE_BATCH=4)
+        self.assertIsNone(self.go_on(ended, self.llm(judge=judge), JUDGE_BATCH=4))
+        self.assertEqual(sent, [[0, 1, 2, 3], [4, 5], [4, 5]])
+        windows = json.loads(self.read("merge.json"))["windows"]
+        self.assertEqual([w["note"] for w in windows], [f"n{i}" for i in range(6)])
+        self.assertFalse((self.out / "unfinished.json").exists())
+
+    def test_a_model_that_declines_in_plain_words_has_not_answered(self):
+        (self.tmp / "other.m4a").write_bytes(b"")
+        no = "I'm sorry, I can't help with this conversation."
+        ended = self.run_it("--second", str(self.tmp / "other.m4a"), "--primary", "first",
+                            llm=self.llm(notes=no, translate=no, judge=no))
+        self.assertEqual(ended.count(no), 3)
+        for step in ("writing the notes", "translating to English",
+                     "merging the two recordings"):
+            self.assertIn(step, ended)
+        self.assertFalse((self.out / "notes.md").exists())
+        self.assertFalse((self.out / "transcript_en.md").exists())
+        self.assertIn("Not judged on meaning", self.read("disagreements.md"))
+
+    def test_the_command_repeats_how_the_second_recording_was_read(self):
+        (self.tmp / "other.m4a").write_bytes(b"")
+
+        def asr(wav, *a, **k):
+            if wav.name.startswith("audio2"):
+                raise RuntimeError("command failed (1): speech align")
+            return _talk(120, prefix="palabra")
+        given = ["--language", "es", "--denoise", "--no-judge", "--vad-chunk", "30.0",
+                 "--align-chunk", "90.0", "--model", "0.6B"]
+        ended = self.run_it("--second", str(self.tmp / "other.m4a"), "--primary", "first",
+                            *given, llm=self.llm(), transcribe_speech=asr,
+                            denoise=lambda wav, out: out)
+        command = ended.strip().splitlines()[-1]
+        for part in ("--language es", "--denoise", "--no-judge", "--vad-chunk 30.0",
+                     "--align-chunk 90.0", "--model 0.6B"):
+            self.assertIn(part, command)
+
+    def test_a_given_transcript_is_what_gets_aligned(self):
+        (self.tmp / "memo.txt").write_text(" hola a todos \n", encoding="utf-8")
+        given = []
+
+        def align(wav, model, language, transcript=None, **k):
+            given.append(transcript)
+            return _talk(120, prefix="palabra")
+        self.assertIsNone(self.run_it("--transcript", str(self.tmp / "memo.txt"),
+                                      llm=self.llm(), align_words=align))
+        self.assertEqual(given, ["hola a todos"])
 
     def test_the_command_starts_a_python_that_is_still_there(self):
         with mock.patch.object(N.sys, "prefix", str(REPO / ".venv")):
@@ -2958,10 +3074,10 @@ class TestFromJson(_Run):
 
     def test_keep_speakers_keeps_the_saved_names(self):
         before = self.read("transcript_named.md")
-        self.assertIsNone(self.again("--keep-speakers", notes="new notes"))
+        self.assertIsNone(self.again("--keep-speakers", notes="# new notes"))
         self.assertNotIn("label", self.asked)
         self.assertEqual(self.read("transcript_named.md"), before)
-        self.assertEqual(self.read("notes.md"), "new notes")
+        self.assertEqual(self.read("notes.md"), "# new notes")
 
     def test_keep_speakers_needs_a_saved_run(self):
         self.assertIn("--from-json", self.run_it("--keep-speakers", llm=self.llm()))
@@ -3030,13 +3146,13 @@ class TestStaleOutputs(_Run):
         self.assertTrue(f.exists())
 
     def test_new_names_take_the_old_notes_with_them(self):
-        self.assertIsNone(self.run_it(llm=self.llm(notes="old notes")))
+        self.assertIsNone(self.run_it(llm=self.llm(notes="# old notes")))
         (self.out / "audio.wav").write_text("sound")
         again = ("--from-json", str(self.out / "pipeline.json"))
         # the naming fails: nothing is made new, so nothing is moved
         self.run_it(*again, "--no-notes", "--no-translate", audio=False,
                     llm=self.llm(label=N.LlmError("down")))
-        self.assertEqual(self.read("notes.md"), "old notes")
+        self.assertEqual(self.read("notes.md"), "# old notes")
         self.assertEqual(self.aside(), [])
         # it works, but the notes do not: the old ones have the old names
         swapped = json.dumps({"label_map": {"SPEAKER_00": "Marina", "SPEAKER_01": "Tom"}})
@@ -3044,20 +3160,20 @@ class TestStaleOutputs(_Run):
                     llm=self.llm(label=swapped, notes=N.LlmError("down")))
         self.assertFalse((self.out / "notes.md").exists())
         folder, = self.aside()
-        self.assertEqual((folder / "notes.md").read_text(), "old notes")
+        self.assertEqual((folder / "notes.md").read_text(), "# old notes")
         self.assertIn("Tom", (folder / "pipeline.json").read_text())
         self.assertEqual(self.read("audio.wav"), "sound")
         self.assertEqual(self.saved().label_map["SPEAKER_00"], "Marina")
 
     def test_keep_speakers_moves_only_what_it_makes_again(self):
-        self.assertIsNone(self.run_it(llm=self.llm(notes="old notes")))
+        self.assertIsNone(self.run_it(llm=self.llm(notes="# old notes")))
         again = ("--from-json", str(self.out / "pipeline.json"), "--keep-speakers")
         self.assertIsNone(self.run_it(*again, "--no-notes", llm=self.llm(), audio=False))
         self.assertEqual(self.aside(), [])
         self.assertRegex(self.said, r"notes.md .*earlier run")
         self.assertIsNone(self.run_it(*again, "--no-translate", audio=False,
-                                      llm=self.llm(notes="new notes")))
-        self.assertEqual(self.read("notes.md"), "new notes")
+                                      llm=self.llm(notes="# new notes")))
+        self.assertEqual(self.read("notes.md"), "# new notes")
         folder, = self.aside()
         self.assertEqual([p.name for p in folder.iterdir()], ["notes.md"])
 

@@ -1546,8 +1546,14 @@ def make_notes(segs: list[Segment], context: str, **llm_kw) -> str:
         body.append(f"{s.speaker}{tag}: {s.text}")
     user = (f"CONTEXT:\n{context}\n\n<transcript>\n" + "\n".join(body)
             + "\n</transcript>")
-    return llm([{"role": "user", "content": user}], NOTES_SYSTEM,
-               max_tokens=4000, **llm_kw)
+    notes = llm([{"role": "user", "content": user}], NOTES_SYSTEM,
+                max_tokens=4000, **llm_kw)
+    # Notes in whatever shape have a heading, a list or something in bold; a
+    # model that declines in plain words has none of them.
+    if not re.search(r"(?m)^\s*(?:[#*•-]|\d+[.)])", notes):
+        raise LlmAnswerError(f"the answer is not notes. It begins: "
+                             f"{notes.strip()[:200]!r}")
+    return notes
 
 # A full English transcript of a memo in another language. Notes alone were not
 # enough: the transcript itself is what gets quoted and searched later, and a
@@ -1967,13 +1973,22 @@ Respond with ONLY a JSON array, one object per id, no prose, no markdown fences:
 
 _VERDICTS = ("same", "differ", "unclear")
 
-def judge_windows(windows: list[MergeWindow], **llm_kw) -> int:
+def judge_windows(windows: list[MergeWindow], done: dict[str, list] | None = None,
+                  **llm_kw) -> int:
     """Ask the LLM, JUDGE_BATCH windows a call, whether the two recordings say
     the same thing in each window that both have text for. Fills verdict and
     note in place. Every batch is checked for every id; returns how many
     windows came back without a usable verdict (they stay unjudged). A batch
-    that fails is an LlmError at the end; the verdicts so far are in place."""
-    ids = [i for i, w in enumerate(windows) if w.a and w.b]
+    that fails is an LlmError at the end; the verdicts so far are in place.
+    `done` maps the two texts to [verdict, note], as in translate_segments."""
+    done = {} if done is None else done
+    texts = lambda w: f"{w.a}\n{w.b}"
+    ids = []
+    for i, w in enumerate(windows):
+        if w.a and w.b and texts(w) in done:
+            w.verdict, w.note = done[texts(w)]
+        elif w.a and w.b:
+            ids.append(i)
     missing = 0
     failed: LlmError | None = None
     for at in range(0, len(ids), JUDGE_BATCH):
@@ -2002,8 +2017,13 @@ def judge_windows(windows: list[MergeWindow], **llm_kw) -> int:
             if isinstance(i, int) and i in batch and verdict in _VERDICTS:
                 windows[i].verdict = verdict
                 windows[i].note = str(item.get("note") or "").strip()
+                done[texts(windows[i])] = [verdict, windows[i].note]
                 got.add(i)
-        missing += len(batch) - len(got)
+        if got:
+            missing += len(batch) - len(got)
+        else:
+            failed = LlmAnswerError(f"the answer has no verdict in it. It begins: "
+                                    f"{out.strip()[:200]!r}")
     if missing:
         print(f"warning: {missing} of {len(ids)} windows came back from the LLM "
               f"without a verdict; they are ranked by word overlap instead.",
@@ -2172,8 +2192,8 @@ def second_recording_words(src: Path, out: OutDir, args) -> list[Word]:
     out.write("second.json", Pipeline(audio=str(src), words=words).to_json())
     return words
 
-def merge_second(pipe: Pipeline, b_words: list[Word], b_name: str,
-                 out: OutDir, judge: bool, **llm_kw) -> bool:
+def merge_second(pipe: Pipeline, b_words: list[Word], b_name: str, out: OutDir,
+                 judge: bool, done: dict[str, list] | None = None, **llm_kw) -> bool:
     """Align the second recording to the primary and write
     transcript_merged.md, disagreements.md and merge.json. False (and nothing
     written) when the two cannot be lined up. When the judge fails, the files
@@ -2196,7 +2216,7 @@ def merge_second(pipe: Pipeline, b_words: list[Word], b_name: str,
     if judge and both:
         print("• judging where the two recordings disagree via LLM…")
         try:
-            judge_windows(windows, **llm_kw)
+            judge_windows(windows, done, **llm_kw)
         except LlmError as e:
             failed = e
     out.write("transcript_merged.md",
@@ -2509,15 +2529,21 @@ OUTPUTS = (("transcript_named.md", "speaker-attributed transcript"),
            ("notes.md", "summary / decisions / action items"),
            ("pipeline.json", "all intermediates (reuse with --from-json)"))
 WORKING_AUDIO = ("audio.wav", "audio.clean.wav", "audio2.wav", "audio2.clean.wav")
+# The participants and context a run used. DropMemo writes config.yaml anew for
+# every memo, so going on with a run later needs its own copy.
+CONFIG_USED = "config_used.json"
+# The answers of a step that stopped half way, for the run that goes on with it.
+UNFINISHED = "unfinished.json"
 # Everything a run may write in its folder. What else lies there is not ours.
 RUN_FILES = (*(name for name, _ in OUTPUTS), "merge.json", "second.json",
-             *WORKING_AUDIO)
+             CONFIG_USED, UNFINISHED, *WORKING_AUDIO)
 
 # The steps after the audio work, as the end of a run names them.
 NAMING, SAVING = "naming the speakers", "saving the transcript"
 NOTES = "writing the notes"
 TRANSLATING = "translating to English"
 SECOND, MERGING = "reading the second recording", "merging the two recordings"
+KEEPING = "keeping the answers there are"
 
 def _python_again() -> list[str]:
     """How to start this Python later on. The one `uv run --with ...` makes lives
@@ -2527,13 +2553,24 @@ def _python_again() -> list[str]:
     extra = ["--extra", "llm-seam"] if _llm_seam()[0] else []
     return ["uv", "run", "--project", str(Path(__file__).resolve().parent), *extra, "python"]
 
+def read_unfinished(path: Path) -> dict[str, dict]:
+    """What UNFINISHED holds, by step. Without a file, or with one that is not
+    ours, everything is asked for."""
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        return {step: dict(saved[step]) for step in ("translation", "judge")}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"translation": {}, "judge": {}}
+
 def resume_command(args, out_dir: Path, failed: list[str], second: Path | None) -> str:
     """The command that does what `failed` names and nothing that worked: no
-    audio work, and no second call for an answer that is already saved."""
+    audio work, and no second call for an answer that is already saved. It
+    reads the participants and context of this run, whatever the config says
+    by then."""
     out_dir = out_dir.resolve()
     cmd = [*_python_again(), str(Path(__file__).resolve()), "run",
            "--from-json", str(out_dir / "pipeline.json"),
-           "--config", str(Path(args.config).resolve()), "--out-dir", str(out_dir),
+           "--config", str(out_dir / CONFIG_USED), "--out-dir", str(out_dir),
            "--llm-backend", args.llm_backend]
     for flag in ("--model-llm", "--base-url", "--num-ctx-max", "--language"):
         value = getattr(args, flag[2:].replace("-", "_"))
@@ -2554,6 +2591,10 @@ def resume_command(args, out_dir: Path, failed: list[str], second: Path | None) 
         cmd += ["--second", str(words)]
         if SECOND in failed:
             cmd += ["--model", args.model]
+            if args.vad_chunk != VAD_CHUNK_SECONDS:
+                cmd += ["--vad-chunk", str(args.vad_chunk)]
+            if args.align_chunk:
+                cmd += ["--align-chunk", str(args.align_chunk)]
             cmd += [f for f, on in (("--denoise", args.denoise),
                                     ("--no-vad", args.no_vad)) if on]
         if args.no_judge:
@@ -2633,6 +2674,12 @@ def cmd_run(args):
     same_run = saved and Path(args.from_json).resolve().parent == out_dir.resolve()
     if not same_run:
         out.move_aside(RUN_FILES)
+    used = {"participants": roster, "context": context}
+    cap = llm_kw.get("num_ctx_max") or cfg.get("num_ctx_max")
+    if cap and cap != DEFAULT_NUM_CTX_MAX:
+        used["num_ctx_max"] = cap
+    out.write(CONFIG_USED, json.dumps(used, indent=2, ensure_ascii=False, default=str))
+    answers = read_unfinished(out_dir / UNFINISHED)
 
     if saved:
         pipe = saved
@@ -2710,7 +2757,8 @@ def cmd_run(args):
         with step(TRANSLATING):
             problem = None
             try:
-                english = translate_segments(pipe.segments, **llm_kw)
+                english = translate_segments(pipe.segments, answers["translation"],
+                                             **llm_kw)
             except LlmError as e:
                 english, problem = e.partial, e
             if english is not None:
@@ -2719,11 +2767,19 @@ def cmd_run(args):
                 print("  already English; no translation written")
             if problem is not None:
                 raise problem
+            answers["translation"].clear()       # finished: next time it is made anew
 
     if b_words is not None:
         print("• merging the two recordings…")
         with step(MERGING):
-            merge_second(pipe, b_words, b_name, out, judge=judging, **llm_kw)
+            merge_second(pipe, b_words, b_name, out, judging, answers["judge"], **llm_kw)
+            answers["judge"].clear()
+
+    with step(KEEPING):
+        if any(answers.values()):
+            write_text(out_dir / UNFINISHED, json.dumps(answers, indent=2, ensure_ascii=False))
+        else:
+            (out_dir / UNFINISHED).unlink(missing_ok=True)
 
     print(f"\n{'✗ not complete' if failed else '✓ done'} → {out_dir}/")
     for name, what in OUTPUTS:
@@ -2734,7 +2790,8 @@ def cmd_run(args):
         sys.exit("\nerror: this did not work:\n"
                  + "\n".join(f"  - {name}: {why}" for name, why in failed.items())
                  + "\nThe files above are saved. This makes what is missing, without "
-                 "doing the audio work again:\n"
+                 "doing the audio work again, for the participants and context of this "
+                 f"run ({CONFIG_USED} in that folder):\n"
                  + resume_command(args, out_dir, list(failed), second))
 
 # --------------------------------------------------------------------------- #
