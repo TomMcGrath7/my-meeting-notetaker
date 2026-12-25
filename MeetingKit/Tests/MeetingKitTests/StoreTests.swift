@@ -162,19 +162,21 @@ func line(_ id: Int, _ speaker: String, _ start: Double, _ text: String, channel
         #expect(try held.take(key, wait: false))
         #expect(try !held.take(key, wait: false))
         held.give(key)
-        nonisolated(unsafe) var count = 0
+        // Nothing but `held` protects this number, on purpose: without it counts get lost.
+        final class Count: @unchecked Sendable { var n = 0 }
+        let count = Count()
         await withTaskGroup(of: Void.self) { group in
             for _ in 0..<8 {
                 group.addTask {
                     for _ in 0..<500 {
                         guard (try? held.take(key, wait: true)) == true else { return }
-                        count += 1
+                        count.n += 1
                         held.give(key)
                     }
                 }
             }
         }
-        #expect(count == 4000)
+        #expect(count.n == 4000)
     }
 
     @Test func theLockIsOnTheFileThatStandsThere() throws {
