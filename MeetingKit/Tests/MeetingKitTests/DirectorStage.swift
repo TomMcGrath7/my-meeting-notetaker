@@ -98,6 +98,7 @@ final class Stage: @unchecked Sendable {
         var options = RecordingOptions()
         options.sourceLimit = 1e5
         options.engineLimit = engineLimit
+        options.behind = 1e5
         let scripted: @Sendable (MeetingSettings) -> (any LiveTranscriber)? = { _ in engines.add(ScriptedEngine()) }
         let parts = Director.Parts(
             microphone: mic, calendar: own ?? calendar,
