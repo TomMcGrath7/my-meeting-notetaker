@@ -12,21 +12,26 @@ public struct Console: Sendable {
     public var err: @Sendable (String) -> Void
     /// Whether `out` is a terminal, so that matches may be shown in bold.
     public var isTerminal: Bool
+    /// Like `out`, but false when it could not be written, and the program goes on.
+    var tryOut: @Sendable (String) -> Bool
     public init(out: @escaping @Sendable (String) -> Void, err: @escaping @Sendable (String) -> Void, isTerminal: Bool = false) {
         self.out = out
         self.err = err
         self.isTerminal = isTerminal
+        tryOut = { out($0); return true }
     }
 
     /// The real one. Nothing is held back: `follow` and the MCP server are read while they run.
     public static var standard: Console {
-        Console(out: { text in
+        var console = Console(out: { text in
             guard put(text, 1) else {
                 // A full disk behind `meetings transcript last > file` must not look like a short meeting.
                 _ = put("meetings: the output could not be written: \(String(cString: strerror(errno))).\n", 2)
                 exit(1)
             }
         }, err: { _ = put($0, 2) }, isTerminal: isatty(1) == 1)
+        console.tryOut = { put($0, 1) }
+        return console
     }
 
     private static func put(_ text: String, _ file: Int32) -> Bool {

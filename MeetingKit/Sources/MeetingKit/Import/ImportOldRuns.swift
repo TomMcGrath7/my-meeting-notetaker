@@ -28,6 +28,8 @@ public struct ImportOldRuns: Sendable {
 
     /// Under this key in a meeting's `madeBy` stands which recording it came from.
     static let key = "import"
+    /// Meetings are put together in this hidden folder beside the others, and moved out when they are whole.
+    static let yard = "import"
     /// How deep below the given folder to look.
     static let deepest = 4
 
@@ -47,6 +49,11 @@ public struct ImportOldRuns: Sendable {
     public func run(_ folder: URL, dryRun: Bool = false) throws -> [Run] {
         let found = try Self.folders(folder)
         if found.isEmpty { throw FileProblem(sentence: "There is no output of notetaker.py (pipeline.json) in \(folder.path).") }
+        let yard = store.hidden(Self.yard), lock = try dryRun ? nil : Self.open(yard.root)
+        defer {
+            if !dryRun { try? FileManager.default.removeItem(at: yard.root) }
+            withExtendedLifetime(lock) {}
+        }
         var known: [String: String] = [:]
         for meeting in try store.list().meetings {
             if let mark = meeting.madeBy[Self.key] { known[mark] = meeting.id.rawValue }
@@ -60,12 +67,24 @@ public struct ImportOldRuns: Sendable {
                 } else if dryRun {
                     known[old.mark] = folder.path
                 } else {
-                    let id = try make(old, run)
+                    let id = try make(old, run, in: yard)
                     known[old.mark] = id.rawValue
                     run.outcome = .made(id)
                 }
             } catch { run.outcome = .failed(MeetingStore.reason(error)) }
             return run
+        }
+    }
+
+    /// Empties it too: what is in there was left by an import that was killed.
+    private static func open(_ yard: URL) throws -> MeetingLock {
+        let fm = FileManager.default
+        try SafeFile.makeFolder(yard)
+        switch try MeetingLock.take(yard) {
+        case .held(let lock), .unsupported(let lock):
+            for name in try fm.contentsOfDirectory(atPath: yard.path) { try fm.removeItem(at: yard.appendingPathComponent(name)) }
+            return lock
+        case .busy: throw FileProblem(sentence: "Another import is running. Start this one again when that one is done.")
         }
     }
 
@@ -126,7 +145,8 @@ public struct ImportOldRuns: Sendable {
         let audio = URL(fileURLWithPath: pipeline.audio ?? "")
         let name = (pipeline.audio ?? "").isEmpty ? "" : audio.deletingPathExtension().lastPathComponent
         run.title = Self.title(name)
-        let start = self.start(name, audio, folder, file, &run.doubts)
+        // A path that is not whole counts from a folder nobody knows any more.
+        let start = self.start(name, pipeline.audio?.hasPrefix("/") == true ? audio : nil, folder, file, &run.doubts)
         run.start = start
 
         let notes = folder.appendingPathComponent("notes.md"), sound = folder.appendingPathComponent("audio.wav")
@@ -188,13 +208,13 @@ public struct ImportOldRuns: Sendable {
     }
 
     /// The best there is, with a sentence when it is not the time of the meeting.
-    private func start(_ name: String, _ audio: URL, _ folder: URL, _ file: URL, _ doubts: inout [String]) -> Date {
+    private func start(_ name: String, _ audio: URL?, _ folder: URL, _ file: URL, _ doubts: inout [String]) -> Date {
         if let parts = Self.stamp(name)?.parts, let date = moment(parts) {
             if parts.count == 3 { doubts.append("At what time the meeting was is not known. It says 12:00 for that reason.") }
             return date
         }
         func changed(_ url: URL) -> Date? { (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
-        if !name.isEmpty, audio.path.hasPrefix("/"), let date = changed(audio) {
+        if !name.isEmpty, let audio, let date = changed(audio) {
             doubts.append("The date is that of the sound file \(audio.lastPathComponent). The meeting may have been earlier.")
             return date
         }
@@ -217,28 +237,26 @@ public struct ImportOldRuns: Sendable {
 
     // MARK: writing
 
-    private func make(_ old: Old, _ run: Run) throws -> MeetingID {
-        let meeting = try store.create(title: run.title, start: old.start), files = try store.files(meeting.id)
+    private func make(_ old: Old, _ run: Run, in yard: MeetingStore) throws -> MeetingID {
+        let meeting = try yard.create(title: run.title, start: old.start), files = try yard.files(meeting.id)
         do {
             if let sound = old.sound {
                 try FileManager.default.copyItem(at: sound, to: files.audio(.mixed))
                 try FileManager.default.setAttributes([.posixPermissions: Int(SafeFile.fileMode)], ofItemAtPath: files.audio(.mixed).path)
             }
-            try store.update(meeting.id) {
+            try yard.update(meeting.id) {
                 $0.people = old.people
                 $0.problems = run.doubts
                 $0.end = $0.start.addingTimeInterval((old.lines.map(\.end).max() ?? 0).rounded())
             }
-            try store.replaceTranscript(meeting.id, with: old.lines, madeBy: "notetaker.py")
-            if let notes = old.notes { try store.saveSummary(meeting.id, notes, madeBy: "notetaker.py") }
-            // The mark comes last: without it this was not finished, and the next import does it again.
-            try store.update(meeting.id) {
+            try yard.replaceTranscript(meeting.id, with: old.lines, madeBy: "notetaker.py")
+            if let notes = old.notes { try yard.saveSummary(meeting.id, notes, madeBy: "notetaker.py") }
+            try yard.update(meeting.id) {
                 $0.state = old.notes == nil ? .transcribed : .summarised
                 $0.madeBy[Self.key] = old.mark
             }
-            return meeting.id
+            return try store.takeOver(meeting.id, from: yard)
         } catch {
-            // Half a meeting would look like a whole one.
             try? FileManager.default.removeItem(at: files.folder)
             throw error
         }

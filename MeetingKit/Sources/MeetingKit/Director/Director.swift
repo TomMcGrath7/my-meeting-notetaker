@@ -64,6 +64,7 @@ public actor Director {
     private var hasStarted = false
     private var quitting: Task<Void, Never>?
     private var helpers: [Task<Void, Never>] = []
+    private var lookingBack: Task<(meetings: [MeetingID], problems: [String]), Never>?
 
     private var question: (asked: CallWatcher.Question, until: Date)?
     private var stopQuestion: (asked: CallWatcher.StopQuestion, until: Date?)?
@@ -104,10 +105,12 @@ public actor Director {
         guard !hasStarted, quitting == nil else { return }
         hasStarted = true
         show()
-        let left = await Self.lookBack(store, settings, now: time.now())
+        let looking = Task { [store, settings, time] in await Self.lookBack(store, settings, now: time.now()) }
+        lookingBack = looking
+        let left = await looking.value
         guard quitting == nil else { return }
         if !left.problems.isEmpty { trouble("start", left.problems.joined(separator: " ")) }
-        waiting += left.meetings.filter { !waiting.contains($0) }
+        for id in left.meetings { putInLine(id) }
 
         let users = parts.microphone.users
         helpers.append(Task { for await now in users { take(.micUsers(now)) } })
@@ -150,6 +153,8 @@ public actor Director {
         while let task = closing.first?.task { await task.value }
         // A model that does not listen must not hold up the end of the program.
         if let task = job?.task { _ = await time.finishes(within: 10) { await task.value } }
+        // It repairs and deletes files.
+        _ = await lookingBack?.value
         show()
         out.finish()
     }
@@ -178,9 +183,11 @@ public actor Director {
     public func startRecording() { take(.startByHand) }
     public func stopRecording() { take(.stopByHand) }
 
-    /// Writes the summary of a meeting again, or for the first time; it waits for its turn.
+    /// Writes the summary of a meeting again, or for the first time; it waits for its turn. One that is still being
+    /// recorded or closed gets its summary by itself.
     public func summarise(_ id: MeetingID) {
-        if !waiting.contains(id), job?.id != id { waiting.append(id) }
+        guard current?.state.meeting != id, !closing.contains(where: { $0.state.meeting == id }) else { return }
+        putInLine(id)
         goOnWorking()
         show()
     }
@@ -278,14 +285,17 @@ public actor Director {
                                        owner: settings.owner, options: options, time: time)
         // The call before this one has to let go of the microphone first. Its last words may take half a minute more,
         // and the beginning of a call does not wait for those.
-        let before = closing.map(\.source), limit = options.sourceLimit
+        let before = closing.map { ($0.session, $0.source) }, limit = options.sourceLimit
         current = Running(id: id, source: source, session: session, context: context, saved: context)
         current?.task = Task {
-            for old in before { _ = await time.finishes(within: limit) { await old.stop() } }
-            // What goes wrong is in the states too, and those always end.
-            let begun = Task { _ = try? await session.start() }
+            for (oldSession, oldSource) in before {
+                await oldSession.willStop()
+                _ = await time.finishes(within: limit) { await oldSource.stop() }
+            }
+            // What goes wrong is in the states too, and those always end. This start may not: macOS can keep it waiting
+            // for ever, so nobody waits for it here.
+            Task { _ = try? await session.start() }
             for await state in session.updates { follow(state, id) }
-            await begun.value
             ended(id, await session.stop())
         }
     }
@@ -344,7 +354,7 @@ public actor Director {
         guard let r = current?.id == id ? current : closing.first(where: { $0.id == id }) else { return }
         if let why = r.state.failure { trouble("recording", why) }
         // One that could not be closed properly is repaired at the next start, and gets its summary then.
-        if let meeting, meeting.state != .recording { waiting.append(meeting.id) }
+        if let meeting, meeting.state != .recording { putInLine(meeting.id) }
         closing.removeAll { $0.id == id }
         if current?.id == id {
             // It never began, or it broke off by itself.
@@ -357,6 +367,11 @@ public actor Director {
     }
 
     // MARK: after the call
+
+    /// Each meeting waits only once.
+    private func putInLine(_ id: MeetingID) {
+        if !waiting.contains(id), job?.id != id { waiting.append(id) }
+    }
 
     /// Takes the next meeting. One at a time, and not beside a call unless the owner wants that.
     private func goOnWorking() {
@@ -388,7 +403,12 @@ public actor Director {
         job = nil
         work = nil
         if let failures {
-            trouble("work", failures.isEmpty ? nil : "\(id): \(failures.joined(separator: " "))")
+            if !failures.isEmpty {
+                trouble("work", "\(id): \(failures.joined(separator: " "))")
+            } else if troubles.contains(where: { $0.key == "work" && $0.text.hasPrefix("\(id): ") }) {
+                // Only what was wrong with this one is put right.
+                trouble("work", nil)
+            }
             trouble("old sound", others.isEmpty ? nil : others.joined(separator: " "))
         } else if !waiting.contains(id) {
             waiting.insert(id, at: 0)

@@ -29,7 +29,7 @@ struct Command {
         case "import": return try importOldRuns()
         case "doctor":
             try nothingMore(0)
-            return try await Doctor(library: library, environment: environment).report(typed.json, console)
+            return try await Doctor(library: library, environment: environment, settings: settings).report(typed.json, console)
         case "mcp":
             try nothingMore(0)
             return await MCPServer(library: library).serve(console)
@@ -236,6 +236,7 @@ struct Command {
 struct Doctor {
     let library: Library
     let environment: [String: String]
+    let settings: MeetingSettings
 
     struct Check: Encodable, Equatable {
         enum Level: String, Encodable { case good, note, bad }
@@ -303,7 +304,7 @@ struct Doctor {
     /// Only summaries need it, so without it everything else is still good.
     private func ollama() async -> [Check] {
         do {
-            let server = try OllamaServer.fromEnvironment(environment)
+            let server = try settings.ollama(environment)
             let far = server.isThisMachine ? [] : [Check(level: .note, text: "Summaries are made at \(server.address): transcripts go there over a connection that is not encrypted.")]
             let models = try await server.models().filter(\.runsHere)
             if models.isEmpty { return far + [Check(level: .note, text: "Ollama runs but has no model of its own. Get one with `ollama pull <name>` to make summaries.")] }

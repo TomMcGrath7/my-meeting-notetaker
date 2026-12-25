@@ -83,6 +83,20 @@ public enum SafeFile {
         return true
     }
 
+    /// Runs `work` while no other part of this app and no other program does so for the same folder.
+    static func alone<T>(in folder: URL, _ work: () throws -> T) throws -> T {
+        let (fd, code) = call(folder) { open($0, O_RDONLY | O_CLOEXEC) }
+        // Without the folder there is nothing to change, and `work` says so itself.
+        if fd < 0, code == ENOENT { return try work() }
+        guard fd >= 0 else { throw FileProblem("cannot open", folder, errno: code) }
+        defer { _ = close(fd) }
+        let key = try FileKey(fd, folder)
+        _ = try Held.files.take(key, wait: true)
+        defer { Held.files.give(key) }
+        _ = try lock(fd, folder, wait: true)
+        return try work()
+    }
+
     /// A system call on a path: its result, and the reason if it failed, read before anything can change it.
     static func call(_ url: URL, _ work: (UnsafePointer<CChar>) -> Int32) -> (result: Int32, errno: Int32) {
         url.withUnsafeFileSystemRepresentation { path in

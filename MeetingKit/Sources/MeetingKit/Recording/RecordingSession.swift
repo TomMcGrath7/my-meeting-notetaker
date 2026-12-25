@@ -501,6 +501,10 @@ public actor RecordingSession {
         return await job.value
     }
 
+    /// Says that `stop` is on its way. Whoever stops the source beside it says so first: else a start that is cut
+    /// off by that looks like one that failed.
+    func willStop() { stopAsked = true }
+
     private func finishUp() async -> Meeting? {
         let source = self.source, limit = options.sourceLimit
         if let starting, state.phase == .starting {

@@ -2,8 +2,8 @@ import Foundation
 import MeetingKit
 
 extension Command {
-    /// `meetings record`: one recording from the terminal, by the same way as in the app. Ends with Ctrl-C, after
-    /// `--minutes`, or with the files.
+    /// `meetings record`: one recording from the terminal, by the same way as in the app. Ends with Ctrl-C, with the
+    /// terminal, after `--minutes`, or with the files.
     func record() async throws -> Int32 {
         try nothingMore(0)
         let limit = try typed.number("minutes", 1...1440).map { Double($0) * 60 }
@@ -26,6 +26,7 @@ extension Command {
         let awake = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled, reason: "A meeting is being recorded")
         defer { ProcessInfo.processInfo.endActivity(awake) }
         #endif
+        Interrupts.outliveReaders()
         let interrupts = Interrupts(), console = console
         defer { interrupts.end() }
         let listener = Task {
@@ -41,7 +42,8 @@ extension Command {
         }
         defer { listener.cancel() }
 
-        let begun = Task { try await session.start() }
+        // What goes wrong is in the states too. Those always end, and this start may not.
+        Task { _ = try? await session.start() }
         var teller = Teller(console: console, json: typed.json), isEnding = false
         for await state in session.updates {
             teller.take(state)
@@ -50,14 +52,14 @@ extension Command {
                 Task { await session.stop() }
             }
         }
-        let start = await begun.result
         guard let meeting = await session.stop() else {
-            if case .failure(let error) = start, (error as? RecordingError) != .stoppedWhileStarting { throw error }
+            // Why, was told above.
+            if teller.failure != nil { return 1 }
             throw ToolProblem("Nothing was recorded.")
         }
         if event != nil { _ = try? store.update(meeting.id) { $0.calendarEventID = nil } }
         warn(meeting.problems)
-        console.err("Saved in \(try store.files(meeting.id).folder.path)\n")
+        console.err("Saved in \(SafeText.line(try store.files(meeting.id).folder.path))\n")
         let hasFailed = teller.failure != nil
 
         guard settings.summaryModel != nil || settings.finalPass else {
@@ -101,6 +103,7 @@ struct Teller {
     private var warnings: [String] = []
     private var live = RecordingState.Live.off
     private var hasBegun = false
+    private var hasReader = true
     /// The loudest of each side since the last look, and when that was.
     private var loudest: [AudioChannel: Double] = [:]
     private var lookedAt = 0.0
@@ -127,7 +130,9 @@ struct Teller {
         for warning in state.warnings where !warnings.contains(warning) { tell("note: \(warning)") }
         warnings = state.warnings
         for line in state.lines where shown.insert(line.id).inserted {
-            console.out((json ? SafeText.json(Command.json(line, pretty: false)) : Library.show(line)) + "\n")
+            guard hasReader else { continue }
+            hasReader = console.tryOut((json ? SafeText.json(Command.json(line, pretty: false)) : Library.show(line)) + "\n")
+            if !hasReader { tell("The lines cannot be written any more: nobody reads them, or the disk is full. The recording goes on.") }
         }
         for (channel, level) in state.levels { loudest[channel] = max(loudest[channel] ?? 0, level) }
         if state.phase == .recording, state.elapsed - lookedAt >= 10 {

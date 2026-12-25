@@ -102,7 +102,7 @@ meetings doctor                             # what is there and what is missing
   kind of program it takes that for, which meetings it finds in the calendar, and when the app would ask, record and
   stop. It records nothing. `--calendar file.ics` takes the meetings from a file.
 - **`meetings record`** records both sides, prints each line when it is finished, and closes everything properly at
-  Ctrl-C. With `"summaryModel"` in the settings the summary follows by itself. Every ten seconds it says how loud
+  Ctrl-C, and also when the terminal is closed. With `"summaryModel"` in the settings the summary follows by itself. Every ten seconds it says how loud
   each side was: a side that stays at 0.000 while somebody talks is not heard.
 - Both need a Mac. `meetings record --from me.wav,them.wav` works everywhere: it plays two files, at the speed of
   life, as if they were a call. They must have 16,000 samples a second, one channel and 16 bit.
@@ -116,7 +116,8 @@ meetings doctor                             # what is there and what is missing
 up to four levels below it; without `--dry-run` it makes the meetings. The transcript comes with its speakers, `notes.md`
 becomes the summary, and `audio.wav` is copied to `audio/mixed.wav`. The old folders are only read. It can be run again:
 a recording that is there already is left out, also when `notetaker.py` was run on it twice. The time comes from the
-name of the recording; when there is none in it, a sentence in `problems` says which date was taken instead.
+name of the recording; when there is none in it, a sentence in `problems` says which date was taken instead. An import
+that is cut off leaves no half meeting: each one is made in the hidden folder `.import` and moved out when it is whole.
 
 ### For agents: the MCP server
 
