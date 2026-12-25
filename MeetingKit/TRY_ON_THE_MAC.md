@@ -28,7 +28,6 @@ git switch main && git pull
   tools in System Settings > General > Software Update.
 - **"Your local changes would be overwritten":** the list of `git status` shows them. `git stash` puts them aside,
   `git stash pop` brings them back later.
-- **"invalid reference: feat/mac-window":** the branch is merged. Use `git switch main && git pull`.
 
 ## 2. Build the command line tool, and let it look around
 
