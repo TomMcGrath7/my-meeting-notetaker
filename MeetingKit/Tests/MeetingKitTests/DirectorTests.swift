@@ -9,7 +9,7 @@ import Glibc
 @Suite struct DirectorTests {
     /// Summaries come from this server.
     private func with(_ server: FakeServer) -> (inout MeetingSettings) -> Void {
-        { $0.summaryModel = "small:4b"; $0.summaryServer = server.address }
+        return { $0.summaryModel = "small:4b"; $0.summaryServer = server.address }
     }
 
     private struct Careful: FinalTranscriber {

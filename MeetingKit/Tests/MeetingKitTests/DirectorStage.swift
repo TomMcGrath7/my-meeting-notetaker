@@ -47,20 +47,20 @@ final class ScriptedCalendar: CalendarSource, @unchecked Sendable {  // What cha
     let changes: AsyncStream<Void>
     private let changed: AsyncStream<Void>.Continuation
     private let lock = NSLock()
-    private var events: [CalendarEvent] = []
+    private var known: [CalendarEvent] = []
     private var problem: Error?
 
     init() { (changes, changed) = AsyncStream.makeStream() }
 
     func put(_ events: [CalendarEvent], problem: Error? = nil) {
-        lock.withLock { (self.events, self.problem) = (events, problem) }
+        lock.withLock { known = events; self.problem = problem }
         changed.yield()
     }
 
     func events(from: Date, to: Date) async throws -> [CalendarEvent] {
-        let (events, problem) = lock.withLock { (self.events, self.problem) }
+        let (known, problem) = lock.withLock { (self.known, self.problem) }
         if let problem { throw problem }
-        return events
+        return known
     }
 }
 
