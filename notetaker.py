@@ -854,6 +854,7 @@ def merge(words: list[Word], turns: list[Turn]) -> list[Segment]:
 _SENTENCE_END = re.compile(r"[.!?][\"”')\]]*\s*$")
 _MIN_FLIP_WORDS = 2   # a fragment this short, mid-sentence, wedged between two
                       # blocks of the SAME other speaker is diarizer thrash.
+UNKNOWN_SPEAKER = "Unknown speaker"    # with a number: a voice that is nobody on the list
 
 def _coalesce(segs: list[Segment]) -> list[Segment]:
     """Merge consecutive same-speaker segments into one (copies, never mutates
@@ -873,12 +874,14 @@ def _coalesce(segs: list[Segment]) -> list[Segment]:
 def _absorb_noise_flips(segs: list[Segment]) -> list[Segment]:
     """Reassign a very short, non-sentence fragment to its neighbours when both
     sides are the same OTHER speaker (a one-word speaker flip mid-sentence is
-    almost always a timing artifact, not a real turn)."""
+    almost always a timing artifact, not a real turn). Never the words of an
+    unknown speaker: nobody on the list may be on record for those."""
     out: list[Segment] = []
     for i, s in enumerate(segs):
         prev = out[-1] if out else None
         nxt = segs[i + 1] if i + 1 < len(segs) else None
         if (prev and nxt and prev.speaker == nxt.speaker != s.speaker
+                and not s.speaker.startswith(UNKNOWN_SPEAKER)
                 and len(s.text.split()) <= _MIN_FLIP_WORDS
                 and not _SENTENCE_END.search(s.text)):
             s = replace(s, speaker=prev.speaker)
@@ -1499,7 +1502,7 @@ def name_speakers(segs: list[Segment], roster: list[str],
             strays.add(label)
             continue
         unknown += 1
-        names[label] = f"Unknown speaker {unknown}"
+        names[label] = f"{UNKNOWN_SPEAKER} {unknown}"
         guess = label_map.get(label)
         print(f"warning: a voice that is nobody on the participant list spoke for "
               + (f"{seconds / 60:.0f} min" if seconds >= 60 else f"{seconds:.0f} s")

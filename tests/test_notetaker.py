@@ -2244,6 +2244,15 @@ class TestUnknownSpeaker(unittest.TestCase):
                                "SPEAKER_02": None})
         self.assertEqual(named[2].speaker, "Unknown speaker 1")
 
+    def test_a_stranger_who_cuts_in_is_not_put_into_the_sentence(self):
+        segs = [N.Segment("SPEAKER_00", 0, 4, "we should ship it on Monday and then"),
+                N.Segment("SPEAKER_02", 4, 5, "I refuse"),
+                N.Segment("SPEAKER_00", 5, 7, "tell the client")]
+        named, _ = self._name(segs, {"SPEAKER_00": "Tom", "SPEAKER_02": None})
+        self.assertEqual([(s.speaker, s.text) for s in N.tidy_segments(named)],
+                         [("Tom", segs[0].text), ("Unknown speaker 1", "I refuse"),
+                          ("Tom", segs[2].text)])
+
     def test_small_means_short_and_a_small_part_of_the_talk(self):
         for words, seconds in ((2, 40.0), (60, 20.0)):
             named, _ = self._name(self._meeting(words, seconds),
