@@ -136,7 +136,7 @@ final class Job: ObservableObject, Identifiable {
     // model, and running them off-box costs this Mac no RAM. An 18 GB local
     // model beside an IDE and a VM is what took the machine down on 2026-08-27.
     @Published var backend: Backend = .claudeSub
-    @Published var model: String = "sonnet"
+    @Published var model: String = ""                 // blank = not picked: notetaker.py chooses its default
     @Published var denoise = false
     @Published var diarize: DiarizeEngine = .pyannote
     @Published var asrModel: String = "1.7B"          // 0.6B = faster, 1.7B = accurate
@@ -173,16 +173,9 @@ final class Job: ObservableObject, Identifiable {
         diarize = o.diarize; asrModel = o.asrModel; language = o.language
     }
 
-    /// Default model name to show when the backend toggles.
-    func backendChanged() {
-        switch backend {
-        // qwen3:8b (~5 GB) rather than qwen3-coder:latest (18 GB) — the local
-        // default has to fit beside whatever else is already open.
-        case .ollama:    if model.isEmpty || model.contains("claude") || model.contains("sonnet") || model.contains("opus") { model = "qwen3:8b" }
-        case .claudeSub: model = "sonnet"
-        case .anthropic: if model.isEmpty || !model.contains("claude") { model = "claude-opus-4-8" }
-        }
-    }
+    /// A model name belongs to one backend, so a new backend starts without
+    /// one. The defaults live in notetaker.py alone, never here.
+    func backendChanged() { model = "" }
 
     func accept(_ url: URL) {
         audioURL = url
@@ -396,12 +389,8 @@ final class JobQueue: ObservableObject {
         var args = [Repo.processSh, audio.path]
         var env = ProcessInfo.processInfo.environment
         env["LLM_BACKEND"] = j.backend.llmBackend
-        switch j.backend {
-        case .ollama:
-            env["OLLAMA_MODEL"] = j.model            // process.sh passes this as --model-llm
-        case .claudeSub, .anthropic:
-            args += ["--model-llm", j.model]         // model id/alias is a pass-through flag
-        }
+        let model = j.model.trimmingCharacters(in: .whitespaces)
+        if !model.isEmpty { args += ["--model-llm", model] }   // only when one was picked
         if j.denoise { args.append("--denoise") }
         args += ["--diarize-engine", j.diarize.rawValue]
         args += ["--model", j.asrModel]              // ASR/align size (0.6B|1.7B)
@@ -833,7 +822,8 @@ struct JobRow: View {
 
     private var detail: String {
         let who = job.participants.trimmingCharacters(in: .whitespacesAndNewlines)
-        return [job.backend.rawValue + " · " + job.model, who.isEmpty ? nil : who]
+        let model = job.model.isEmpty ? "default model" : job.model
+        return [job.backend.rawValue + " · " + model, who.isEmpty ? nil : who]
             .compactMap { $0 }.joined(separator: "  ·  ")
     }
 
@@ -981,7 +971,7 @@ struct MemoView: View {
             .fixedSize()
             .onChange(of: job.backend) { _ in job.backendChanged() }
 
-            TextField("model", text: $job.model)
+            TextField("default model", text: $job.model)
                 .textFieldStyle(.roundedBorder)
                 .frame(minWidth: 140)
 
