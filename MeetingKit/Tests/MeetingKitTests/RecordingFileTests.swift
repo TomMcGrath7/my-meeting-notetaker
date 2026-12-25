@@ -102,18 +102,20 @@ import Testing
 
     /// Two devices never run at exactly the same speed: here one gives 100 samples too few in a million.
     @Test func bothChannelsStayInStepForHours() throws {
-        let t = try TempFolder(), (r, url) = try recorder(t)
-        var worst = 0.0
+        let t = try TempFolder(), (r, _) = try recorder(t)
+        var worst = 0.0, touched = 0.0
         for i in 0..<3600 {
             // The clock says one second per block; the device delivers a little less than that.
             let samples = [Int16](repeating: 3, count: 16_000 - (i % 5 == 0 ? 8 : 0))
+            let before = r.seconds, given = Double(samples.count) / 16_000
             _ = try r.take(AudioBlock(channel: .me, start: Double(i), samples: samples), elapsed: Double(i))
+            touched += abs(r.seconds - before - given)
             worst = max(worst, abs(r.seconds - Double(i + 1)))
         }
         #expect(worst <= 0.021)
         try r.close()
-        // And almost nothing was touched: small differences are not cut or filled block by block.
-        #expect(try WAVReader(url).read().filter { $0 == 0 }.count < 6000)
+        // And almost nothing was touched: the device gave 0.36 s too little, and that is what was filled.
+        #expect(touched < 0.375)
     }
 
     @Test(arguments: [1e7, .infinity, .nan, -400, 1e300]) func aMadClockIsReportedAndCostsNoSound(start: Double) throws {
@@ -134,6 +136,9 @@ import Testing
         _ = try r.take(block(.me, 0, 1), elapsed: 1)
         #expect(try r.take(block(.me, 1800, 1), elapsed: 1801).problem == nil)
         #expect(r.seconds == 1801)
+        // The Mac slept through the night: not a file full of silence, and the sound goes on.
+        let next = try r.take(block(.me, 30_000, 1), elapsed: 30_001)
+        #expect(next.problem != nil && next.block?.start == 1801 && r.seconds == 1802)
         try r.close()
     }
 

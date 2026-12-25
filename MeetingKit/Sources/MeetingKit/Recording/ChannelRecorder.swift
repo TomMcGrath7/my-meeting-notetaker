@@ -14,6 +14,8 @@ final class ChannelRecorder {
     static let mostOverlap = 2.0
     /// A gap up to this long is always filled; a longer one only when that much time really has passed.
     static let mostGap = 600.0
+    /// Longer than this no gap is filled: a Mac that slept through the night is no recording of silence.
+    static let longestGap = 4 * 3600.0
 
     struct Written {
         /// What went into the file, with the time it has there. Nil when all of it was there already.
@@ -51,7 +53,8 @@ final class ChannelRecorder {
         let place = block.start.isFinite && abs(block.start) < 1e9 ? Int((block.start * rate).rounded()) : nil
         func fits(_ gap: Int) -> Bool {
             Double(gap) >= -Self.mostOverlap * rate
-                && (Double(gap) <= Self.mostGap * rate || seconds + Double(gap) / rate <= elapsed + 60)
+                && (Double(gap) <= Self.mostGap * rate
+                    || (Double(gap) <= Self.longestGap * rate && seconds + Double(gap) / rate <= elapsed + 60))
         }
         // After a jump the clock may also come back to its old time: what fits best is right.
         let ways = place.map { place in Set([shift, 0]).map { (shift: $0, gap: place + $0 - writer.samples) } } ?? []

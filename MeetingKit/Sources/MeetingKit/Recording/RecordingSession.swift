@@ -471,6 +471,8 @@ public actor RecordingSession {
             await liveEvents.value
         }
         guard !done else { return }
+        livePump.cancel()
+        liveEvents.cancel()
         // What became of the sound the engine still had is unknown, so it is a hole.
         unheard.takeMissed("the speech engine did not finish in time after the call").forEach(add)
     }

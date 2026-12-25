@@ -92,6 +92,7 @@ final class ScriptedEngine: LiveTranscriber, @unchecked Sendable {
 
     init() { (events, say) = AsyncStream.makeStream() }
     var fed: [AudioBlock] { lock.withLock { _fed } }
+    var count: Int { lock.withLock { _fed.count } }
 
     func prepare() async throws { if let prepareError { throw prepareError } }
     func feed(_ block: AudioBlock) async {

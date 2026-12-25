@@ -356,7 +356,7 @@ import Glibc
             // Speaks as fast as sound comes in.
             for n in 0..<1440 {
                 let start = Double(n * 5)
-                while Double(engine.fed.count) / 2 < start + 5 { try await Task.sleep(nanoseconds: 200_000) }
+                while Double(engine.count) / 2 < start + 5 { try await Task.sleep(nanoseconds: 200_000) }
                 engine.say.yield(.final(channel: n % 2 == 0 ? .me : .them, start: start + 0.5, end: start + 4,
                                         text: "sentence number \(n) of a very long meeting", words: [], speaker: nil))
             }
@@ -365,7 +365,7 @@ import Glibc
         for minute in 0..<120 {
             try await r.play(minute * 60..<(minute + 1) * 60)
             // The live side may not be overtaken: this is a test of length, not of speed.
-            try await eventually("the engine") { r.engine.fed.count == (minute + 1) * 120 }
+            try await eventually("the engine") { r.engine.count == (minute + 1) * 120 }
             if minute == 29 || minute == 119 { memory.append(residentMegabytes()) }
         }
         try await talking.value
