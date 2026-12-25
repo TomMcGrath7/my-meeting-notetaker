@@ -164,6 +164,30 @@ private let goodAnswer = """
         #expect(model.calls.count == 1)
     }
 
+    /// The careful transcript has other line numbers. Who opens the summary afterwards must be told.
+    @Test func aSummaryOfTheLiveTranscriptIsNotTheLastWord() async throws {
+        let t = TempStore(), m = try meeting(t)
+        try t.store.update(m.id) { $0.madeBy["transcript"] = nil; $0.state = .recorded }
+        let summariser = Summariser(model: ScriptedModel { _, _ in ModelReply(text: goodAnswer) })
+        _ = try await summariser.summarise(m.id, in: t.store)
+        let early = try t.store.load(m.id)
+        #expect(early.state == .recorded && early.madeBy["summary"] == "scripted", "the careful transcript is still to come")
+        #expect(early.summaryOf != nil && t.store.summaryDoubt(early) == nil)
+
+        try t.store.replaceTranscript(m.id, with: [line(1, "Bob", 0, "This was not heard during the call.")] + talk, madeBy: "careful")
+        #expect(t.store.summaryDoubt(try t.store.load(m.id))?.contains("changed after this summary") == true)
+        _ = try await summariser.summarise(m.id, in: t.store)
+        let after = try t.store.load(m.id)
+        #expect(after.state == .summarised && t.store.summaryDoubt(after) == nil)
+        // Written by a program that says nothing about it: not known is not a doubt.
+        #expect(try t.store.summaryDoubt(t.store.update(m.id) { $0.summaryOf = nil }) == nil)
+    }
+
+    @Test func aTimeNoRecordingCanHaveIsStillATime() {
+        #expect(clock(3723.9) == "1:02:03" && clock(-5) == "00:00")
+        #expect(clock(1e300) == "277777:46:40" && clock(-1e300) == "00:00" && clock(.nan) == "00:00" && clock(.infinity) == "277777:46:40")
+    }
+
     // MARK: when it goes wrong
 
     @Test func aCutOffAnswerGetsOneMoreTryWithMoreRoom() async throws {
@@ -274,6 +298,46 @@ private let goodAnswer = """
         #expect(summary.markdown(facts(), longTalk, .en).contains("## Also noted\n\n- Anna: send report 200 (end of the week) [200] 16:43"))
     }
 
+    /// Two things said in one line are two things, a question counts too, and notes without the form are kept whole.
+    @Test(arguments: ["ABOUT\nA plan.\nDECISIONS\n- The plan is fine [1]", "Only that the plan is fine [1]."])
+    func whatAPartNotedIsNeverLostInSilence(ending: String) async throws {
+        let model = ScriptedModel(contextTokens: 4096) { call, _ in
+            if call.user.contains("notes on its parts") { return ModelReply(text: ending) }
+            if call.user.contains("PART 1 OF") {
+                return ModelReply(text: "ABOUT\nA plan.\nDECISIONS\n- The plan is fine [1]\n- The roof is made of copper [1]\nACTIONS\nnone\nQUESTIONS\n- Who pays for the roof? [2]")
+            }
+            if call.user.contains("PART 2 OF") { return ModelReply(text: "The team decided to sell the garden.\n\n- Bob will tell the neighbours") }
+            return ModelReply(text: "ABOUT\nMore of the plan.\nDECISIONS\nnone")
+        }
+        let summary = try await Summariser(model: model).summarise(facts(), longTalk)
+        #expect(summary.alsoNoted == [.init(text: "The roof is made of copper", lines: [1]), .init(text: "Who pays for the roof?", lines: [2]),
+                                      .init(text: "The team decided to sell the garden.", lines: []), .init(text: "Bob will tell the neighbours", lines: [])])
+        #expect(summary.notices.count == 2 && summary.notices[1].contains("noted on part 2 did not have the form"))
+        #expect(summary.markdown(facts(), longTalk, .en).hasSuffix("""
+
+            ## Also noted
+
+            - The roof is made of copper [1] 00:05
+            - Who pays for the roof? [2] 00:10
+            - The team decided to sell the garden. [?]
+            - Bob will tell the neighbours [?]
+
+            """))
+    }
+
+    @Test func anItemIsKnownByItsLineAndItsWords() {
+        func missing(_ items: [(String, [Int])], _ kept: [(String, [Int])]) -> [String] {
+            Summary.missing(items.map { .init(text: $0.0, lines: $0.1) }, in: kept.map { .init(text: $0.0, lines: $0.1) }).map(\.text)
+        }
+        // Of two in one line the one that is gone, whatever the order.
+        #expect(missing([("Send report 100", [5]), ("Send report 200", [5])], [("Anna sends report 200 to the team", [5])]) == ["Send report 100"])
+        #expect(missing([("Send report 200", [5]), ("Send report 100", [5])], [("Anna sends report 200 to the team", [5])]) == ["Send report 100"])
+        #expect(missing([("Take the second floor because it is cheaper", [2, 3])], [("They chose a floor", [3])]).isEmpty)
+        #expect(missing([("Take the second floor", [3])], [("Take the second floor", [])]).isEmpty)
+        #expect(missing([("Sell the garden", [])], [("Take the second floor", [])]) == ["Sell the garden"])
+        #expect(missing([("Sell the garden", [4])], []) == ["Sell the garden"])
+    }
+
     /// A part may only point to its own lines, the final answer only to lines in the notes.
     @Test func pointersToLinesTheModelDidNotSeeAreRemoved() async throws {
         let model = ScriptedModel(contextTokens: 8192) { _, _ in ModelReply(text: "ABOUT\nA plan.\nDECISIONS\n- All fine [1]") }
@@ -366,6 +430,70 @@ private let goodAnswer = """
         #expect(text.contains("> Note: 1 item marked [?] names no line") && text.contains("- Rent nothing [?]\n"))
     }
 
+    /// Small models put in all kinds of things for "nothing". One of these once ended the whole program.
+    @Test(arguments: ["- …", "- ✅", "•", "\"", "- -", "| - | - | - |", "|  |  |  |", "- None mentioned.", "- None identified", "- _None_", "- **None.**", "- No decisions have been made yet",
+                      "- There were no open questions.", "- Keine Entscheidungen getroffen", "- Es wurden keine Aufgaben vereinbart.", "- Geen besluiten genomen", "- Ninguna decisión tomada",
+                      "- None in this part of the meeting", "- No decisions were made in this meeting."])
+    func nothingIsNothing(row: String) {
+        let s = read("ABOUT\nThey chose a floor.\nDECISIONS\n- Take the second floor [3]\n\(row)\nACTIONS\n| Bob | ask about the movers | Friday [5] |\n\(row)\nQUESTIONS\n\(row)")
+        #expect(s.decisions == [.init(text: "Take the second floor", lines: [3])])
+        #expect(s.actions == [.init(who: "Bob", what: "ask about the movers", due: "Friday", lines: [5])])
+        #expect(s.questions.isEmpty && s.alsoNoted.isEmpty && s.plain == nil && s.removedNames.isEmpty)
+        #expect(read("ABOUT\n\u{1F642}\nDECISIONS\n- Take the second floor [3]").about == "")
+    }
+
+    @Test(arguments: ["No meeting", "No decision on the budget", "None of the rooms has a window", "Nobody pays for the movers", "Keine Hunde im Büro"])
+    func aNoThatSaysSomethingIsKept(row: String) {
+        #expect(read("DECISIONS\n- \(row) [3]").decisions == [.init(text: row, lines: [3])])
+    }
+
+    @Test(arguments: [
+        ("|  | send the signed offer | Friday [4] |", nil, "send the signed offer", "Friday"), ("|  | renegotiate parking | Monday [5] |", nil, "renegotiate parking", "Monday"),
+        ("-  | ask who pays for the movers | ? [5]", nil, "ask who pays for the movers", nil), ("|  | send the offer |  | [4]", nil, "send the offer", nil),
+        ("| Anna | send the offer |  | [4]", "Anna", "send the offer", nil), ("| Anna | send the offer [4]", "Anna", "send the offer", nil),
+        ("| Anna Example | send the offer | Friday [4]", "Anna Example", "send the offer", "Friday"), ("- Bob and Anna | call the bank [5]", "Bob and Anna", "call the bank", nil),
+        // Without a name in front nobody knows which cell is which: all of it stays.
+        ("- send the offer | Friday [4]", nil, "send the offer, Friday", nil), ("- renegotiate parking | Monday | ? [5]", nil, "renegotiate parking, Monday", nil),
+    ] as [(String, String?, String, String?)])
+    func aTaskSurvivesAnEmptyCell(row: String, who: String?, what: String, due: String?) {
+        let s = read("ACTIONS\n\(row)")
+        #expect(s.actions.map(\.who) == [who] && s.actions.map(\.what) == [what] && s.actions.map(\.due) == [due], "\(s.actions)")
+        #expect(s.removedNames.isEmpty)
+    }
+
+    /// Names in a sentence stay where they are, but the reader is told.
+    @Test func namesNobodySaidArePointedOut() async throws {
+        let model = ScriptedModel { _, _ in ModelReply(text: """
+            ABOUT
+            Charlotte Dupont led the meeting on 24 December. Discussed was the second floor.
+            DECISIONS
+            - Charlotte Dupont approved the second floor [3]
+            ACTIONS
+            - Charlotte Dupont will call the bank by Friday [4]
+            QUESTIONS
+            - Do we still use Slack, as Anna said? [5]
+            """) }
+        let summary = try await Summariser(model: model).summarise(facts(), talk)
+        #expect(summary.unheardNames == ["Charlotte Dupont", "Slack"])
+        #expect(summary.markdown(facts(), talk, .en).contains("not on the guest list: Charlotte Dupont, Slack. Check them."))
+        // The owner's own notes are a source too.
+        #expect(try await Summariser(model: model).summarise(facts(), talk, notes: "ask Charlotte Dupont").unheardNames == ["Slack"])
+        #expect(try await Summariser(model: ScriptedModel { _, _ in ModelReply(text: goodAnswer) }).summarise(facts(), talk).unheardNames.isEmpty)
+        let german = KnownNames(facts(), [line(1, "Me", 0, "wir nehmen die Wohnung")])
+        #expect(german.unheard(in: "Die Entscheidung über den Vertrag mit Charlotte Dupont fehlt. Nächste Schritte: das Angebot.", nouns: true) == ["Charlotte Dupont"])
+    }
+
+    /// Whoever can send an invitation chooses the title. A viewer would load the picture when the file is opened.
+    @Test func noPictureIsEverLoaded() {
+        for marks in ["!", "!!", "!!!!!"] {
+            let evil = "Sync \(marks)[x](http://evil.example/p.png)"
+            #expect(Summary.harmless(evil) == "Sync [x](http://evil.example/p.png)")
+            let text = read("ABOUT\n\(evil)\nDECISIONS\n- \(evil) [3]\nACTIONS\n- Bob | \(evil) | \(evil) [3]").markdown(facts(evil), talk, .en)
+            #expect(text.contains("evil.example") && !text.contains("!["), "\(text)")
+        }
+        #expect(Summary.harmless("Good! Done!") == "Good! Done!")
+    }
+
     @Test func aGuessedSpeakerStaysAGuess() {
         var lines = talk
         lines[3].unsure = true
@@ -374,6 +502,8 @@ private let goodAnswer = """
         #expect(s.actions.map(\.isUnsure) == [true, false])  // line 2 is hers for certain
         #expect(s.markdown(facts(), lines, .en).contains("**Anna Example** (speaker not certain): send the offer"))
         #expect(read(answer).actions.map(\.isUnsure) == [false, false])
+        // Models shorten names, and a name that did not speak there does not make the line certain.
+        #expect(read("ACTIONS\n- Anna | send the offer | Friday [4]\n- Bob | send the offer | Friday [4]\n- Me | send the offer | Friday [3, 4]", lines).actions.map(\.isUnsure) == [true, true, false])
     }
 
     @Test func textWithoutTheFormIsKeptAndMarked() async throws {

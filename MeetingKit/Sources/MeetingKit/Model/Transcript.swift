@@ -85,7 +85,8 @@ public enum SpeakerName {
 
 /// `1:02:03` or `02:03`, the way times are written in every readable file.
 public func clock(_ seconds: Double) -> String {
-    let s = max(0, Int(seconds.rounded(.down)))
+    // Files come from outside: a number no recording can have must not end the program.
+    let s = Int(min(max(0, seconds), 1e9).rounded(.down))
     let (h, m, r) = (s / 3600, s / 60 % 60, s % 60)
     func two(_ n: Int) -> String { n < 10 ? "0\(n)" : "\(n)" }
     return h > 0 ? "\(h):\(two(m)):\(two(r))" : "\(two(m)):\(two(r))"

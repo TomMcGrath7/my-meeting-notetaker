@@ -294,7 +294,7 @@ public struct MeetingStore: Sendable {
     // MARK: coding
 
     private static let knownKeys: Set<String> = ["format", "id", "title", "start", "end", "state", "app",
-                                                 "calendarEventID", "people", "madeBy", "problems"]
+                                                 "calendarEventID", "people", "madeBy", "problems", "summaryOf"]
 
     static var decoder: JSONDecoder {
         let d = JSONDecoder()

@@ -1,8 +1,8 @@
 import Foundation
 
 /// Reads what the model wrote. It forgives the form (small models add bold, numbers, tables and headings
-/// in their own language) but not the content: pointers to lines that do not exist and names nobody
-/// said are taken out and counted.
+/// in their own language) but not the content: pointers to lines that do not exist, and people for a task
+/// whom nobody named, are taken out and counted.
 struct SummaryReply {
     /// The numbers the model was shown.
     let lineIDs: Set<Int>
@@ -22,6 +22,7 @@ struct SummaryReply {
             if line.isEmpty || line.hasPrefix("```") || (line.count > 2 && line.allSatisfy { "-*_= ".contains($0) }) { continue }
             if let (found, rest) = Self.heading(line) {
                 section = found
+                unknownHeading = ""
                 known = true
                 if rest.isEmpty { continue }
                 line = rest
@@ -34,9 +35,9 @@ struct SummaryReply {
             case nil: before.append(line)
             case .about: about.append(line)
             case let kind?:
-                if line.hasPrefix("|"), line.allSatisfy({ "|-: ".contains($0) }) {
+                if line.hasPrefix("|"), line.contains("--"), line.allSatisfy({ "|-: ".contains($0) }) {
                     if rows.last?.0 == kind { rows.removeLast() }  // The rule under a table's head.
-                } else if raw.first?.isWhitespace == true, !Self.isBullet(line), let last = rows.indices.last, rows[last].0 == kind {
+                } else if raw.first?.isWhitespace == true, !line.hasPrefix("|"), !Self.isBullet(line), let last = rows.indices.last, rows[last].0 == kind {
                     rows[last].1 += " " + line
                 } else {
                     rows.append((kind, kind == .other && !unknownHeading.isEmpty ? "\(unknownHeading): \(Self.withoutBullet(line))" : line))
@@ -75,13 +76,26 @@ struct SummaryReply {
 
     private func action(_ text: String, _ ids: [Int], _ removedNames: inout [String]) -> Summary.Action {
         var cells = text.components(separatedBy: "|").map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " *_")) }
-        while cells.count > 1, cells.first == "" { cells.removeFirst() }
+        // The bars at the edges of a table are no cells. An empty first cell is one: nobody took the task.
+        if cells.count > 2, text.hasPrefix("|"), text.hasSuffix("|") {
+            cells = Array(cells.dropFirst().dropLast())
+        } else if cells.count > 1, cells[0].isEmpty, cells.count > 3 || names.isPerson(cells[1]) {
+            cells.removeFirst()
+        }
         while cells.count > 1, cells.last == "" { cells.removeLast() }
         var who: String?, due: String?, what = cells[0]
-        if cells.count > 1 {
+        if cells.count > 2 {
             who = cells[0]
             what = cells[1]
             due = cells.dropFirst(2).joined(separator: ", ")
+        } else if cells.count == 2 {
+            // Who and what, or what and when. Without a name in front nothing is said about which is which.
+            if Self.isUnknown(cells[0]) || names.isPerson(cells[0]) {
+                who = cells[0]
+                what = cells[1]
+            } else {
+                what = cells.filter { !Self.isUnknown($0) }.joined(separator: ", ")
+            }
         } else if let colon = what.firstIndex(of: ":"), names.isPerson(String(what[..<colon])) {
             who = String(what[..<colon])
             what = String(what[what.index(after: colon)...])
@@ -93,12 +107,18 @@ struct SummaryReply {
         what = what.trimmingCharacters(in: CharacterSet(charactersIn: " *_"))
         who = said(who)
         if let name = who, !names.knows(name) {
-            if !removedNames.contains(name) { removedNames.append(name) }
+            if !KnownNames.looksLikeOne(name) {
+                what = "\(name), \(what)"  // Not a person but a part of the task, in the wrong cell.
+            } else if !removedNames.contains(name) {
+                removedNames.append(name)
+            }
             who = nil
         }
         // The name is a guess when every line this person spoke, of those the action rests on, is marked so.
-        let own = ids.compactMap { speakers[$0] }.filter { $0.name == who.map(fold) }
-        return Summary.Action(who: who, isUnsure: !own.isEmpty && own.allSatisfy(\.unsure), what: what, due: said(due), lines: ids)
+        // When none of them is by somebody of that name, it takes a doubt about all of them.
+        let spoke = ids.compactMap { speakers[$0] }, own = spoke.filter { KnownNames.isSame($0.name, who ?? "") }
+        let isUnsure = who != nil && !spoke.isEmpty && (own.isEmpty ? spoke : own).allSatisfy(\.unsure)
+        return Summary.Action(who: who, isUnsure: isUnsure, what: what, due: said(due), lines: ids)
     }
 
     // MARK: headings and bullets
@@ -115,6 +135,8 @@ struct SummaryReply {
             (.questions, ["questions", "question", "open questions", "open points", "offene fragen", "offene punkte", "fragen",
                           "open vragen", "vragen", "openstaande vragen", "preguntas", "preguntas abiertas", "questions ouvertes",
                           "domande", "domande aperte", "perguntas", "perguntas em aberto"]),
+            // The notes on the parts of a long meeting have it, so a model may copy it.
+            (.other, ["also", "also noted"]),
         ]
         return Dictionary(known.flatMap { section, names in names.map { ($0, section) } }, uniquingKeysWith: { a, _ in a })
     }()
@@ -125,7 +147,7 @@ struct SummaryReply {
             fold(s.trimmingCharacters(in: CharacterSet(charactersIn: "#*_-:=.()[]0123456789 \t")))
         }
         if let section = headings[plain(line)] { return (section, "") }
-        guard let colon = line.firstIndex(of: ":"), let section = headings[plain(line[..<colon])] else { return nil }
+        guard let colon = line.firstIndex(of: ":"), let section = headings[plain(line[..<colon])], section != .other else { return nil }
         return (section, line[line.index(after: colon)...].trimmingCharacters(in: CharacterSet(charactersIn: " *_")))
     }
 
@@ -152,22 +174,36 @@ struct SummaryReply {
     }
 
     private static func isUnknown(_ s: String) -> Bool {
-        let bare = fold(s).trimmingCharacters(in: CharacterSet(charactersIn: "-–—?.()/* "))
+        let bare = fold(s).trimmingCharacters(in: CharacterSet(charactersIn: "-–—?.()/*_ "))
         return bare.isEmpty || ["none", "n/a", "na", "unknown", "unclear", "not clear", "not said", "not specified", "not mentioned",
                                 "no date", "tbd", "keine", "kein", "unbekannt", "unklar", "offen", "nicht genannt", "geen", "onbekend",
                                 "niet genoemd", "ninguno", "ninguna", "desconocido", "no dicho", "sin fecha", "aucun", "aucune"].contains(bare)
     }
 
-    /// "none", "No decisions were made.", "Keine Entscheidungen".
+    /// "none", "No decisions were made.", "None mentioned", "Keine offenen Fragen", or a line without a single
+    /// word, like "…". Every word has to say nothing: "No decision on the budget" is worth keeping.
     private static func isNothing(_ s: String) -> Bool {
         if isUnknown(s.replacingOccurrences(of: "|", with: "")) { return true }
         let w = words(s)
         // The example of the prompt, copied.
-        if ["what was decided", "who what by when", "what stayed open"].contains(w.joined(separator: " ")) { return true }
-        return w.count <= 6 && ["no", "none", "keine", "geen", "ninguna", "ninguno", "aucune", "aucun", "nessuna", "nenhuma"].contains(w[0])
-            && w.dropFirst().contains { word in ["decision", "entscheid", "beschl", "beslis", "beslu", "action", "aufgab", "actie", "accion", "tarea",
-                                                 "question", "frage", "vrage", "pregunt", "item", "punkt", "punt"].contains { word.hasPrefix($0) } }
+        if w.isEmpty || ["what was decided", "who what by when", "what stayed open"].contains(w.joined(separator: " ")) { return true }
+        // "in this meeting" may follow. Without the "in" it is a part of what is said: "No meeting".
+        let first = w.prefix { !["in", "im", "en", "em"].contains($0) }
+        func isHollow(_ word: String) -> Bool { noWords.contains(word) || fillers.contains(word) || hollow.contains { word.hasPrefix($0) } }
+        return first.contains(where: noWords.contains) && first.allSatisfy(isHollow) && w.dropFirst(first.count).allSatisfy { isHollow($0) || places.contains($0) }
     }
+
+    private static let noWords: Set<String> = ["no", "none", "nothing", "kein", "keine", "keinen", "nichts", "geen", "niets", "ningun", "ninguna", "ninguno",
+                                               "nada", "aucun", "aucune", "rien", "nessun", "nessuna", "niente", "nenhum", "nenhuma"]
+    private static let fillers: Set<String> = ["there", "were", "was", "are", "is", "have", "has", "been", "any", "made", "taken", "open", "new", "or", "at", "all", "yet", "further",
+                                               "es", "gab", "gibt", "wurde", "wurden", "sind", "offene", "offenen", "er", "zijn", "werden", "se", "hay", "han",
+                                               "abiertas", "ouverte", "ouvertes", "aperta", "aperte", "aberto"]
+    /// How the words begin that only repeat the heading or mean "said".
+    private static let hollow = ["decision", "decided", "entscheid", "beschl", "beslis", "beslu", "action", "aktion", "aufgab", "actie", "accion", "azion", "tarea", "tarefa", "task",
+                                 "question", "frage", "vrage", "pregunt", "domand", "pergunt", "item", "punkt", "punt", "mention", "identif", "stated", "noted", "recorded", "discussed",
+                                 "specified", "assigned", "agreed", "raised", "asked", "remain", "explicit", "genannt", "erwahnt", "getroffen", "besprochen", "vereinbart",
+                                 "festgehalten", "genoemd", "genomen", "vermeld", "besproken", "mencionad", "tomad", "menzionat", "mencionat"]
+    private static let places: Set<String> = ["in", "im", "en", "em", "of", "this", "the", "part", "meeting", "transcript", "diesem", "teil", "dit", "deel", "esta", "parte", "reunion"]
 
     // MARK: pointers
 
@@ -230,21 +266,73 @@ struct SummaryReply {
     }
 }
 
-/// Which names a summary may use: the people of the meeting and every word that was said in it.
+/// Which names a summary may use: the people of the meeting and every word that was said in it or that the
+/// owner typed.
 struct KnownNames {
     private let people: Set<String>
     private let said: Set<String>
 
-    init(_ meeting: Meeting, _ lines: [TranscriptLine]) {
+    init(_ meeting: Meeting, _ lines: [TranscriptLine], notes: String? = nil) {
         let names = meeting.people.map(\.name) + lines.map(\.speaker)
-        people = Set(names.flatMap { [fold($0)] + words($0).prefix(1) })
-        said = Set((names + [meeting.title] + lines.map(\.text)).flatMap(words))
+        people = Set(names.flatMap(words))
+        said = Set((names + [meeting.title, meeting.app ?? "", notes ?? ""] + lines.map(\.text)).flatMap(words))
     }
 
-    func isPerson(_ name: String) -> Bool { people.contains(fold(name.trimmingCharacters(in: CharacterSet(charactersIn: " *_")))) }
+    private static let joining: Set<String> = ["and", "und", "en", "y", "et", "e", "not", "certain"]
+    private static func parts(_ name: String) -> [String] { words(name).filter { !joining.contains($0) } }
+
+    func isPerson(_ name: String) -> Bool {
+        let parts = Self.parts(name)
+        return !parts.isEmpty && parts.allSatisfy(people.contains)
+    }
 
     func knows(_ name: String) -> Bool {
-        let parts = words(name).filter { !["and", "und", "en", "y", "et", "not", "certain"].contains($0) }
+        let parts = Self.parts(name)
         return !parts.isEmpty && parts.allSatisfy(said.contains)
+    }
+
+    /// Models shorten names: "Anna" is "Anna Example".
+    static func isSame(_ a: String, _ b: String) -> Bool {
+        let a = Set(parts(a)), b = Set(parts(b))
+        return !a.isEmpty && !b.isEmpty && (a.isSubset(of: b) || b.isSubset(of: a))
+    }
+
+    /// "Charlotte Dupont", not "renegotiate parking".
+    static func looksLikeOne(_ s: String) -> Bool {
+        s.split(whereSeparator: \.isWhitespace).allSatisfy { $0.first?.isUppercase == true || joining.contains(fold(String($0))) }
+    }
+
+    private static let datesAndDays = Set(MeetingLanguage.allCases.flatMap { language in
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.locale = Locale(identifier: language.rawValue)
+        return (calendar.monthSymbols + calendar.weekdaySymbols).flatMap(words)
+    })
+
+    /// Names the model may have made up: words with a capital letter inside of a sentence that nobody said.
+    /// The first word of a sentence has its capital from there, so it counts only together with the next.
+    /// Where all nouns have one (`nouns`), it takes two in a row. This misses some and finds some that are no
+    /// names, so it is good for a remark and not for taking anything out.
+    func unheard(in text: String, nouns: Bool) -> [String] {
+        var out: [String] = [], run: [String] = [], inside = 0, isStart = true
+        func end() {
+            if inside >= (nouns ? 2 : 1) { out.append(run.joined(separator: " ")) }
+            run = []
+            inside = 0
+        }
+        for token in text.split(whereSeparator: \.isWhitespace) {
+            if let mark = token.first, "\"'“„«‘".contains(mark) { end(); isStart = true }
+            let word = token.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+            if word.count > 1, word.first?.isUppercase == true, !words(word).contains(where: { said.contains($0) || Self.datesAndDays.contains($0) }) {
+                run.append(word)
+                if !isStart { inside += 1 }
+            } else {
+                end()
+            }
+            guard let last = token.last(where: { !"*_\"'”“’»)".contains($0) }) else { continue }
+            isStart = ".!?:;…".contains(last)
+            if !last.isLetter, !last.isNumber { end() }
+        }
+        end()
+        return out
     }
 }

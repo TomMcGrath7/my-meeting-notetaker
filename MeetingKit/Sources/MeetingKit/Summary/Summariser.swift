@@ -118,7 +118,7 @@ private struct Attempt {
         guard budget >= 300 else { throw SummaryError.windowTooSmall(model.name, room) }
 
         let spoken = lines.filter { $0.missing == nil }
-        let names = KnownNames(meeting, lines)
+        let names = KnownNames(meeting, lines, notes: notes)
         let speakers = Dictionary(spoken.map { ($0.id, (fold($0.speaker), $0.unsure)) }, uniquingKeysWith: { a, _ in a })
         func reader(_ ids: Set<Int>) -> SummaryReply { SummaryReply(lineIDs: ids, names: names, speakers: speakers) }
 
@@ -141,8 +141,19 @@ private struct Attempt {
             progress("Writing the summary from the notes on \(parts.count) parts.")
             summary = try await merge(found, prompt, budget, reader)
             notices.append("This meeting was too long for \(model.name) to read at once: it was read in \(parts.count) parts.")
+            let loose = found.indices.filter { found[$0].summary.plain != nil }.map { "\($0 + 1)" }
+            if !loose.isEmpty {
+                notices.append("What \(model.name) noted on part \(loose.joined(separator: ", ")) did not have the form it was asked for. It stands under the last heading, unsorted.")
+            }
         }
         guard !summary.isEmpty else { throw SummaryError.empty(model.name) }
+        // Where the language is not known, it may be one that writes nouns like names.
+        let nouns = MeetingLanguage.named(language).map { $0 == .de } ?? true
+        for text in [summary.about] + (summary.items + summary.plainItems).map(\.text) {
+            for name in names.unheard(in: SummaryReply.withoutPointers(text), nouns: nouns) where !summary.unheardNames.contains(name) {
+                summary.unheardNames.append(name)
+            }
+        }
         summary.notices = notices
         return summary
     }
@@ -205,14 +216,12 @@ private struct Attempt {
             notes = next
         }
         var out = try await join(notes)
-        // Small models lose items on the way. What no line of the result points to any more is listed.
-        let mentioned = Notes(title: "", summary: out).ids
+        // Small models lose items on the way. What a part noted and the result does not hold is listed. Part by
+        // part, since parts overlap: the same thing noted in two of them is one thing. Notes without the form
+        // cannot be compared, so all of them are listed.
+        let kept = out.items + out.plainItems
         for part in parts {
-            let items = part.summary.decisions + part.summary.actions.map { a in
-                Summary.Item(text: (a.who.map { "\($0)\(a.isUnsure ? " (speaker not certain)" : ""): " } ?? "") + a.what
-                    + (a.due.map { " (\($0))" } ?? ""), lines: a.lines)
-            }
-            for item in items where mentioned.isDisjoint(with: item.lines) && !out.alsoNoted.contains(item) { out.alsoNoted.append(item) }
+            for item in Summary.missing(part.summary.items, in: kept) + part.summary.plainItems where !out.alsoNoted.contains(item) { out.alsoNoted.append(item) }
         }
         return out
     }
@@ -232,12 +241,35 @@ private struct Attempt {
 }
 
 extension MeetingStore {
-    /// Writes `summary.md`, and into the facts who made it.
+    /// Writes `summary.md`, and into the facts who made it and from which transcript.
     public func saveSummary(_ id: MeetingID, _ text: String, madeBy: String) throws {
+        let mark = try transcriptMark(id)
         try SafeFile.write(text, to: files(id).summary)
         try update(id) {
             $0.madeBy["summary"] = madeBy
-            $0.state = .summarised
+            $0.summaryOf = mark
+            // From the live transcript alone: the careful one is still to come, and whoever makes it looks for
+            // meetings that are `recorded`.
+            if $0.madeBy["transcript"] != nil { $0.state = .summarised }
         }
     }
+
+    /// A sentence for the reader when the line numbers in `summary.md` belong to another transcript than the
+    /// one that is there now. Nil when they fit, and when it is not known.
+    public func summaryDoubt(_ meeting: Meeting) -> String? {
+        guard let made = meeting.summaryOf, let now = try? transcriptMark(meeting.id), now != made else { return nil }
+        return "The transcript was changed after this summary was made, so its line numbers may point to other lines. Make the summary again."
+    }
+
+    private func transcriptMark(_ id: MeetingID) throws -> String? {
+        let url = try files(id).transcript
+        return FileManager.default.fileExists(atPath: url.path) ? shortSum(try Data(contentsOf: url)) : nil
+    }
+}
+
+/// FNV-1a: a short name for some bytes, the same in every program and on every day. Not for secrets.
+func shortSum(_ bytes: some Sequence<UInt8>) -> String {
+    var sum: UInt64 = 0xcbf2_9ce4_8422_2325
+    for byte in bytes { sum = (sum ^ UInt64(byte)) &* 0x100_0000_01b3 }
+    return String(sum, radix: 16)
 }

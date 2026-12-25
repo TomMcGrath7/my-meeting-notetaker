@@ -22,7 +22,7 @@ public struct Summary: Equatable, Sendable {
     public var decisions: [Item] = []
     public var actions: [Action] = []
     public var questions: [Item] = []
-    /// Decisions and actions from the notes on a part that the final answer does not mention any more.
+    /// What the notes on a part hold and the final answer does not, and what stood outside of the form.
     public var alsoNoted: [Item] = []
     /// The model's own words, when they did not have the form that was asked for.
     public var plain: String?
@@ -30,6 +30,8 @@ public struct Summary: Equatable, Sendable {
     public var removedPointers = 0
     /// Names that are neither in the transcript nor on the guest list, and were taken out.
     public var removedNames: [String] = []
+    /// What looks like a name in the text and was never said. It stays where it is, and the reader is told.
+    public var unheardNames: [String] = []
     /// What the reader must know about how this was made, in plain sentences.
     public var notices: [String] = []
     /// The whole transcript, when it was too short to summarise.
@@ -38,6 +40,40 @@ public struct Summary: Equatable, Sendable {
     public init() {}
 
     var isEmpty: Bool { about.isEmpty && decisions.isEmpty && actions.isEmpty && questions.isEmpty && plain == nil }
+
+    /// Every statement with the lines it rests on, whatever it is.
+    var items: [Item] {
+        decisions + actions.map { a in
+            Item(text: (a.who.map { "\($0)\(a.isUnsure ? " (speaker not certain)" : ""): " } ?? "") + a.what + (a.due.map { " (\($0))" } ?? ""), lines: a.lines)
+        } + questions + alsoNoted
+    }
+
+    /// An answer without the form, line by line.
+    var plainItems: [Item] {
+        (plain ?? "").split(whereSeparator: \.isNewline).filter { !words(String($0)).isEmpty }.map { row in
+            Item(text: SummaryReply.withoutBullet(SummaryReply.withoutPointers(String(row))), lines: SummaryReply.pointers(in: String(row)).flatMap(\.1))
+        }
+    }
+
+    /// Which of `items` are not among `kept`. One kept item stands for one item with the same line, the closest
+    /// in words first: two things said in one line are two things.
+    static func missing(_ items: [Item], in kept: [Item]) -> [Item] {
+        let own = items.map { Set(words($0.text)) }, others = kept.map { Set(words($0.text)) }
+        var pairs: [(item: Int, other: Int, common: Double)] = []
+        for (i, a) in items.enumerated() {
+            for (k, b) in kept.enumerated() {
+                let common = Double(own[i].intersection(others[k]).count) / Double(max(1, own[i].union(others[k]).count))
+                // An item that lost its line on the way can only be known by its words.
+                if !Set(a.lines).isDisjoint(with: b.lines) || (a.lines.isEmpty || b.lines.isEmpty) && common > 0.5 { pairs.append((i, k, common)) }
+            }
+        }
+        var found = Set<Int>(), used = Set<Int>()
+        for p in pairs.sorted(by: { ($1.common, $0.item, $0.other) < ($0.common, $1.item, $1.other) }) where !found.contains(p.item) && !used.contains(p.other) {
+            found.insert(p.item)
+            used.insert(p.other)
+        }
+        return items.indices.filter { !found.contains($0) }.map { items[$0] }
+    }
 
     /// `summary.md`. What is missing or doubtful comes first, because a reader stops early.
     func markdown(_ meeting: Meeting, _ lines: [TranscriptLine], _ language: MeetingLanguage) -> String {
@@ -60,9 +96,10 @@ public struct Summary: Equatable, Sendable {
                 "- \(Self.harmless($0.speaker))\($0.unsure ? " (speaker not certain)" : ""): \(Self.harmless($0.text))\(source([$0.id]))\n"
             }.joined()
         }
+        let also = section(headings.alsoNoted, alsoNoted.map { Self.harmless($0.text) + source($0.lines) })
         if let plain {
             return out + plain.split(whereSeparator: \.isNewline).map { Self.harmless(String($0)) }.filter { !$0.isEmpty }
-                .joined(separator: "\n\n") + "\n"
+                .joined(separator: "\n\n") + "\n" + also
         }
         if !about.isEmpty { out += Self.harmless(about) + "\n" }
         out += section(headings.decisions, decisions.map { Self.harmless($0.text) + source($0.lines) })
@@ -76,9 +113,7 @@ public struct Summary: Equatable, Sendable {
             }
             return row + source(a.lines)
         })
-        out += section(headings.questions, questions.map { Self.harmless($0.text) + source($0.lines) })
-        out += section(headings.alsoNoted, alsoNoted.map { Self.harmless($0.text) + source($0.lines) })
-        return out
+        return out + section(headings.questions, questions.map { Self.harmless($0.text) + source($0.lines) }) + also
     }
 
     private var ownNotices: [String] {
@@ -90,9 +125,13 @@ public struct Summary: Equatable, Sendable {
         if !removedNames.isEmpty {
             out.append("The model named somebody who is neither in the transcript nor on the guest list: \(removedNames.joined(separator: ", ")). The name was removed.")
         }
+        if !unheardNames.isEmpty {
+            let more = unheardNames.count > 10 ? " and \(unheardNames.count - 10) more" : ""
+            out.append("These look like names, but nobody said them and they are not on the guest list: \(unheardNames.prefix(10).joined(separator: ", "))\(more). Check them.")
+        }
         let without = decisions.filter(\.lines.isEmpty).count + actions.filter(\.lines.isEmpty).count + questions.filter(\.lines.isEmpty).count
         if without > 0 { out.append("\(without) item\(without == 1 ? "" : "s") marked [?] name\(without == 1 ? "s" : "") no line of the transcript. Check before relying on \(without == 1 ? "it" : "them").") }
-        if !alsoNoted.isEmpty { out.append("Under the last heading stands what the model noted on the way but left out of its final text, or wrote outside of the form.") }
+        if !alsoNoted.isEmpty { out.append("Under the last heading stands what the model noted on the way but did not list in the end, or wrote outside of the form.") }
         return out
     }
 
@@ -110,10 +149,11 @@ public struct Summary: Equatable, Sendable {
     static func harmless(_ s: String) -> String {
         var out = one(s)
         while let first = out.first, "#>".contains(first) { out = String(out.dropFirst()).trimmingCharacters(in: .whitespaces) }
-        out = out.replacingOccurrences(of: "![", with: "[")
         var result = ""
         var last: Character?
         for ch in out {
+            // All of them: with one taken out, "!![" would become "![".
+            if ch == "[" { while result.last == "!" { result.removeLast() } }
             if last == "<", ch.isLetter || "/!?".contains(ch) { result.append(" ") }
             result.append(ch)
             last = ch

@@ -167,9 +167,17 @@ func sentence(_ call: () async throws -> Any) async -> String {
     @Test(arguments: [
         ("localhost", "http://localhost:11434"), ("0.0.0.0:1234", "http://0.0.0.0:1234"), ("http://mac.local:11434/", "http://mac.local:11434"),
         ("http://127.0.0.1:11434/v1", "http://127.0.0.1:11434"), ("[::1]:11434", "http://[::1]:11434"), (" http://box ", "http://box:80"),
+        (":1234", "http://127.0.0.1:1234"),
     ])
     func addressesAreTakenAsPeopleWriteThem(text: String, address: String) throws {
         #expect(try OllamaServer(text).address == address)
+    }
+
+    /// What leaves this machine is said, so a name must not pass for this machine by looking like it.
+    @Test(arguments: [("localhost", true), (":1234", true), ("127.0.0.1", true), ("127.0.1.1:80", true), ("[::1]:11434", true), ("0.0.0.0", true), ("http://mac.local:11434", false),
+                      ("192.168.1.5", false), ("127.example.com", false), ("localhost.example.com", false)])
+    func anotherComputerIsKnownAsOne(text: String, isHere: Bool) throws {
+        #expect(try OllamaServer(text).isThisMachine == isHere)
     }
 
     @Test(arguments: ["", "https://ollama.com", "http://tom:secret@127.0.0.1", "ftp://x", "http://"])

@@ -64,14 +64,18 @@ public enum OllamaError: Error, Equatable, CustomStringConvertible, LocalizedErr
 public struct OllamaServer: Sendable, Equatable {
     /// For messages: `http://127.0.0.1:11434`.
     public let address: String
+    /// False when the text goes over a network, where others may read it: Ollama has no encryption.
+    public let isThisMachine: Bool
     private let http: PlainHTTP
     private let path: String
 
-    /// Takes what people write: `localhost`, `127.0.0.1:11434`, `http://mac.local:11434/`, also with `/v1`.
+    /// Takes what people write: `localhost`, `:11434`, `127.0.0.1:11434`, `http://mac.local:11434/`, also with `/v1`.
     public init(_ text: String = "127.0.0.1:11434") throws {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasScheme = text.contains("://")
-        guard let parts = URLComponents(string: hasScheme ? text : "http://\(text)"), let host = parts.host, !host.isEmpty else {
+        // Ollama itself takes an address that is only a port.
+        let isPort = text.hasPrefix(":") && !text.hasPrefix("::")
+        guard let parts = URLComponents(string: hasScheme ? text : "http://\(isPort ? "127.0.0.1" : "")\(text)"), let host = parts.host, !host.isEmpty else {
             throw OllamaError.badAddress("\"\(text)\" is not an address of an Ollama server. It should look like http://127.0.0.1:11434.")
         }
         // Said without repeating the address: it may hold a password.
@@ -84,6 +88,9 @@ public struct OllamaServer: Sendable, Equatable {
         let bare = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
         let port = parts.port ?? (hasScheme ? 80 : 11434)
         http = PlainHTTP(host: bare, port: port)
+        // 0.0.0.0 is what a server listens on. A client that is given it ends up on its own machine.
+        isThisMachine = ["localhost", "::1", "0.0.0.0", "::"].contains(bare.lowercased())
+            || bare.hasPrefix("127.") && bare.allSatisfy { $0 == "." || $0.isASCII && $0.isNumber }
         address = "http://\(bare.contains(":") ? "[\(bare)]" : bare):\(port)"
         var path = parts.percentEncodedPath
         while path.hasSuffix("/") { path.removeLast() }
@@ -149,11 +156,11 @@ private struct ErrorText: Decodable {
     }
 }
 
-/// A model of an Ollama on this machine. There is no default model: which one fits is the owner's choice.
+/// A model of an Ollama, on this machine unless the owner gave another address. There is no default model: which one fits is the owner's choice.
 public struct OllamaModel: TextModel {
     public let model: String
     public let server: OllamaServer
-    public var name: String { "ollama \(model)" }
+    public var name: String { server.isThisMachine ? "ollama \(model)" : "ollama \(model) at \(server.address)" }
     /// What a prompt and its answer may take together. Room for thinking that cannot be switched off is
     /// already taken off.
     public var contextTokens: Int { window - thinking.room }
