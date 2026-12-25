@@ -23,7 +23,7 @@ private func decibels(_ samples: [Float]) -> Double {
 }
 
 @Suite struct ResamplerTests {
-    @Test(arguments: [8000.0, 11_025, 16_000, 22_050, 24_000, 44_100, 48_000, 96_000])
+    @Test(arguments: [8000.0, 11_025, 16_000, 22_050, 24_000, 44_099, 44_100, 48_000, 48_001, 96_000])
     func aToneKeepsItsPitchLoudnessAndPlace(rate: Double) {
         let input = wave(1000, rate: rate, seconds: 0.5)
         var whole = Resampler(from: rate), cut = Resampler(from: rate)
@@ -35,6 +35,11 @@ private func decibels(_ samples: [Float]) -> Double {
         #expect(once == pieces + cut.finish())
         #expect(abs(once.count - 8000) <= 1)
         #expect(distance(once, 1000) > 45)
+    }
+
+    /// With weights for every place these would take 7 and 139 MB, made anew at every break.
+    @Test(arguments: [48_001.0, 999_999]) func anOddRateCostsLittleMemory(rate: Double) {
+        #expect(Resampler(from: rate).weights.count < 600_000)
     }
 
     @Test(arguments: [9000.0, 12_000, 15_000, 20_000])

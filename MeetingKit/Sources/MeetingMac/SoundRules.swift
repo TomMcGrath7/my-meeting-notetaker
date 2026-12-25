@@ -186,6 +186,8 @@ struct Timeline {
 
     private let channel: AudioChannel
     private var resampler: Resampler?
+    /// One for `rate` that has heard nothing yet: its table is made once, not at every break.
+    private var unused: Resampler?
     private var rate = 0.0
     /// Where the next sound should join on.
     private var expected = 0.0
@@ -207,7 +209,8 @@ struct Timeline {
         if resampler == nil || rate != self.rate || abs(time - expected) > Self.tolerance {
             blocks = finish()
             breaks += 1
-            resampler = Resampler(from: rate)
+            if unused == nil || rate != self.rate { unused = Resampler(from: rate) }
+            resampler = unused
             self.rate = rate
             expected = time
             position = Int((time * Double(AudioBlock.sampleRate)).rounded())
@@ -239,13 +242,20 @@ struct Timeline {
 /// otherwise come back as a false tone in the speech; filter and interpolation are one step, a windowed
 /// sinc. The output is not later than the input.
 struct Resampler {
+    /// At most so many places between two input samples have weights of their own. For a place in between, the
+    /// weights lie on a straight line from one to the next: at 44,099 Hz there would be 16,000 of them. That error is
+    /// smaller than the one of rounding to 16 bit.
+    static let mostPlaces = 256
+
     /// Output sample `n` lies at input sample `n * down / up`.
     private let up: Int
     private let down: Int
     /// How many input samples the filter reaches to each side.
     private let reach: Int
-    /// For each of the `up` places between two input samples: the weights of `2 * reach` samples around it.
-    private let weights: [Float]
+    /// So many places between two input samples have weights: all `up` that occur, when they are not too many.
+    private let places: Int
+    /// For each of them, and for the next input sample itself: the weights of `2 * reach` samples around it.
+    let weights: [Float]
     /// Input that is still needed, and the number of its first sample. Silence stands before the start.
     private var held: [Float]
     private var heldFrom: Int
@@ -259,11 +269,12 @@ struct Resampler {
         // Of the lower of the two rates, 92 % of what it can carry: the filter needs room to fall off.
         let cutoff = 0.92 * min(1, Double(output) / Double(input))
         let reach = Int((16 / cutoff).rounded(.up))
+        let places = min(up, Self.mostPlaces)
         var weights: [Float] = []
-        weights.reserveCapacity(up * 2 * reach)
-        for place in 0..<up {
+        weights.reserveCapacity((places + 1) * 2 * reach)
+        for place in 0...places {
             let row = (0..<2 * reach).map { index -> Double in
-                let distance = Double(index - reach + 1) - Double(place) / Double(up)
+                let distance = Double(index - reach + 1) - Double(place) / Double(places)
                 let x = Double.pi * distance * cutoff
                 let window = 0.5 + 0.5 * cos(Double.pi * distance / Double(reach))
                 return (x == 0 ? 1 : sin(x) / x) * window
@@ -274,6 +285,7 @@ struct Resampler {
         self.up = up
         down = input / a
         self.reach = reach
+        self.places = places
         self.weights = weights
         held = [Float](repeating: 0, count: reach)
         heldFrom = -reach
@@ -295,10 +307,15 @@ struct Resampler {
     private mutating func run(until end: Int) -> [Int16] {
         var out: [Int16] = []
         while next * down / up < end {
-            let sample = next * down / up, place = next * down % up
-            let first = sample - reach + 1 - heldFrom, row = place * 2 * reach
+            let sample = next * down / up, place = next * down % up * places
+            let first = sample - reach + 1 - heldFrom
+            let row = place / up * 2 * reach, after = row + 2 * reach
+            let part = Float(place % up) / Float(up)   // 0 when every place has its own weights
             var sum: Float = 0
-            for index in 0..<2 * reach { sum += held[first + index] * weights[row + index] }
+            for index in 0..<2 * reach {
+                let weight = weights[row + index] + part * (weights[after + index] - weights[row + index])
+                sum += held[first + index] * weight
+            }
             out.append(sum.isNaN ? 0 : Int16((max(-1, min(1, sum)) * 32767).rounded()))
             next += 1
         }
