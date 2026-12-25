@@ -19,7 +19,9 @@ public enum CalendarRules {
         var atMinute: [Int: [Int]] = [:]
         for event in events where isMeeting(event) || (event.isDeclined && !event.isAllDay) {
             let minute = Int(clamped: event.start.timeIntervalSince1970 / 60)
-            if let same = atMinute[minute]?.first(where: { isSame(kept[$0], event) }) {
+            // Copies a few seconds apart may lie on both sides of a full minute.
+            let near = (minute - 1...minute + 1).flatMap { atMinute[$0] ?? [] }
+            if let same = near.first(where: { isSame(kept[$0], event) }) {
                 kept[same] = merged(kept[same], event)
             } else {
                 atMinute[minute, default: []].append(kept.count)
@@ -48,7 +50,7 @@ public enum CalendarRules {
     }
 
     /// The copy that knows more, and what only the other one knows. Does not depend on the order.
-    private static func merged(_ a: CalendarEvent, _ b: CalendarEvent) -> CalendarEvent {
+    static func merged(_ a: CalendarEvent, _ b: CalendarEvent) -> CalendarEvent {
         func worth(_ e: CalendarEvent) -> (Int, Int) { (e.joinLink == nil ? 0 : 1, e.guests.count) }
         let aFirst = worth(a) == worth(b) ? a.id <= b.id : worth(a) > worth(b)
         var best = aFirst ? a : b

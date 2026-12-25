@@ -67,7 +67,7 @@ public struct JoinLink: Hashable, Sendable {
     private static let longest = 8_192
 
     private static func first(in text: String) -> JoinLink? {
-        let bytes = withoutEntities(Array(text.utf8))
+        let bytes = withoutForeignSigns(withoutEntities(Array(text.utf8)))
         var start = 0
         for end in 0...bytes.count where end == bytes.count || endsAddress(bytes[end]) {
             if end - start >= 10, let link = inWord(bytes[start..<end]) { return link }
@@ -77,7 +77,19 @@ public struct JoinLink: Hashable, Sendable {
     }
 
     private static func endsAddress(_ b: UInt8) -> Bool {
-        b <= 0x20 || b >= 0x7F || "\"'<>`|\\^{}".utf8.contains(b)
+        b <= 0x20 || b == 0x7F || "\"'<>`|\\^{}".utf8.contains(b)
+    }
+
+    /// The name of a room may hold a letter such as "ü". Quotation marks, dashes and blanks beyond ASCII end an address
+    /// like their ASCII kin, and so does a script that puts no blank between an address and the next word, as in Japanese.
+    private static func withoutForeignSigns(_ bytes: [UInt8]) -> [UInt8] {
+        guard bytes.contains(where: { $0 >= 0x80 }) else { return bytes }
+        var out = String.UnicodeScalarView()
+        for sign in String(decoding: bytes, as: UTF8.self).unicodeScalars {
+            let isKept = sign.isASCII || (sign.value < 0x0E00 && CharacterSet.alphanumerics.contains(sign))
+            out.append(isKept ? sign : " ")
+        }
+        return Array(String(out).utf8)
     }
 
     /// One word of the text. It can hold more than the address ("Link:https://...") or two in a row.
@@ -151,7 +163,10 @@ public struct JoinLink: Hashable, Sendable {
 
     // MARK: one address
 
-    private static func read(_ address: String, depth: Int) -> JoinLink? {
+    private static func read(_ written: String, depth: Int) -> JoinLink? {
+        // The way every program can open it: "ü" as %C3%BC.
+        let address = written.utf8.allSatisfy { $0 < 0x80 } ? written
+            : written.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "!"..."~")) ?? written
         guard depth < 4, address.utf8.count <= longest, var c = URLComponents(string: address),
               let scheme = c.scheme?.lowercased(), scheme == "https" || scheme == "http",
               c.user == nil, c.password == nil, let host = c.host?.lowercased(), !host.isEmpty else { return nil }
@@ -207,7 +222,7 @@ public struct JoinLink: Hashable, Sendable {
         if under("whereby.com"), !isInfo(host), parts.count == 1 {
             let pages = ["information", "blog", "user", "org", "about", "pricing", "business", "login", "signup",
                          "sign-up", "product", "contact", "download", "embedded", "terms", "privacy"]
-            return pages.contains(first) ? nil : (.whereby, host == "www.whereby.com" ? first : host + "/" + first)
+            return pages.contains(first) ? nil : (.whereby, (host == "www.whereby.com" ? "whereby.com" : host) + "/" + first)
         }
         if host == "meet.jit.si" || host == "8x8.vc" || (host.hasPrefix("jitsi.") && !["jitsi.org", "jitsi.github.io"].contains(host)) {
             // "static" holds the page with the telephone numbers.
