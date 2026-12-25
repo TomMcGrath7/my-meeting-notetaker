@@ -73,13 +73,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
         }
         isQuitting = true
+        OnlyCopy.willEnd()
         model.notes.lock()
         let change = settings?.save(), model = model
         Task {
             await change?.value
             // Up to half a minute, for the last words.
             await model.director.quit()
-            // The new copy waits in main.swift until this one has ended.
+            // The new copy waits until this one has ended.
             if startsAgain {
                 _ = try? Process.run(URL(fileURLWithPath: "/usr/bin/open"), arguments: ["-n", Bundle.main.bundlePath])
             }
