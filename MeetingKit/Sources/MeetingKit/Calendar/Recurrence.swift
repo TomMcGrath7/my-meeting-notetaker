@@ -185,7 +185,9 @@ struct RecurrenceRule {
             if byMonth.isEmpty, byMonthDay.isEmpty, !byDay.isEmpty {
                 days = weekdays(in: period)
             } else {
-                let months = !byMonth.isEmpty ? byMonth : byMonthDay.isEmpty ? [Day.date(start).month] : Array(1...12)
+                // RFC 5545, 3.3.10: a month that the rule does not name is that of the start. "BYMONTHDAY=1" alone is one
+                // day a year, not twelve.
+                let months = byMonth.isEmpty ? [Day.date(start).month] : byMonth
                 days = months.flatMap { inMonth(Day.inMonth(year, $0), start: start) }
             }
         }

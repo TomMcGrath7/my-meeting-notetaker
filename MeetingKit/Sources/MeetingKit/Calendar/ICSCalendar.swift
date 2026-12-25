@@ -389,8 +389,9 @@ struct ICSReader {
         let end = start.second == nil ? local.moment((start.day + length / 86_400) * 86_400) : begin + length
         guard begin < to, end > from || (begin == end && begin >= from) else { return }
         let version = sequence(event)
-        if let old = found[id], old.version >= version { return }
-        if found.count >= Self.mostEvents { return report("There are more than \(Self.mostEvents) events in this time: some are missing.") }
+        let old = found[id]
+        if let old, old.version > version { return }
+        if old == nil, found.count >= Self.mostEvents { return report("There are more than \(Self.mostEvents) events in this time: some are missing.") }
 
         let isAllDay = start.second == nil || event.first("X-MICROSOFT-CDO-ALLDAYEVENT")?.value.uppercased() == "TRUE"
         let (guests, ownerSaidNo) = people(event)
@@ -398,11 +399,14 @@ struct ICSReader {
         // As in `JoinLink.find`: what somebody wrote counts before what the calendar added by itself.
         let links = ["URL", "LOCATION", "CONFERENCE", "X-MICROSOFT-SKYPETEAMSMEETINGURL", "X-GOOGLE-CONFERENCE", "DESCRIPTION", "X-ALT-DESC"]
             .flatMap { event.all($0) }.map(\.text)
-        found[id] = (CalendarEvent(
+        let new = CalendarEvent(
             id: id, title: event.first("SUMMARY")?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
             start: Date(timeIntervalSince1970: Double(begin)), end: Date(timeIntervalSince1970: Double(end)),
             isAllDay: isAllDay, isDeclined: isOff, guests: guests, joinLink: JoinLink.find(in: links)?.url,
-            calendarName: calendarName), version)
+            calendarName: calendarName)
+        // A no to an invitation is no new version of it, and the calendar of the team does not know of it. So of two
+        // copies of the same version neither counts more.
+        if let old, old.version == version { found[id] = (CalendarRules.merged(old.event, new), version) } else { found[id] = (new, version) }
     }
 
     /// The guests without the owner, and whether the owner declined.

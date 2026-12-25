@@ -78,7 +78,10 @@ struct ICSComponent {
             switch property.name {
             case "BEGIN":
                 // An event without its END does not swallow the next one.
-                if part == "VEVENT", let i = open.firstIndex(where: { $0.name == "VEVENT" }) { while open.count > i { close() } }
+                if part == "VEVENT", let i = open.firstIndex(where: { $0.name == "VEVENT" }) {
+                    while open.count > i { close() }
+                    tooDeep = 0
+                }
                 if open.count < 6 { open.append(ICSComponent(name: part)) } else { tooDeep += 1 }
             case "END":
                 if tooDeep > 0 { tooDeep -= 1 } else if let i = open.lastIndex(where: { $0.name == part }), i > 0 {
