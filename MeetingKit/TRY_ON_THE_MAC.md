@@ -20,7 +20,7 @@ fixes it. Look through it first if it comes from step 4 or later: it may hold na
 cd ~/GitHub/my-meeting-notetaker
 sw_vers -productVersion && swift --version
 git status --short
-git fetch && git switch feat/mac-window && git pull
+git switch main && git pull
 ```
 
 - **Good:** macOS 14.4 or higher, Swift 6.0 or higher, and "up to date" at the end.
@@ -208,16 +208,16 @@ claude mcp list
 
 ## What was tested, and what was not
 
-As of 25 December 2026. "In parts" means that an earlier version of that part passed its own tests on Linux. The parts
-as they are now, joined together, have never been compiled anywhere.
+As of 25 December 2026. "Tested" means that all parts together were built on Linux and passed the whole suite there
+(`scripts/swift_test.sh`). Nothing has been built on a Mac yet.
 
 | Part | On Linux | On a Mac |
 |---|---|---|
-| Files of a meeting, calendar, when to ask and to stop | in parts | never |
-| Recording to files, live transcript, starting the engine | in parts, with a simulated call | never |
+| Files of a meeting, calendar, when to ask and to stop | tested | never |
+| Recording to files, live transcript, starting the engine | tested, with simulated calls | never |
 | `sherpa_engine.py` | run with real recordings; too slow for two people at once on a busy machine | never |
-| Summaries, search, `meetings`, the server for agents | in parts, with made-up answers; no real model yet | never |
-| `Director`, settings, `watch`, `record`, `import` | never compiled | never |
-| Microphone, sound of the Mac, calendar, permissions | cannot be compiled there | never |
-| The app: menu, question, live window, settings | cannot be compiled there | never |
+| Summaries, search, `meetings`, the server for agents | tested with made-up answers; no real model yet | never |
+| `Director`, settings, `watch`, `record`, `import` | tested, with simulated calls | never |
+| Microphone, sound of the Mac, calendar, permissions | their rules are tested; the code that talks to macOS cannot be built there | never |
+| The app: menu, question, live window, settings | cannot be built there | never |
 | `build_meetings_app.sh` | read by a checker for shell scripts, never run to the end | never |
