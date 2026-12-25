@@ -905,11 +905,218 @@ import Testing
         0s yes
         0s expect start Talk
         27m teams on
-        27m3s expect update Microsoft Teams / Talk
         27m3s expect ask to stop: nextCall
         27m10s it is over
         27m10s expect stop nextCall 27m10s
         27m10s expect ask Microsoft Teams / Budget
+        """)
+        // Only when he says that it is still the same meeting does the app belong to it.
+        play([Calendar.event("Talk", guests: 2), budget], """
+        -10m calendar Talk Budget
+        -1m expect ask Talk
+        0s yes
+        0s expect start Talk
+        27m teams on
+        27m3s expect ask to stop: nextCall
+        27m10s go on
+        27m10s expect update Microsoft Teams / Talk
+        29m wait
+        """)
+    }
+
+    @Test func theNextCallJoinsWhateverTheLinkOfTheMeetingInTheRoom() {
+        // They sit in one room, and nobody opens Zoom.
+        play([standup, budget], """
+        -10m calendar Standup Budget
+        -1m expect ask Standup
+        0s yes
+        0s expect start Standup
+        27m teams on
+        27m3s expect ask to stop: nextCall
+        27m10s it is over
+        27m10s expect stop nextCall 27m10s
+        27m10s expect ask Microsoft Teams / Budget
+        """)
+        play([Calendar.event("Talk", guests: 2), Calendar.event("Family", at: 30, link: "https://call.whatsapp.com/video/abcdef")], """
+        -10m calendar Talk Family
+        -1m expect ask Talk
+        0s yes
+        0s expect start Talk
+        27m whatsapp plays
+        27m3s expect ask to stop: nextCall
+        55m whatsapp off
+        55m5s expect withdraw stop
+        55m5s expect ask to stop: microphoneFree
+        """)
+    }
+
+    @Test func aMeetingThatGoesOnWithoutItsPageDoesNotTakeInTheNextOne() {
+        play([Calendar.event("Talk", guests: 2), budget], """
+        -10m calendar Talk Budget
+        -1m expect ask Talk
+        0s yes
+        0s expect start Talk
+        5m chrome on
+        5m15s expect update Google Chrome / Talk
+        10m chrome off
+        10m5s expect ask to stop: microphoneFree
+        10m10s go on
+        27m teams on
+        27m expect ask to stop: nextCall
+        27m10s it is over
+        27m10s expect stop nextCall 27m10s
+        27m10s expect ask Microsoft Teams / Budget
+        """)
+    }
+
+    /// First is recorded in the browser, which was away for a moment just before Second begins.
+    let isItTheNext = """
+    1m calendar First Second
+    1m expect ask First
+    1m yes
+    1m expect start First
+    1m1s chrome on
+    1m16s expect update Google Meet / First
+    29m30s chrome off
+    29m35s expect ask to stop: microphoneFree 30s
+    29m50s chrome on
+    29m50s expect withdraw stop
+    29m50s expect ask to stop: nextCall
+
+    """
+
+    @Test(arguments: [CallWatcher.Rule.ask, .always]) func theQuestionAboutTheNextCallGoesWithTheEvent(rule: CallWatcher.Rule) {
+        // Second is cancelled. Then a press on stop is about the only call there is.
+        play([first, second], rules: ["com.google.Chrome": rule], isItTheNext + """
+        30m10s calendar First
+        30m10s expect withdraw stop
+        35m press stop
+        35m expect stop owner 35m
+        50m wait
+        """)
+        // Or Second is over, and nobody has answered. The other questions are free again.
+        play([first, second], rules: ["com.google.Chrome": rule], isItTheNext + """
+        60m expect withdraw stop
+        61m quiet 10m 10m
+        61m expect ask to stop: silence
+        65m press stop
+        65m expect withdraw stop
+        65m expect stop owner 65m
+        80m wait
+        """)
+    }
+
+    @Test func theQuestionAboutTheNextCallWaitsForTheApp() {
+        play([first, second], isItTheNext + """
+        31m chrome off
+        31m5s expect withdraw stop
+        31m5s expect ask to stop: microphoneFree 30s
+        31m10s go on
+        34m chrome on
+        34m expect ask to stop: nextCall
+        """)
+        // Moved by a few minutes, Second is still what the browser is in.
+        play([first, second], isItTheNext + """
+        31m move Second 3m
+        32m it is over
+        32m expect stop nextCall 32m
+        32m expect ask Google Meet / Second
+        """)
+        // Moved further away it is another event, and gets a question of its own.
+        play([first, second], isItTheNext + """
+        31m move Second 20m
+        31m expect withdraw stop
+        48m chrome off
+        48m expect ask to stop: eventOver
+        48m5s expect withdraw stop
+        48m5s expect ask to stop: microphoneFree 30s
+        48m10s chrome on
+        48m10s expect withdraw stop
+        48m10s expect ask to stop: nextCall
+        """)
+    }
+
+    @Test func pressingStopNeverStartsARecording() {
+        play([first, second], rules: ["com.google.Chrome": .always], isItTheNext + """
+        31m press stop
+        31m expect withdraw stop
+        31m expect stop owner 31m
+        31m expect ask Google Meet / Second
+        """)
+        play([standup, budget], rules: ["com.microsoft.teams2": .always], """
+        1m calendar Standup Budget
+        1m expect ask Standup
+        1m zoom on
+        2m yes
+        2m expect start Zoom / Standup
+        29m59s teams on
+        30m press stop
+        30m expect stop owner 30m
+        30m2s expect ask Microsoft Teams / Budget
+        30m10s not now
+        40m teams off
+        50m teams on             # another call, and that one is always recorded
+        50m3s expect start Microsoft Teams / Budget
+        """)
+    }
+
+    @Test func theNextCallIsAskedAboutWhenTheRecordingBreaksOff() {
+        play([Calendar.event("Talk", guests: 2), budget], """
+        -10m calendar Talk Budget
+        -1m expect ask Talk
+        0s yes
+        0s expect start Talk
+        27m teams on
+        27m3s expect ask to stop: nextCall
+        27m10s recording broke off
+        27m10s expect withdraw stop
+        27m10s expect ask Microsoft Teams / Budget
+        """)
+    }
+
+    @Test func aNoBeforeTheMacSleptIsNotOneToTheMeetingAfterIt() {
+        play([standup], """
+        -15m calendar Standup
+        -10m zoom on
+        -9m57s expect ask Zoom / Standup
+        -9m50s not now
+        -9m sleep
+        5m wake
+        5m expect ask Standup
+        5m0.2s zoom off          # the Mac says only now that Zoom is gone
+        """)
+        // Slept for so short a time that the no still holds, if Zoom is still there.
+        let begin = """
+        -15m calendar Standup
+        -5m zoom on
+        -4m57s expect ask Zoom / Standup
+        -90s not now
+        -80s sleep
+        1m wake
+
+        """
+        play([standup], begin + """
+        1m0.2s zoom off
+        1m0.2s expect ask Standup
+        """)
+        play([standup], begin + """
+        9m wait
+        """)
+    }
+
+    @Test func aNoToTheCallInOneAppIsNotForgottenForAnother() {
+        play([Calendar.event("Sync", link: Self.teams)], """
+        -15m calendar Sync
+        -3m chrome on
+        -2m45s expect ask Microsoft Teams / Sync
+        -2m40s not now
+        -2m teams on
+        -1m57s expect ask Microsoft Teams / Sync
+        -1m55s not now
+        -1m50s teams off
+        -1m50s chrome off
+        -1m40s chrome on
+        5m wait
         """)
     }
 
