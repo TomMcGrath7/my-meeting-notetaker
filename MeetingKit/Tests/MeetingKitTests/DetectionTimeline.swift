@@ -58,7 +58,7 @@ struct Timeline {
         switch (words.first ?? "", words.dropFirst().joined(separator: " ")) {
         case ("wait", _): break
         case ("yes", ""): questions.last.map { send(.answer($0, .yes)) }
-        case ("yes", "to the first"): send(.answer(questions[0], .yes))
+        case ("yes", "to the first"): questions.first.map { send(.answer($0, .yes)) }
         case ("not", "now"): questions.last.map { send(.answer($0, .notNow)) }
         case ("never", ""): questions.last.map { send(.answer($0, .neverForApp)) }
         case ("it", "is over"): stopQuestions.last.map { send(.answerStop($0, stop: true)) }
@@ -67,7 +67,7 @@ struct Timeline {
         case ("press", "stop"): send(.stopByHand)
         case ("recording", "failed"): recordings.last.map { send(.recordingFailed($0)) }
         case ("recording", "broke off"): recordings.last.map { send(.recordingEnded($0)) }
-        case ("recording", "one broke off"): send(.recordingEnded(recordings[0]))
+        case ("recording", "one broke off"): recordings.first.map { send(.recordingEnded($0)) }
         case ("quiet", let sides):
             let times = sides.split(separator: " ").compactMap { Self.time(String($0)) }.map { Double($0) / 1000 }
             send(.silence(me: times[0], them: times.last ?? 0))

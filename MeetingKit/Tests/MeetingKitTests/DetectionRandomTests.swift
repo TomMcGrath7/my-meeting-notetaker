@@ -42,6 +42,8 @@ import Testing
         /// The apps seen since the recording began, the recorded one among them.
         var members: Set<String> = []
         var numbers: Set<Int> = []
+        /// The recording was started by hand.
+        var isByHand = false
         /// Events the calendar asked about, until something happens that allows a second time.
         var askedEvents: Set<String> = []
         var isAsleep = false
@@ -84,6 +86,7 @@ import Testing
             default: break
             }
 
+            var ranOut = false
             let actions = watcher.handle(input, at: wall)
             if isLogged, input != .tick { log.append("\(passed) \(input)") }
             for action in actions {
@@ -109,7 +112,10 @@ import Testing
                     check(numbers.insert(q.id.number).inserted, "a number twice")
                     stopQuestion = (q.id, q.countdown, passed)
                 case .withdraw(let id):
-                    if id == question?.id { question = nil } else if id == stopQuestion?.id { stopQuestion = nil } else { check(false, "withdrew what is not open") }
+                    if id == question?.id { question = nil } else if let open = stopQuestion, open.id == id {
+                        ranOut = open.countdown.map { passed - open.since >= $0 - 1e-6 } ?? false
+                        stopQuestion = nil
+                    } else { check(false, "withdrew what is not open") }
                 case .start(let id, _):
                     starts += 1
                     check(question == nil && stopQuestion == nil && recording == nil, "a start with something else open")
@@ -117,6 +123,7 @@ import Testing
                     let always = users.keys.contains { watcher.settings.rules[$0] == .always && !over.contains($0) }
                     check(isYes || input == .startByHand || always, "a start without a yes")
                     recording = id
+                    isByHand = input == .startByHand
                     // It may have pushed aside a question that nobody has answered, and that may come back.
                     if !isYes { askedEvents = [] }
                     // A yes may come just after the app let go.
@@ -134,6 +141,7 @@ import Testing
                     case .owner: check(isStop || input == .stopByHand, "the owner did not stop it")
                     case .sleep: check(input == .willSleep || input == .didWake, "no sleep")
                     case .callEnded, .nextCall:
+                        check(reason == .nextCall || !isByHand || ranOut, "what was started by hand ended without a question")
                         check(wasGone || members.contains(where: isGone), "stopped although nobody let go for long enough")
                     }
                     recording = nil
@@ -147,8 +155,8 @@ import Testing
             case .starting(let id, _), .recording(let id, _): check(id == recording && question == nil, "recording?")
             }
             if !isAsleep {
-                check(question.map { passed - $0.since < watcher.settings.showQuestion } ?? true, "a question stays open")
-                check(stopQuestion.map { passed - $0.since < $0.countdown ?? .infinity } ?? true, "the countdown ran out")
+                check(question.map { passed - $0.since < watcher.settings.showQuestion + 1e-6 } ?? true, "a question stays open")
+                check(stopQuestion.map { passed - $0.since < ($0.countdown ?? .infinity) + 1e-6 } ?? true, "the countdown ran out")
             }
         }
 
@@ -225,10 +233,10 @@ import Testing
         return line
     }
 
-    @Test(arguments: 0..<4 as Range<UInt64>) func whateverHappensTheRulesHold(part: UInt64) {
+    @Test(arguments: 0..<4) func whateverHappensTheRulesHold(part: Int) {
         var asks = 0, starts = 0, stopQuestions = 0, stops: [CallWatcher.StopReason: Int] = [:]
-        let count = ProcessInfo.processInfo.environment["SEEDS"].flatMap(UInt64.init) ?? 750
-        for seed in part * count..<(part + 1) * count {
+        let count = ProcessInfo.processInfo.environment["SEEDS"].flatMap(Int.init) ?? 750
+        for seed in UInt64(part * count)..<UInt64((part + 1) * count) {
             let line = Self.timeline(seed: seed)
             if let fault = line.faults.first {
                 Issue.record("seed \(seed): \(fault)\n\(Self.timeline(seed: seed, isLogged: true).log.joined(separator: "\n"))")
@@ -240,8 +248,8 @@ import Testing
             stops.merge(line.stops, uniquingKeysWith: +)
         }
         // The timelines are worth something only when all of it really happens in them.
-        #expect(asks > 1500 && starts > 750 && stopQuestions > 200, "\(asks) \(starts) \(stopQuestions)")
-        for reason in [CallWatcher.StopReason.callEnded, .owner, .nextCall, .sleep] { #expect(stops[reason, default: 0] > 10, "\(stops)") }
+        #expect(asks > 2 * count && starts > count && stopQuestions > count / 4, "\(asks) \(starts) \(stopQuestions)")
+        for reason in [CallWatcher.StopReason.callEnded, .owner, .nextCall, .sleep] { #expect(stops[reason, default: 0] > count / 75, "\(stops)") }
     }
 
     /// The owner changes the headset, the network stumbles, the app mutes by letting go: none of it ends a call.

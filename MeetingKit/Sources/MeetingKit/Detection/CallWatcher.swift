@@ -102,7 +102,7 @@ public struct CallWatcher: Sendable {
     /// Takes in what happened at `time` and says what is to be done now.
     public mutating func handle(_ input: Input, at time: Date) -> [Action] {
         var out: [Action] = []
-        let previous = wall
+        let previous = (wall: wall, now: now)
         wall = time
         if time.addingTimeInterval(shift) < now { shift = now.timeIntervalSince(time) }
         now = max(now, time.addingTimeInterval(shift))
@@ -137,9 +137,10 @@ public struct CallWatcher: Sendable {
             if case .recording(var r) = phase { r.quiet = max(0, min(me, them)); phase = .recording(r) }
         case .willSleep: if asleepSince == nil { fallAsleep(at: wall, &out) }
         case .didWake:
-            // Nobody told us that it went to sleep: then it was after the last we heard.
-            if asleepSince == nil { fallAsleep(at: previous, &out) }
-            wakeUp()
+            // Nobody told us that it went to sleep: then it was after the last we heard. If that was a moment
+            // ago it did not sleep at all, or we were told twice.
+            if asleepSince == nil, wait(previous.now) >= 10 { fallAsleep(at: previous.wall, &out) }
+            if asleepSince != nil { wakeUp() }
         }
         advance(&out)
         return out
@@ -213,7 +214,7 @@ public struct CallWatcher: Sendable {
         if let rule = settings.rules[app.id] { return rule }
         // Somebody may have written down the id of a helper, or in other capitals.
         let same = settings.rules.filter { KnownApps.find($0.key).id == app.id }.map(\.value)
-        return same.contains(.never) ? .never : same.first ?? (app.kind == .never ? .never : .ask)
+        return same.contains(.never) ? .never : same.contains(.ask) ? .ask : same.first ?? (app.kind == .never ? .never : .ask)
     }
 
     private func wait(_ since: Date) -> TimeInterval { now.timeIntervalSince(since) }
@@ -285,14 +286,13 @@ public struct CallWatcher: Sendable {
         for event in events where isDue(event) && outcome(event) == nil {
             // An app that is always or never recorded needs no question from the calendar either.
             if let app = service(event).flatMap(KnownApps.app(for:)), rule(app) != .ask { continue }
-            guard let id = holds.keys.sorted().first(where: { holds[$0].map { $0.isOn && $0.isCall } == true && self.event(of: $0) == event }),
+            // A page in a browser that is never recorded says nothing about the call that is about to begin.
+            guard let id = holds.keys.sorted().first(where: { holds[$0].map { $0.isOn && $0.isCall && rule($0.app) != .never } == true && self.event(of: $0) == event }),
                   let hold = holds[id] else { return ask(nil, event, &out) }
             // Already joined. If that call was asked about, this is the same question.
-            switch rule(hold.app) {
-            case .always: continue
-            case .ask where hold.standing == .open: return ask(id, event, &out)
-            case .ask, .never: remember(event, .refused)
-            }
+            if rule(hold.app) == .always { continue }
+            if hold.standing == .open { return ask(id, event, &out) }
+            remember(event, .refused)
         }
     }
 
@@ -408,7 +408,7 @@ public struct CallWatcher: Sendable {
         learn(&r, &out)
         guard follow(&r, &out) else { return }
 
-        // What there is to ask. Only the free microphone ends a recording without an answer.
+        // What there is to ask. Only a free microphone can end a recording without an answer.
         if (r.quiet ?? 0) < settings.silence { r.goOnInSilence = false }
         let cause: StopQuestion.Cause? = r.freeSince != nil && !r.goOnWithoutMicrophone ? .microphoneFree
             : (r.quiet ?? 0) >= settings.silence && !r.goOnInSilence ? .silence
@@ -419,7 +419,7 @@ public struct CallWatcher: Sendable {
         }
         if let cause, r.question == nil {
             let question = StopQuestion(id: QuestionID(number: number()), recording: r.id, cause: cause,
-                                        countdown: cause == .microphoneFree ? settings.countdown : nil)
+                                        countdown: cause == .microphoneFree && isCarriedByItsApp(r) ? settings.countdown : nil)
             r.question = question
             r.questionSince = now
             out.append(.askToStop(question))
@@ -518,6 +518,14 @@ public struct CallWatcher: Sendable {
         // the preview of the camera, the waiting room.
         guard let event = r.context.event, EventMatcher.fit(app, event) == 3 else { return false }
         return wall >= event.start.addingTimeInterval(5 * 60)
+    }
+
+    /// Whether the recording is about the call in this app. If it began without one it may be a meeting in a
+    /// room, during which a page used the microphone for a moment. That must not end it while nobody looks.
+    private func isCarriedByItsApp(_ r: Recording) -> Bool {
+        if r.isJoined { return true }
+        guard let event = r.context.event, let app = r.app.flatMap({ holds[$0]?.app }) else { return false }
+        return EventMatcher.fit(app, event) >= 2
     }
 
     /// The meeting should be over, and nobody has said anything for a minute.

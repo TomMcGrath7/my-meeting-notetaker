@@ -77,7 +77,8 @@ extension CallWatcher {
     /// "Is the call over?"
     public struct StopQuestion: Equatable, Sendable {
         public enum Cause: Equatable, Sendable {
-            /// The app let go of the microphone, but it may only be muted.
+            /// The app let go of the microphone, but it may only be muted. With a countdown, unless the
+            /// recording began without a call and may be about something else.
             case microphoneFree
             /// Nothing was heard on either side for a long time.
             case silence
@@ -120,6 +121,8 @@ extension CallWatcher {
         /// How long each side has been silent, every few seconds during a recording. A side that is not
         /// recorded counts as silent all along.
         case silence(me: TimeInterval, them: TimeInterval)
+        /// From `willSleep` to `didWake` nothing is asked or recorded. When only `didWake` comes, the Mac is
+        /// taken to have slept since the input before.
         case willSleep
         case didWake
         case settings(Settings)

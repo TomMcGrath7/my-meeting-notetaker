@@ -250,6 +250,12 @@ import Testing
         3m3s expect ask Microsoft Teams
         """)
         #expect(watcher.settings.rules == ["us.zoom.xos": .never])
+        // A page that is never recorded does not hide the call that begins next to it.
+        play([standup], rules: ["com.google.Chrome": .never], """
+        -10m calendar Standup
+        -5m chrome on
+        -1m expect ask Standup
+        """)
         // The calendar does not ask about its meetings either.
         play([standup], rules: ["us.zoom.xos": .never], "-10m calendar Standup\n0s zoom on\n20m wait")
     }
@@ -475,6 +481,47 @@ import Testing
         play([Calendar.event("Talk", guests: 2)], "1m calendar Talk\n1m expect ask Talk\n2m not now\n3m press record\n3m expect start Talk")
     }
 
+    @Test func aPageDoesNotEndTheRecordingOfARoom() {
+        play([Calendar.event("Talk", for: 60, guests: 2)], """
+        -10m calendar Talk
+        -1m expect ask Talk
+        0s yes
+        0s expect start Talk
+        10m chrome on            # somebody looks something up by voice
+        10m15s expect update Google Chrome / Talk
+        10m20s chrome off
+        10m25s expect ask to stop: microphoneFree
+        50m wait                 # nobody looks at the screen
+        """)
+        // The same with a link: here the page was the call.
+        play([standup], """
+        -10m calendar Standup
+        -1m expect ask Standup
+        0s yes
+        0s expect start Standup
+        1m chrome on
+        1m15s expect update Zoom / Standup
+        10m chrome off
+        10m5s expect ask to stop: microphoneFree 30s
+        10m35s expect withdraw stop
+        10m35s expect stop callEnded 10m
+        """)
+    }
+
+    @Test func whoFallsOutOfACallAndComesBackIsAskedAgain() {
+        play([standup], """
+        0s calendar Standup
+        0s expect ask Standup
+        1s zoom on
+        5s yes
+        5s expect start Zoom / Standup
+        10m zoom off
+        10m5s expect stop callEnded 10m
+        11m zoom on
+        11m3s expect ask Zoom / Standup
+        """)
+    }
+
     // MARK: back to back
 
     @Test func twoCallsInARowAreTwoMeetings() {
@@ -555,6 +602,8 @@ import Testing
         60m zoom off
         70m wait
         """)
+        // It is said twice that the Mac is awake.
+        play("0s sleep\n5m wake\n5m1s press record\n5m1s expect start\n5m2s wake\n10m wait")
     }
 
     @Test func aQuestionDoesNotOutliveSleep() {
