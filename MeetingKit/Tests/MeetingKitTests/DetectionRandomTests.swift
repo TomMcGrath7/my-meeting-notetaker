@@ -404,7 +404,8 @@ import Testing
             default: break
             }
             if let old = question?.event {
-                question?.event = current(old)
+                let moved = current(old)         // looked up first: it reads the question too
+                question?.event = moved
                 question?.was = old
             }
 
