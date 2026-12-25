@@ -1,0 +1,66 @@
+#if os(macOS)
+import AppKit
+import MeetingKit
+
+/// Starts everything, passes each new state on, and ends a recording properly before the app quits.
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    static let shared = AppDelegate()
+
+    private let model = AppModel()
+    private var menu: StatusMenu?
+    private var isQuitting = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApplication.shared.mainMenu = Self.mainMenu()
+        menu = StatusMenu(model: model)
+        model.changed = { [weak self] _ in self?.menu?.update() }
+        model.start()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if isQuitting { return .terminateLater }
+        if model.state.canStop {
+            let alert = NSAlert()
+            alert.messageText = "A meeting is being recorded"
+            alert.informativeText = "If you quit now, the recording ends here. What was recorded is kept."
+            alert.addButton(withTitle: "Stop and Quit")
+            alert.addButton(withTitle: "Go On Recording")
+            sender.activate(ignoringOtherApps: true)
+            guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+        }
+        isQuitting = true
+        let director = model.director
+        Task {
+            // Up to half a minute, for the last words.
+            await director.quit()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    /// Never seen, since the app has no menus of its own at the top. But copy, paste and close by the keyboard are
+    /// looked up in here.
+    private static func mainMenu() -> NSMenu {
+        let app = NSMenu(title: "Meetings")
+        app.addItem(withTitle: "Quit Meetings", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let window = NSMenu(title: "Window")
+        window.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+
+        let bar = NSMenu()
+        for menu in [app, edit, window] {
+            let item = NSMenuItem(title: menu.title, action: nil, keyEquivalent: "")
+            item.submenu = menu
+            bar.addItem(item)
+        }
+        return bar
+    }
+}
+#endif
