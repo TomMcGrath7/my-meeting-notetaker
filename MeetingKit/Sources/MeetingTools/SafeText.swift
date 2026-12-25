@@ -28,6 +28,15 @@ enum SafeText {
         return out
     }
 
+    /// An error the way a person reads it. Those of this package are sentences already. Those of the system are not:
+    /// written out they show their insides, and their text does not say which file it is about.
+    static func sentence(_ error: Error) -> String {
+        let e = error as NSError
+        guard [NSCocoaErrorDomain, NSPOSIXErrorDomain].contains(e.domain) else { return "\(error)" }
+        let path = e.userInfo[NSFilePathErrorKey] as? String ?? (e.userInfo[NSURLErrorKey] as? URL)?.path
+        return (path.map { "\($0): " } ?? "") + e.localizedDescription
+    }
+
     private static func isUnsafe(_ s: Unicode.Scalar) -> Bool {
         switch s.value {
         case 0..<0x20, 0x7F..<0xA0: true  // Escape, bell, backspace, and the 8-bit forms of the same.
@@ -37,6 +46,9 @@ enum SafeText {
         }
     }
 }
+
+/// `1 line`, `2 lines`
+func several(_ n: Int, _ word: String) -> String { "\(n) \(word)\(n == 1 ? "" : "s")" }
 
 /// Dates and times the way they are typed and shown, always in the owner's time zone.
 struct Clockwork: Sendable {

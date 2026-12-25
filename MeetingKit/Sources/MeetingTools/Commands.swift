@@ -24,7 +24,7 @@ struct Command {
         case "doctor": return try await Doctor(library: library, environment: environment).report(typed.json, console)
         case "mcp":
             try nothingMore(0)
-            await MCPServer(library: library).serve(console)
+            return await MCPServer(library: library).serve(console)
         case "version":
             try nothingMore(0)
             if typed.json { print(["version": MeetingTools.version]) } else { console.out("meetings \(MeetingTools.version)\n") }
@@ -78,7 +78,7 @@ struct Command {
             row += "  \(m.state)"
             if let n = m.minutes { row += ", \(n) min" }
             if let app = m.app { row += ", \(SafeText.line(app))" }
-            if !m.problems.isEmpty { row += ", \(m.problems.count) note\(m.problems.count == 1 ? "" : "s")" }
+            if !m.problems.isEmpty { row += ", \(several(m.problems.count, "note"))" }
             console.out(row + "\n")
         }
         if infos.isEmpty { console.err("No meetings\(typed.values.keys.contains { $0 != "root" } ? " fit" : " yet in \(store.root.path)").\n") }
@@ -87,8 +87,10 @@ struct Command {
     }
 
     private func show() throws {
-        let info = try library.info(meeting())
+        let m = try meeting()
         try nothingMore(1)
+        var info = try library.info(m)
+        if let doubt = store.summaryDoubt(m) { info.problems.append(doubt) }
         typed.json ? print(info) : console.out(library.describe(info))
     }
 
@@ -122,7 +124,13 @@ struct Command {
         guard let text = try store.text(at: store.files(m.id)[keyPath: file]), !text.allSatisfy(\.isWhitespace) else {
             throw ToolProblem("\"\(m.id)\" \(none)")
         }
-        if typed.json { return print(["id": m.id.rawValue, "title": m.title, what: text, "madeBy": m.madeBy[what] ?? "you"]) }
+        let doubt = what == "summary" ? store.summaryDoubt(m) : nil
+        if typed.json {
+            var out = ["id": m.id.rawValue, "title": m.title, what: text, "madeBy": m.madeBy[what] ?? "you"]
+            out["note"] = doubt
+            return print(out)
+        }
+        warn([doubt].compactMap { $0 })
         console.out(SafeText.text(text) + (text.hasSuffix("\n") ? "" : "\n"))
     }
 
@@ -204,6 +212,7 @@ struct Command {
         }
         let window = try typed.number("window", 2048...1_048_576) ?? 32_768
         let server = try typed.values["server"].map { try OllamaServer($0) } ?? OllamaServer.fromEnvironment(environment)
+        if !server.isThisMachine { console.err("The transcript goes to \(server.address), over a connection that is not encrypted.\n") }
         let model = try await OllamaModel.open(name, on: server, contextLimit: window)
         let console = console
         let text = try await Summariser(model: model, language: typed.values["language"]).summarise(m.id, in: store) { console.err(SafeText.line($0) + "\n") }
@@ -252,7 +261,7 @@ struct Doctor {
         if !fm.isWritableFile(atPath: root) { out.append(Check(level: .bad, text: "\(root) cannot be written, so nothing can be recorded there.")) }
         do {
             let (meetings, broken) = try library.store.list()
-            out.append(Check(level: .good, text: "\(meetings.count) meeting\(meetings.count == 1 ? "" : "s") in \(root)"))
+            out.append(Check(level: .good, text: "\(several(meetings.count, "meeting")) in \(root)"))
             out += broken.map { Check(level: .bad, text: $0.description) }
             for m in meetings where m.state == .recording {
                 // Nobody talks for twelve hours. A call that runs is not a fault.
@@ -261,15 +270,15 @@ struct Doctor {
                     ? "\"\(m.id)\" was never finished: the app died while it was recording. Start the app once, it repairs the files."
                     : "\"\(m.id)\" is being recorded now."))
             }
-            let waiting = meetings.filter { $0.state == .recorded || $0.state == .transcribed }.count
+            let waiting = meetings.filter { ($0.state == .recorded || $0.state == .transcribed) && $0.madeBy["summary"] == nil }.count
             if waiting > 0 { out.append(Check(level: .note, text: "\(waiting) meeting\(waiting == 1 ? " has" : "s have") no summary yet.")) }
             let open = meetings.filter { m in
                 let mode = (try? fm.attributesOfItem(atPath: library.store.files(m.id).folder.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0
                 return mode & 0o077 != 0
             }.count
-            if open > 0 { out.append(Check(level: .note, text: "Other users of this machine can look into \(open) meeting folder\(open == 1 ? "" : "s"). `chmod -R go= \"\(root)\"` closes them.")) }
+            if open > 0 { out.append(Check(level: .note, text: "Other users of this machine can look into \(several(open, "meeting folder")). `chmod -R go= \"\(root)\"` closes them.")) }
         } catch {
-            out.append(Check(level: .bad, text: "The meetings cannot be listed: \(error)"))
+            out.append(Check(level: .bad, text: "The meetings cannot be listed: \(SafeText.sentence(error))"))
         }
         return out
     }
@@ -277,17 +286,19 @@ struct Doctor {
     private func index() async -> [Check] {
         do {
             let state = try await library.index.update()
-            return [Check(level: .good, text: "Search works: \(state.meetings) meeting\(state.meetings == 1 ? "" : "s") in the index.")]
+            return [Check(level: .good, text: "Search works: \(several(state.meetings, "meeting")) in the index.")]
                 + state.problems.map { Check(level: .bad, text: $0) }
-        } catch { return [Check(level: .bad, text: "Search does not work: \(error)")] }
+        } catch { return [Check(level: .bad, text: "Search does not work: \(SafeText.sentence(error))")] }
     }
 
     /// Only summaries need it, so without it everything else is still good.
     private func ollama() async -> [Check] {
         do {
-            let models = try await OllamaServer.fromEnvironment(environment).models().filter(\.runsHere)
-            if models.isEmpty { return [Check(level: .note, text: "Ollama runs but has no model on this machine. Get one with `ollama pull <name>` to make summaries.")] }
-            return [Check(level: .good, text: "Ollama runs with these models for summaries: \(models.map(\.name).joined(separator: ", "))")]
-        } catch { return [Check(level: .note, text: "No summaries for now: \(error)")] }
+            let server = try OllamaServer.fromEnvironment(environment)
+            let far = server.isThisMachine ? [] : [Check(level: .note, text: "Summaries are made at \(server.address): transcripts go there over a connection that is not encrypted.")]
+            let models = try await server.models().filter(\.runsHere)
+            if models.isEmpty { return far + [Check(level: .note, text: "Ollama runs but has no model of its own. Get one with `ollama pull <name>` to make summaries.")] }
+            return far + [Check(level: .good, text: "Ollama runs with these models for summaries: \(models.map(\.name).joined(separator: ", "))")]
+        } catch { return [Check(level: .note, text: "No summaries for now: \(SafeText.sentence(error))")] }
     }
 }

@@ -102,14 +102,18 @@ final class Talk: @unchecked Sendable {  // Used by one test, one step after the
     private var waiting: [UInt8] = []
     var err: String { (try? String(contentsOf: errors, encoding: .utf8)) ?? "" }
 
-    init(_ arguments: [String], _ environment: [String: String], program: URL = Talk.program) throws {
+    init(_ arguments: [String], _ environment: [String: String], program: URL = Talk.program, nonBlocking: Bool = false) throws {
         // Without this, writing to a program that has ended would end the tests.
         signal(SIGPIPE, SIG_IGN)
-        FileManager.default.createFile(atPath: errors.path, contents: nil)
+        _ = FileManager.default.createFile(atPath: errors.path, contents: nil)
         process.executableURL = program
         process.arguments = arguments
         process.environment = environment
         process.standardInput = input
+        if nonBlocking {
+            let fd = input.fileHandleForReading.fileDescriptor
+            _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        }
         process.standardOutput = output
         process.standardError = try FileHandle(forWritingTo: errors)
         try process.run()

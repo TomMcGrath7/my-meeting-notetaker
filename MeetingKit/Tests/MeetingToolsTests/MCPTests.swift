@@ -12,7 +12,7 @@ final class Client: Sendable {
          "io.modelcontextprotocol/clientInfo": ["name": "test", "version": "1"]]
     }
 
-    init(_ b: Bench) throws { talk = try Talk(["mcp"], b.environment) }
+    init(_ b: Bench, nonBlocking: Bool = false) throws { talk = try Talk(["mcp"], b.environment, nonBlocking: nonBlocking) }
 
     func next() async throws -> [String: Any] {
         let line = try #require(await talk.line())
@@ -171,6 +171,24 @@ func code(_ answer: [String: Any]) -> Int? { (answer["error"] as? [String: Any])
         #expect(await c.talk.end() == 0)
     }
 
+    /// Some clients make their pipes non-blocking. Nothing to read yet is then not the end.
+    @Test func theServerWaitsAtAPipeThatDoesNotBlock() async throws {
+        let c = try Client(Bench(), nonBlocking: true)
+        #expect(try await c.ask("ping", id: 1)["result"] != nil)
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(try await c.ask("ping", id: 2)["result"] != nil)
+        c.talk.close()
+        #expect(await c.talk.end() == 0)
+        #expect(c.talk.err == "")
+    }
+
+    @Test func requestsThatCannotBeReadAreNotAQuietEnd() async throws {
+        // A folder can be opened but not read.
+        let talk = try Talk(["-c", "exec \"$0\" mcp < /", Talk.program.path], Bench().environment, program: URL(fileURLWithPath: "/bin/sh"))
+        #expect(await talk.end() == 1)
+        #expect(talk.err.hasPrefix("meetings: the requests cannot be read: "), "\(talk.err)")
+    }
+
     // MARK: the tools
 
     @Test func meetingsComeInPages() async throws {
@@ -250,6 +268,19 @@ func code(_ answer: [String: Any]) -> Int? { (answer["error"] as? [String: Any])
         #expect(try await c.call("live_transcript", ["minutes": 1]).text.contains("And this"))
         try b.store.update(id) { $0.state = .recorded; $0.end = Date() }
         #expect(try await c.call("live_transcript").data["running"] as? Bool == false)
+    }
+
+    @Test func anAbsurdTimeAndAnOldSummaryDoNotStopTheServer() async throws {
+        let b = Bench(), id = try b.add("Now", at: Date() - 60, minutes: nil, [line(1, "Me", 1e300, "Far away")]), c = try Client(b)
+        let live = try await c.call("live_transcript")
+        #expect(live.data["running"] as? Bool == true && live.data["silentFor"] as? Int == 0 && live.text.contains("277777:46:40 Me: Far away"), "\(live)")
+        #expect(try await c.call("get_transcript", ["id": "last"]).text.contains(", 1 line. What people said"))
+        try b.store.saveSummary(id, "It is far away [1]\n", madeBy: "x")
+        #expect(try await c.call("get_summary", ["id": "last"]).text == "It is far away [1]\n")
+        try b.store.replaceTranscript(id, with: [line(1, "Me", 0, "Near")], madeBy: "careful")
+        let old = try await c.call("get_summary", ["id": "last"])
+        #expect(old.text.hasPrefix("Note: The transcript was changed after this summary was made") && (old.data["problems"] as? [String])?.count == 1, "\(old)")
+        #expect(try await c.call("get_meeting", ["id": "last"]).text.contains("changed after this summary was made"))
     }
 
     @Test(arguments: [

@@ -32,18 +32,28 @@ struct MCPServer {
 
     init(library: Library) { tools = MCPTools(library: library) }
 
-    /// Serves until stdin is closed.
-    func serve(_ console: Console) async {
+    /// Serves until stdin is closed. Returns the exit code.
+    func serve(_ console: Console) async -> Int32 {
         var server = self, lines = LineReader(longest: Self.longestMessage)
         var buffer = [UInt8](repeating: 0, count: 65_536)
         while true {
             let n = read(0, &buffer, buffer.count)
             if n < 0, errno == EINTR { continue }
+            if n < 0, errno == EAGAIN {
+                // The client made the pipe non-blocking: nothing there yet is not the end.
+                var p = pollfd(fd: 0, events: Int16(POLLIN), revents: 0)
+                _ = poll(&p, 1, -1)
+                continue
+            }
+            if n < 0 {
+                console.err("meetings: the requests cannot be read: \(String(cString: strerror(errno))).\n")
+                return 1
+            }
             // A client may close its end right after the last request, without a line end.
             for line in n > 0 ? lines.add(buffer[..<n]) : lines.end() {
                 for answer in await server.answers(to: line) { console.out(answer + "\n") }
             }
-            if n <= 0 { return }
+            if n == 0 { return 0 }
         }
     }
 
@@ -100,7 +110,7 @@ struct MCPServer {
         } catch let failure as Failure {
             return [Self.failed(id, failure)]
         } catch {
-            return [Self.failed(id, Failure(code: -32603, message: "\(error)"))]
+            return [Self.failed(id, Failure(code: -32603, message: SafeText.sentence(error)))]
         }
     }
 
@@ -150,7 +160,7 @@ struct MCPServer {
                 return done(["content": [["type": "text", "text": .string(result.text)]], "structuredContent": result.data, "isError": false])
             } catch {
                 // For the model to read, so that it can ask in a better way.
-                return done(["content": [["type": "text", "text": .string("\(error)")]], "isError": true])
+                return done(["content": [["type": "text", "text": .string(SafeText.sentence(error))]], "isError": true])
             }
         case "subscriptions/listen" where isModern:
             // Nothing here ever announces a change, so a subscription is accepted for nothing and ends at once.

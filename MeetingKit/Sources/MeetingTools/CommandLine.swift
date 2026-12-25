@@ -89,7 +89,7 @@ struct CommandSpec: Sendable {
             """),
         CommandSpec(name: "follow", words: "[meeting]", about: "Print the lines of a running call as they come, until it ends"),
         CommandSpec(name: "path", words: "<meeting> [transcript|summary|notes|facts|audio]", about: "Where the files are"),
-        CommandSpec(name: "summarise", words: "<meeting>", about: "Write the summary with a model of Ollama on this machine", options: [
+        CommandSpec(name: "summarise", words: "<meeting>", about: "Write the summary with a model of Ollama", options: [
             ("model", "name", "Which model (`ollama list` shows the ones you have). There is no default"),
             ("server", "address", "Where Ollama listens (OLLAMA_HOST, or 127.0.0.1:11434)"),
             ("language", "name", "Write in this language instead of that of the meeting"),
@@ -99,6 +99,8 @@ struct CommandSpec: Sendable {
         CommandSpec(name: "mcp", words: "", about: "Serve the meetings to an agent: Model Context Protocol on stdin and stdout, read only"),
         CommandSpec(name: "version", words: "", about: "The version of this program"),
     ]
+
+    static func named(_ word: String) -> CommandSpec? { all.first { $0.name == (word == "summarize" ? "summarise" : word) } }
 
     static let everywhere: [(name: String, value: String, about: String)] = [
         ("root", "folder", "The folder with the meetings (MEETINGS_HOME, or ~/Meetings)"),
@@ -162,15 +164,13 @@ extension MeetingTools {
                            console: Console = .standard, timeZone: TimeZone = .current,
                            now: @escaping @Sendable () -> Date = { Date() }) async -> Int32 {
         do {
-            // The command may stand behind options: `meetings --json list`.
-            let first = firstWord(arguments)
-            let spec = CommandSpec.all.first { $0.name == (first == "summarize" ? "summarise" : first) }
-            guard let spec else {
+            let place = commandPlace(arguments)
+            guard let place, let spec = CommandSpec.named(arguments[place]) else {
                 if arguments == ["--version"] { console.out("meetings \(version)\n"); return 0 }
                 let typed = try Typed(arguments, nil)
                 if let word = typed.words.first, word != "help" { throw UsageProblem("There is no command \"\(SafeText.line(word))\".") }
                 if typed.words.count > 1 {
-                    guard let wanted = CommandSpec.all.first(where: { $0.name == typed.words[1] }) else { throw UsageProblem("There is no command \"\(SafeText.line(typed.words[1]))\".") }
+                    guard let wanted = CommandSpec.named(typed.words[1]) else { throw UsageProblem("There is no command \"\(SafeText.line(typed.words[1]))\".") }
                     console.out(wanted.help)
                     return 0
                 }
@@ -178,8 +178,7 @@ extension MeetingTools {
                 console.out(CommandSpec.overview)
                 return 0
             }
-            var typed = try Typed(arguments, spec)
-            typed.words.removeFirst()
+            let typed = try Typed(Array(arguments[..<place] + arguments[(place + 1)...]), spec)
             if typed.help { console.out(spec.help); return 0 }
             let root = typed.values["root"].map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true) }
                 ?? MeetingStore.defaultRoot(environment)
@@ -191,18 +190,20 @@ extension MeetingTools {
             console.err("meetings: \(SafeText.line(problem.description)) See `meetings help`.\n")
             return 2
         } catch {
-            console.err("meetings: \(SafeText.line("\(error)"))\n")
+            console.err("meetings: \(SafeText.line(SafeText.sentence(error)))\n")
             return 1
         }
     }
 
-    /// The first word that is not an option or the value of one.
-    private static func firstWord(_ arguments: [String]) -> String? {
-        var rest = arguments[...]
-        while let arg = rest.popFirst() {
-            if !arg.hasPrefix("-") { return arg }
-            if CommandSpec.everywhere.contains(where: { "--\($0.name)" == arg }) { _ = rest.popFirst() }
+    /// Where the command stands. It may be behind options: `meetings --json list`, `meetings --from yesterday list`.
+    private static func commandPlace(_ arguments: [String]) -> Int? {
+        let withValue = Set((CommandSpec.all.flatMap(\.options) + CommandSpec.everywhere).map { "--\($0.name)" })
+        var i = 0
+        while i < arguments.count {
+            if !arguments[i].hasPrefix("-") { return i }
+            i += withValue.contains(arguments[i]) ? 2 : 1
         }
-        return nil
+        // A forgotten value: in `meetings --limit list` the command stands in its place.
+        return arguments.firstIndex { CommandSpec.named($0) != nil }
     }
 }

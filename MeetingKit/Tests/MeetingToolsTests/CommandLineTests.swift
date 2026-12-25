@@ -90,6 +90,25 @@ import MeetingKit
         #expect(nothing.code == 0 && nothing.out == "" && nothing.err == "This meeting has no transcript.\n")
     }
 
+    @Test func aTimeOutOfThisWorldDoesNotEndTheProgram() async throws {
+        let b = Bench()
+        try b.add("Damaged", [line(1, "Me", 1e300, "Hello")])
+        #expect(await b.run("transcript", "last").out == "[1] 277777:46:40 Me: Hello\n")
+    }
+
+    /// The careful transcript has other line numbers than the live one the summary was made from.
+    @Test func anOldSummaryIsMarkedAsOne() async throws {
+        let b = Bench(), id = try Self.long(b)
+        try b.store.saveSummary(id, "# Office move\n\nThey pay the deposit [5]\n", madeBy: "x")
+        #expect(await b.run("summary", "last").err == "")
+        #expect(await !b.run("doctor").out.contains("no summary yet"))
+        try b.store.replaceTranscript(id, with: [line(1, "Me", 0, "Not heard before")] + b.store.transcript(id), madeBy: "careful")
+        let said = await b.run("summary", "last")
+        #expect(said.code == 0 && said.out.contains("They pay the deposit [5]") && said.err.contains("changed after this summary was made"), "\(said)")
+        #expect((await b.run("summary", "last", "--json").json["note"] as? String)?.contains("changed after") == true)
+        #expect(await b.run("show", "last").out.contains("changed after this summary was made"))
+    }
+
     @Test func summaryNotesFactsAndPaths() async throws {
         let (b, id) = try Self.filled()
         #expect(await b.run("summary", "office").out == "# Office move\n\nThey pay the deposit [2]\n")
@@ -156,12 +175,32 @@ import MeetingKit
         (["show"], "Which meeting?"), (["show", "office", "move"], "one word too many"), (["transcript", "office", "--lines", "3-1"], "--lines must"),
         (["transcript", "office", "--from", "noon"], "is not a time"), (["search"], "What should be searched for?"), (["fly"], "no command \"fly\""),
         (["path", "office", "secrets"], "is not one of"), (["summarise", "office"], "--model"), (["-x"], "no option -x"), (["help", "fly"], "no command \"fly\""),
+        (["--limit", "list"], "--limit needs a value"), (["--model", "summarise"], "--model needs a value"), (["--root", "list"], "--root needs a value"),
     ])
     func aMistakeIsExplained(arguments: [String], sentence: String) async throws {
         let bench = try Self.filled().bench
         let said = await bench.run(arguments)
         #expect(said.code == 2 && said.out == "" && said.err.contains(sentence), "\(said.err)")
         #expect(said.err.split(separator: "\n").count == 1)
+    }
+
+    @Test func optionsMayStandInFrontOfTheCommand() async throws {
+        let bench = try Self.filled().bench
+        let said = await bench.run("--from", "yesterday", "--json", "list", "--limit", "1")
+        #expect(said.code == 0 && (said.json["meetings"] as? [Any])?.count == 1 && said.json["more"] as? Bool == true, "\(said)")
+        // The value of an option may be the name of a command.
+        #expect(await bench.run("--title", "show", "list").err == "No meetings fit.\n")
+    }
+
+    /// What the system throws is a dump of its insides. The owner needs the file and the reason.
+    @Test(.enabled(if: geteuid() != 0, "root may read everything"))
+    func errorsOfTheSystemAreSentencesToo() async throws {
+        let (b, id) = try Self.filled(), notes = try b.store.files(id).notes.path
+        #expect(chmod(notes, 0) == 0)
+        let said = await b.run("notes", "office")
+        #expect(said.code == 1 && said.err.hasPrefix("meetings: \(notes): ") && !said.err.contains("Error Domain") && !said.err.contains("UserInfo"), "\(said.err)")
+        let nowhere = await Bench(["MEETINGS_CACHE": "/proc/nowhere"]).run("search", "word")
+        #expect(nowhere.code == 1 && nowhere.err.contains("set MEETINGS_CACHE to a folder") && !nowhere.err.contains("Error Domain"), "\(nowhere.err)")
     }
 
     @Test func helpNamesEveryCommandAndOption() async throws {
@@ -298,6 +337,10 @@ import MeetingKit
         let unknown = await b.run("summarise", "office", "--model", "other", "--server", without.address)
         #expect(unknown.code == 1 && unknown.err.contains("small:4b"))
         #expect(await Bench().run("summarise", "last", "--model", "x").code == 1)
+        // Another computer is allowed, but it is said before anything is sent. This name never exists.
+        #expect(!said.err.contains("not encrypted"))
+        let far = await b.run("summarise", "office", "--model", "x", "--server", "http://nowhere.invalid:11434")
+        #expect(far.code == 1 && far.err.hasPrefix("The transcript goes to http://nowhere.invalid:11434, over a connection that is not encrypted.\n"), "\(far.err)")
     }
 
     /// What was said may leave this process only to the Ollama of this machine. A proxy would read all of it.
