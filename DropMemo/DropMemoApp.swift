@@ -139,7 +139,7 @@ final class Job: ObservableObject, Identifiable {
     @Published var model: String = ""                 // blank = not picked: notetaker.py chooses its default
     @Published var denoise = false
     @Published var diarize: DiarizeEngine = .pyannote
-    @Published var asrModel: String = "1.7B"          // 0.6B = faster, 1.7B = accurate
+    @Published var asrModel: String = "main"          // this Mac's voice model (~/.config/local-models.toml), or the reserve by size
     @Published var language: String = ""              // hint for speech ASR (blank = auto, right for a mixed memo)
     @Published var transcriptText: String = ""        // optional: paste a transcript to force-align
     @Published var transcriptURL: URL?                // …or attach one from a file (fallback)
@@ -393,7 +393,7 @@ final class JobQueue: ObservableObject {
         if !model.isEmpty { args += ["--model-llm", model] }   // only when one was picked
         if j.denoise { args.append("--denoise") }
         args += ["--diarize-engine", j.diarize.rawValue]
-        args += ["--model", j.asrModel]              // ASR/align size (0.6B|1.7B)
+        args += ["--model", j.asrModel]              // main, or the reserve by size (0.6B|1.7B)
         let lang = j.language.trimmingCharacters(in: .whitespaces)
         if !lang.isEmpty { args += ["--language", lang] }
         // Optional transcript to force-align (e.g. a Voice Memos export). Pasted
@@ -533,7 +533,7 @@ final class VoiceNote: ObservableObject {
     private var recorder: AVAudioRecorder?
     private var stopWhenStarted = false   // released before the mic was ready
     private var onText: ((String) -> Void)?
-    private var model = "1.7B", language = ""
+    private var model = "main", language = ""
 
     private var file: URL {
         let dir = FileManager.default.temporaryDirectory
@@ -604,13 +604,43 @@ final class VoiceNote: ObservableObject {
 
     struct Failure: Error { let message: String }
 
+    /// What this Mac's own voice model heard (`local-models transcribe`), or nil when it is not
+    /// installed, fails, hangs, hears nothing or does not know the language: then the reserve does it.
+    nonisolated private static func mainModel(_ wav: URL, language: String) -> String? {
+        let proc = Process()
+        proc.executableURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".local/bin/local-models")
+        proc.arguments = ["transcribe", wav.path, "--app", "notetaker"]
+            + (language.isEmpty ? [] : ["--language", language])
+        // Into a file, not a pipe: something it started could hold a pipe open after it was ended.
+        let out = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dropmemo-\(UUID().uuidString).txt")
+        guard FileManager.default.createFile(atPath: out.path, contents: nil,
+                                             attributes: [.posixPermissions: 0o600]),
+              let written = try? FileHandle(forWritingTo: out) else { return nil }
+        defer { try? FileManager.default.removeItem(at: out) }
+        proc.standardOutput = written
+        proc.standardError = FileHandle.nullDevice
+        do { try proc.run() } catch { return nil }
+        // A note takes seconds. Ended after three minutes, or the reserve would never get its turn.
+        let hangs = DispatchWorkItem { if proc.isRunning { kill(proc.processIdentifier, SIGKILL) } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 180, execute: hangs)
+        defer { hangs.cancel() }
+        proc.waitUntilExit()
+        guard proc.terminationReason == .exit, proc.terminationStatus == 0,
+              let text = (try? String(contentsOf: out, encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        return text
+    }
+
     /// `speech transcribe` prints progress, then "Result: <text>".
     nonisolated static func transcribe(_ wav: URL, model: String,
                                        language: String) -> Result<String, Failure> {
+        let lang = language.trimmingCharacters(in: .whitespaces)
+        if model == "main", let text = mainModel(wav, language: lang) { return .success(text) }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        var args = ["speech", "transcribe", wav.path, "--model", model]
-        let lang = language.trimmingCharacters(in: .whitespaces)
+        var args = ["speech", "transcribe", wav.path, "--model", model == "main" ? "1.7B" : model]
         if !lang.isEmpty { args += ["--language", lang] }
         proc.arguments = args
         // A GUI app gets the bare PATH; process.sh does the same for the pipeline.
@@ -983,11 +1013,12 @@ struct MemoView: View {
             .fixedSize()
 
             Picker("ASR", selection: $job.asrModel) {
-                Text("0.6B").tag("0.6B")        // faster
-                Text("1.7B").tag("1.7B")        // accurate
+                Text("Main").tag("main")
+                Text("0.6B").tag("0.6B")
+                Text("1.7B").tag("1.7B")
             }
             .fixedSize()
-            .help("Speech recognition / alignment model — 0.6B is faster, 1.7B more accurate")
+            .help("Speech recognition. Main is the voice model named in ~/.config/local-models.toml; 0.6B and 1.7B are the reserve, the larger one more accurate")
 
             HStack(spacing: 4) {
                 Text("Lang").foregroundColor(.secondary)

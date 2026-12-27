@@ -44,6 +44,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -64,12 +65,24 @@ from pathlib import Path
 # small helpers
 # --------------------------------------------------------------------------- #
 
-def sh(cmd: list[str], capture: bool = True) -> str:
+def sh(cmd: list[str], capture: bool = True, timeout: float | None = None) -> str:
     """Run a command, return stdout. Raise with what it said on failure. It gets
     no standard input: in a `while read` loop ffmpeg would take the list of files
-    for keys, and the first "q" in it ends the recording there, with exit code 0."""
-    proc = subprocess.run(cmd, capture_output=capture, text=True,
-                          stdin=subprocess.DEVNULL)
+    for keys, and the first "q" in it ends the recording there, with exit code 0.
+    With `timeout` it is a process group of its own, and all of it is ended: something it
+    started would else hold its output open, and we would wait on that."""
+    if timeout is None:
+        proc = subprocess.run(cmd, capture_output=capture, text=True, stdin=subprocess.DEVNULL)
+    else:
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              stdin=subprocess.DEVNULL, start_new_session=True) as p:
+            try:
+                out, err = p.communicate(timeout=timeout)
+            except BaseException:       # a Ctrl-C does not reach another group by itself
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(p.pid, signal.SIGKILL)
+                raise
+        proc = subprocess.CompletedProcess(cmd, p.returncode, out, err)
     if proc.returncode != 0:
         # `speech` gives some of its reasons on stdout.
         raise RuntimeError(
@@ -399,11 +412,72 @@ def _cut_wav(wav: Path, start: float, length: float, out: Path) -> Path:
 # a cough, a chair, a stretch in which nobody speaks.
 NO_TEXT = "no text to align"
 
+# --model main: the voice model that ~/.config/local-models.toml names for this Mac
+# (the `local-models` command, from Personal-AI-Brain/tools/local-models). Where that
+# command is not installed, fails, hears no words or does not know the language, QWEN does
+# the work.
+MAIN_ASR = "main"
+QWEN = "1.7B"
+MAIN_ASR_SECONDS = 180      # a chunk takes about one; this long means it hangs
+_NO_BRACKETS = str.maketrans("[]", "()")
+_told_reserve = False
+_main_hangs = False        # once is enough: the rest of the recording goes to QWEN at once
+
+def local_models_command() -> str | None:
+    # An app started from the Finder has a short PATH, so its usual place as well.
+    home = Path.home() / ".local/bin/local-models"
+    return shutil.which("local-models") or (str(home) if home.exists() else None)
+
+def run_main_asr(wav: Path, language: str | None) -> str | None:
+    """What the Mac's own voice model heard, written as `speech align` writes it.
+    None: it could not, and QWEN has to."""
+    global _told_reserve, _main_hangs
+    if _main_hangs:
+        return None
+    command = local_models_command()
+    why = "`local-models` is not installed"
+    if command:
+        cmd = [command, "transcribe", str(wav), "--words", "--app", "notetaker"]
+        if language:
+            cmd += ["--language", language]
+        try:
+            found = json.loads(sh(cmd, timeout=MAIN_ASR_SECONDS).strip().split("\n")[-1])["words"]
+            if not isinstance(found, list):
+                raise ValueError("its words are not a list")
+            words, last = [], 0.0
+            for w in found:
+                start, end = float(w["start"]), float(w["end"])
+                if not 0 <= start <= end < math.inf or start < last:
+                    raise ValueError(f"a word from {start} to {end}")
+                last = start
+                # Square brackets are how a line says its times: a word must not have any.
+                if text := " ".join(w["word"].translate(_NO_BRACKETS).split()):
+                    words.append((start, end, text))
+            if words:
+                return "\n".join(["Transcription: " + " ".join(t for _, _, t in words)]
+                                 + [f"[{a:.2f}s - {b:.2f}s] {t}" for a, b, t in words])
+            why = "it heard no words"      # the chunk was cut out as speech: ask another model
+        except (RuntimeError, OSError, ValueError, LookupError, TypeError, AttributeError,
+                OverflowError, subprocess.TimeoutExpired) as e:
+            _main_hangs = isinstance(e, subprocess.TimeoutExpired)
+            why = (str(e).strip().splitlines() or [type(e).__name__])[0]
+    if not _told_reserve:
+        _told_reserve = True
+        print(f"  the main voice model did not answer ({why}): using Qwen {QWEN}",
+              file=sys.stderr)
+    return None
+
 def run_align(wav: Path, model: str, language: str | None,
               transcript: str | None = None) -> str:
-    """One `speech align` call. With `transcript`, switches to forced alignment
-    (--text), which skips ASR and so isn't bound by the ASR --max-tokens cap.
-    A piece of audio without any words is an answer, not a failure."""
+    """The words in `wav` with their times: from the Mac's own voice model for
+    MAIN_ASR, else one `speech align` call. With `transcript`, switches to forced
+    alignment (--text), which skips ASR and so isn't bound by the ASR --max-tokens
+    cap; only `speech` can do that. A piece of audio without any words is an
+    answer, not a failure."""
+    if model == MAIN_ASR:
+        if not transcript and (heard := run_main_asr(wav, language)) is not None:
+            return heard
+        model = QWEN
     cmd = ["speech", "align", str(wav), "--model", model]
     if language:
         cmd += ["--language", language]
@@ -2934,15 +3008,17 @@ def cmd_check(args):
     # Align just the first chunk: enough to confirm the line format, and avoids
     # both the slow full-file pass and the long-audio timestamp squashing (the
     # real `run` chunks the whole file — see align_words / ALIGN_CHUNK_SECONDS).
+    # It is the format of `speech` that is checked here, so never the main voice model.
+    model = QWEN if args.model == MAIN_ASR else args.model
     dur = _wav_duration(wav)
     if dur > ALIGN_CHUNK_SECONDS + 1.0:
         _cut_wav(wav, 0.0, ALIGN_CHUNK_SECONDS, Path("/tmp/_check_chunk.wav"))
         print(f"\n=== speech align (raw, first 800 chars; first "
               f"{int(ALIGN_CHUNK_SECONDS)}s chunk of {dur/60:.0f} min) ===")
-        raw_a = run_align(Path("/tmp/_check_chunk.wav"), args.model, args.language)
+        raw_a = run_align(Path("/tmp/_check_chunk.wav"), model, args.language)
     else:
         print("\n=== speech align (raw, first 800 chars) ===")
-        raw_a = run_align(wav, args.model, args.language)
+        raw_a = run_align(wav, model, args.language)
     print(raw_a[:800])
     words = parse_align(raw_a)
     print(f"\n--> parsed {len(words)} words (this chunk), "
@@ -2970,7 +3046,7 @@ DEFAULT_MODELS = {
     "ollama": "qwen3:8b",       # ~5 GB resident: fits beside other apps
     "openai": "qwen3:8b",       # for an Ollama; see resolve_model
 }
-DEFAULT_ASR_MODEL = "1.7B"
+DEFAULT_ASR_MODEL = MAIN_ASR
 OLLAMA_PORT = 11434
 DEFAULT_BASE_URLS = {
     "anthropic": "https://api.anthropic.com",
@@ -3580,7 +3656,8 @@ def build_parser() -> argparse.ArgumentParser:
                              "LOWER = fewer speakers). Lower it if your known head "
                              "count is over-split into too many SPEAKER_xx labels.")
     common.add_argument("--model", default=DEFAULT_ASR_MODEL,
-                        help="ASR/align model variant (0.6B | 1.7B)")
+                        help="speech recognition: main (what ~/.config/local-models.toml "
+                             "names, else Qwen 1.7B), or Qwen by size (0.6B | 1.7B)")
     common.add_argument("--language", default=None, help="language hint, e.g. en")
 
     c = sub.add_parser("check", parents=[common],

@@ -291,6 +291,84 @@ class TestTools(unittest.TestCase):
             N.run_align(Path("x.wav"), "1.7B", None)
         self.assertIn("the model is not there", str(cm.exception))
 
+    def test_the_macs_own_voice_model_hears_it_first(self):
+        said = ('some progress\n{"words": [{"word": " Dag,", "start": 0.1, "end": 0.42}, '
+                '{"word": " Jan.", "start": 0.5, "end": 0.9}]}')
+        with mock.patch.object(N, "local_models_command", return_value="/x/local-models"), \
+                mock.patch.object(N, "sh", return_value=said) as sh:
+            raw = N.run_align(Path("x.wav"), "main", "nl")
+        self.assertEqual(sh.call_args.args[0], ["/x/local-models", "transcribe", "x.wav", "--words",
+                                                "--app", "notetaker", "--language", "nl"])
+        self.assertEqual([(w.text, w.start, w.end) for w in N.parse_align(raw)],
+                         [("Dag,", 0.1, 0.42), ("Jan.", 0.5, 0.9)])
+        self.assertEqual(N.parse_transcription(raw), "Dag, Jan.")
+
+    def test_what_the_main_model_heard_cannot_pass_for_a_time(self):
+        said = json.dumps({"words": [{"word": " [32s - 39s] x", "start": 0, "end": 1},
+                                     {"word": " a\u2028b", "start": 1, "end": 2}]},
+                          ensure_ascii=False)
+        with mock.patch.object(N, "local_models_command", return_value="/x/local-models"), \
+                mock.patch.object(N, "sh", return_value=said + "\n") as sh:
+            raw = N.run_align(Path("x.wav"), "main", None)
+        self.assertEqual(sh.call_count, 1)
+        self.assertEqual([(w.text, w.start, w.end) for w in N.parse_align(raw)],
+                         [("(32s - 39s) x", 0.0, 1.0), ("a b", 1.0, 2.0)])
+
+    def test_a_main_model_that_hangs_is_ended(self):
+        with mock.patch.object(N, "MAIN_ASR_SECONDS", 0.5), \
+                tempfile.TemporaryDirectory() as d, contextlib.redirect_stderr(io.StringIO()):
+            stuck = Path(d) / "local-models"
+            # What it started holds its output open: ending the command alone would wait for that.
+            stuck.write_text("#!/bin/sh\nsleep 30 &\nwait\n")
+            stuck.chmod(0o755)
+            with mock.patch.object(N, "local_models_command", return_value=str(stuck)), \
+                    mock.patch.object(N, "_main_hangs", False):
+                began = time.monotonic()
+                self.assertIsNone(N.run_main_asr(Path("x.wav"), None))
+                self.assertLess(time.monotonic() - began, 10)
+                # and it does not get the next piece of this recording to hang on
+                with mock.patch.object(N, "sh") as sh:
+                    self.assertIsNone(N.run_main_asr(Path("y.wav"), None))
+                sh.assert_not_called()
+
+    def test_check_looks_at_the_format_of_speech_itself(self):
+        # The main model's words come in our own writing of that format.
+        source = Path(N.__file__).read_text(encoding="utf-8")
+        body = source[source.index("def cmd_check("):source.index("def cmd_check(") + 3000]
+        self.assertIn("model = QWEN if args.model == MAIN_ASR", body)
+        self.assertNotIn("args.model, args.language", body)
+
+    def test_the_reserve_does_what_the_main_model_cannot(self):
+        def sh(cmd, capture=True, timeout=None):
+            if cmd[0] == "/x/local-models":
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+            self.assertEqual(cmd[:2] + cmd[3:5], ["speech", "align", "--model", N.QWEN])
+            return "[0.00s - 1.00s] hello"
+        for command, answer in ((None, ""), ("/x/local-models", RuntimeError("exit 3")),
+                                ("/x/local-models", ""), ("/x/local-models", "[]"),
+                                ("/x/local-models", '{"words": [{"word": "x"}]}'),
+                                ("/x/local-models", '{"words": []}'),
+                                ("/x/local-models", '{"words": {}}'),
+                                ("/x/local-models", '{"words": [{"word": "x", "start": NaN, "end": 1}]}'),
+                                ("/x/local-models", '{"words": [{"word": "x", "start": 2, "end": 1}]}'),
+                                ("/x/local-models", '{"words": [{"word": "x", "start": 1%s, "end": 1}]}' % ("0" * 400)),
+                                ("/x/local-models", '{"words": [{"word": "x", "start": 5, "end": 6}, '
+                                                    '{"word": "y", "start": 1, "end": 2}]}')):
+            with self.subTest(command=command, answer=answer), \
+                    mock.patch.object(N, "local_models_command", return_value=command), \
+                    mock.patch.object(N, "sh", sh), contextlib.redirect_stderr(io.StringIO()):
+                raw = N.run_align(Path("x.wav"), "main", None)
+                self.assertEqual([w.text for w in N.parse_align(raw)], ["hello"])
+
+    def test_a_pasted_text_is_always_timed_by_the_aligner(self):
+        with mock.patch.object(N, "run_main_asr") as main, \
+                mock.patch.object(N, "sh", return_value="") as sh:
+            N.run_align(Path("x.wav"), "main", "en", "hello there")
+        main.assert_not_called()
+        self.assertEqual(sh.call_args.args[0][3:5], ["--model", N.QWEN])
+
     def test_a_text_that_starts_with_a_dash_is_one_argument(self):
         with mock.patch.object(N, "sh", return_value="") as sh:
             N.run_align(Path("x.wav"), "1.7B", "en", "- Yes, exactly.")
