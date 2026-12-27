@@ -64,12 +64,12 @@ from pathlib import Path
 # small helpers
 # --------------------------------------------------------------------------- #
 
-def sh(cmd: list[str], capture: bool = True) -> str:
+def sh(cmd: list[str], capture: bool = True, timeout: float | None = None) -> str:
     """Run a command, return stdout. Raise with what it said on failure. It gets
     no standard input: in a `while read` loop ffmpeg would take the list of files
     for keys, and the first "q" in it ends the recording there, with exit code 0."""
     proc = subprocess.run(cmd, capture_output=capture, text=True,
-                          stdin=subprocess.DEVNULL)
+                          stdin=subprocess.DEVNULL, timeout=timeout)
     if proc.returncode != 0:
         # `speech` gives some of its reasons on stdout.
         raise RuntimeError(
@@ -401,9 +401,12 @@ NO_TEXT = "no text to align"
 
 # --model main: the voice model that ~/.config/local-models.toml names for this Mac
 # (the `local-models` command, from Personal-AI-Brain/tools/local-models). Where that
-# command is not installed, fails, or does not know the language, QWEN does the work.
+# command is not installed, fails, hears no words or does not know the language, QWEN does
+# the work.
 MAIN_ASR = "main"
 QWEN = "1.7B"
+MAIN_ASR_SECONDS = 180      # a chunk takes about one; this long means it hangs
+_NO_BRACKETS = str.maketrans("[]", "()")
 _told_reserve = False
 
 def local_models_command() -> str | None:
@@ -422,14 +425,23 @@ def run_main_asr(wav: Path, language: str | None) -> str | None:
         if language:
             cmd += ["--language", language]
         try:
-            words = json.loads(sh(cmd).splitlines()[-1])["words"]
-            words = [(float(w["start"]), float(w["end"]), " ".join(w["word"].split()))
-                     for w in words if w["word"].strip()]
-            if not words:
-                return NO_TEXT
-            return "\n".join(["Transcription: " + " ".join(t for _, _, t in words)]
-                             + [f"[{a:.2f}s - {b:.2f}s] {t}" for a, b, t in words])
-        except (RuntimeError, OSError, ValueError, LookupError, TypeError, AttributeError) as e:
+            found = json.loads(sh(cmd, timeout=MAIN_ASR_SECONDS).strip().split("\n")[-1])["words"]
+            if not isinstance(found, list):
+                raise ValueError("its words are not a list")
+            words = []
+            for w in found:
+                start, end = float(w["start"]), float(w["end"])
+                if not 0 <= start <= end < math.inf:
+                    raise ValueError(f"a word from {start} to {end}")
+                # Square brackets are how a line says its times: a word must not have any.
+                if text := " ".join(w["word"].translate(_NO_BRACKETS).split()):
+                    words.append((start, end, text))
+            if words:
+                return "\n".join(["Transcription: " + " ".join(t for _, _, t in words)]
+                                 + [f"[{a:.2f}s - {b:.2f}s] {t}" for a, b, t in words])
+            why = "it heard no words"      # the chunk was cut out as speech: ask another model
+        except (RuntimeError, OSError, ValueError, LookupError, TypeError, AttributeError,
+                subprocess.TimeoutExpired) as e:
             why = (str(e).strip().splitlines() or [type(e).__name__])[0]
     if not _told_reserve:
         _told_reserve = True
@@ -2978,15 +2990,17 @@ def cmd_check(args):
     # Align just the first chunk: enough to confirm the line format, and avoids
     # both the slow full-file pass and the long-audio timestamp squashing (the
     # real `run` chunks the whole file — see align_words / ALIGN_CHUNK_SECONDS).
+    # It is the format of `speech` that is checked here, so never the main voice model.
+    model = QWEN if args.model == MAIN_ASR else args.model
     dur = _wav_duration(wav)
     if dur > ALIGN_CHUNK_SECONDS + 1.0:
         _cut_wav(wav, 0.0, ALIGN_CHUNK_SECONDS, Path("/tmp/_check_chunk.wav"))
         print(f"\n=== speech align (raw, first 800 chars; first "
               f"{int(ALIGN_CHUNK_SECONDS)}s chunk of {dur/60:.0f} min) ===")
-        raw_a = run_align(Path("/tmp/_check_chunk.wav"), args.model, args.language)
+        raw_a = run_align(Path("/tmp/_check_chunk.wav"), model, args.language)
     else:
         print("\n=== speech align (raw, first 800 chars) ===")
-        raw_a = run_align(wav, args.model, args.language)
+        raw_a = run_align(wav, model, args.language)
     print(raw_a[:800])
     words = parse_align(raw_a)
     print(f"\n--> parsed {len(words)} words (this chunk), "

@@ -24,7 +24,8 @@ audio.m4a
   ├─ speech denoise    → clean.wav            (optional, good for calls)
   ├─ speech diarize    → who spoke when        (turns)
   ├─ speech vad        → where the speech is   (silence is never transcribed)
-  ├─ speech align      → word-level timestamps (words), ~60s of speech a call
+  ├─ local-models      → word-level timestamps (words), ~60s of speech a call
+  │                      (or speech align: the reserve, and for a pasted transcript)
   ├─ bucket            → speaker segments       [local, no model]
   ├─ pipeline.json     → saved here, before the first LLM call
   ├─ LLM relabel       → SPEAKER_00 → "Tom", flag low-confidence  [text only]
@@ -413,7 +414,7 @@ Speech recognition (`--model`) defaults to `main`: the voice model that
 `~/.config/local-models.toml` names for this Mac, through the `local-models` command
 (Personal-AI-Brain, `tools/local-models`). Since 2026-12-27 that is Cohere Transcribe 2 Nano. A saved
 14-minute call took this pipeline 15 s and came to 2,064 words, against Qwen's 2,098, with about
-1 GB of memory against 6 to 7 GB. Qwen `1.7B` takes over when that command is missing, fails or does not know the
+1 GB of memory against 6 to 7 GB. Qwen `1.7B` takes over when that command is missing, fails, hears no words or does not know the
 language, and always times a pasted transcript. Set `--language` for a call in a language outside
 its 14 (ar de el en es fr it ja ko nl pl pt vi zh): it cannot tell by itself that it does not know one.
 

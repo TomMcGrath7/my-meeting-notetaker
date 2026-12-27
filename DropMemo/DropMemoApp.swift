@@ -605,7 +605,7 @@ final class VoiceNote: ObservableObject {
     struct Failure: Error { let message: String }
 
     /// What this Mac's own voice model heard (`local-models transcribe`), or nil when it is not
-    /// installed, fails, or does not know the language: then the reserve does it.
+    /// installed, fails, hangs, hears nothing or does not know the language: then the reserve does it.
     nonisolated private static func mainModel(_ wav: URL, language: String) -> String? {
         let proc = Process()
         proc.executableURL = FileManager.default.homeDirectoryForCurrentUser
@@ -616,10 +616,16 @@ final class VoiceNote: ObservableObject {
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
         do { try proc.run() } catch { return nil }
+        // A note takes seconds. Ended after three minutes, or the reserve would never get its turn.
+        let hangs = DispatchWorkItem { if proc.isRunning { kill(proc.processIdentifier, SIGKILL) } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 180, execute: hangs)
+        defer { hangs.cancel() }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
-        guard proc.terminationStatus == 0 else { return nil }
-        return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard proc.terminationReason == .exit, proc.terminationStatus == 0,
+              let text = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        return text
     }
 
     /// `speech transcribe` prints progress, then "Result: <text>".
