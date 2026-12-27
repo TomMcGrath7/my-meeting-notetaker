@@ -399,11 +399,55 @@ def _cut_wav(wav: Path, start: float, length: float, out: Path) -> Path:
 # a cough, a chair, a stretch in which nobody speaks.
 NO_TEXT = "no text to align"
 
+# --model main: the voice model that ~/.config/local-models.toml names for this Mac
+# (the `local-models` command, from Personal-AI-Brain/tools/local-models). Where that
+# command is not installed, fails, or does not know the language, QWEN does the work.
+MAIN_ASR = "main"
+QWEN = "1.7B"
+_told_reserve = False
+
+def local_models_command() -> str | None:
+    # An app started from the Finder has a short PATH, so its usual place as well.
+    home = Path.home() / ".local/bin/local-models"
+    return shutil.which("local-models") or (str(home) if home.exists() else None)
+
+def run_main_asr(wav: Path, language: str | None) -> str | None:
+    """What the Mac's own voice model heard, written as `speech align` writes it.
+    None: it could not, and QWEN has to."""
+    global _told_reserve
+    command = local_models_command()
+    why = "`local-models` is not installed"
+    if command:
+        cmd = [command, "transcribe", str(wav), "--words", "--app", "notetaker"]
+        if language:
+            cmd += ["--language", language]
+        try:
+            words = json.loads(sh(cmd).splitlines()[-1])["words"]
+            words = [(float(w["start"]), float(w["end"]), " ".join(w["word"].split()))
+                     for w in words if w["word"].strip()]
+            if not words:
+                return NO_TEXT
+            return "\n".join(["Transcription: " + " ".join(t for _, _, t in words)]
+                             + [f"[{a:.2f}s - {b:.2f}s] {t}" for a, b, t in words])
+        except (RuntimeError, OSError, ValueError, LookupError, TypeError, AttributeError) as e:
+            why = (str(e).strip().splitlines() or [type(e).__name__])[0]
+    if not _told_reserve:
+        _told_reserve = True
+        print(f"  the main voice model did not answer ({why}): using Qwen {QWEN}",
+              file=sys.stderr)
+    return None
+
 def run_align(wav: Path, model: str, language: str | None,
               transcript: str | None = None) -> str:
-    """One `speech align` call. With `transcript`, switches to forced alignment
-    (--text), which skips ASR and so isn't bound by the ASR --max-tokens cap.
-    A piece of audio without any words is an answer, not a failure."""
+    """The words in `wav` with their times: from the Mac's own voice model for
+    MAIN_ASR, else one `speech align` call. With `transcript`, switches to forced
+    alignment (--text), which skips ASR and so isn't bound by the ASR --max-tokens
+    cap; only `speech` can do that. A piece of audio without any words is an
+    answer, not a failure."""
+    if model == MAIN_ASR:
+        if not transcript and (heard := run_main_asr(wav, language)) is not None:
+            return heard
+        model = QWEN
     cmd = ["speech", "align", str(wav), "--model", model]
     if language:
         cmd += ["--language", language]
@@ -2970,7 +3014,7 @@ DEFAULT_MODELS = {
     "ollama": "qwen3:8b",       # ~5 GB resident: fits beside other apps
     "openai": "qwen3:8b",       # for an Ollama; see resolve_model
 }
-DEFAULT_ASR_MODEL = "1.7B"
+DEFAULT_ASR_MODEL = MAIN_ASR
 OLLAMA_PORT = 11434
 DEFAULT_BASE_URLS = {
     "anthropic": "https://api.anthropic.com",
@@ -3580,7 +3624,8 @@ def build_parser() -> argparse.ArgumentParser:
                              "LOWER = fewer speakers). Lower it if your known head "
                              "count is over-split into too many SPEAKER_xx labels.")
     common.add_argument("--model", default=DEFAULT_ASR_MODEL,
-                        help="ASR/align model variant (0.6B | 1.7B)")
+                        help="speech recognition: main (what ~/.config/local-models.toml "
+                             "names, else Qwen 1.7B), or Qwen by size (0.6B | 1.7B)")
     common.add_argument("--language", default=None, help="language hint, e.g. en")
 
     c = sub.add_parser("check", parents=[common],

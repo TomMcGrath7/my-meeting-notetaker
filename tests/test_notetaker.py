@@ -291,6 +291,48 @@ class TestTools(unittest.TestCase):
             N.run_align(Path("x.wav"), "1.7B", None)
         self.assertIn("the model is not there", str(cm.exception))
 
+    def test_the_macs_own_voice_model_hears_it_first(self):
+        said = ('some progress\n{"words": [{"word": " Dag,", "start": 0.1, "end": 0.42}, '
+                '{"word": " Jan.", "start": 0.5, "end": 0.9}]}')
+        with mock.patch.object(N, "local_models_command", return_value="/x/local-models"), \
+                mock.patch.object(N, "sh", return_value=said) as sh:
+            raw = N.run_align(Path("x.wav"), "main", "nl")
+        self.assertEqual(sh.call_args.args[0], ["/x/local-models", "transcribe", "x.wav", "--words",
+                                                "--app", "notetaker", "--language", "nl"])
+        self.assertEqual([(w.text, w.start, w.end) for w in N.parse_align(raw)],
+                         [("Dag,", 0.1, 0.42), ("Jan.", 0.5, 0.9)])
+        self.assertEqual(N.parse_transcription(raw), "Dag, Jan.")
+
+    def test_silence_for_the_macs_own_model_is_an_answer(self):
+        with mock.patch.object(N, "local_models_command", return_value="/x/local-models"), \
+                mock.patch.object(N, "sh", return_value='{"words": []}') as sh:
+            self.assertEqual(N.parse_align(N.run_align(Path("x.wav"), "main", None)), [])
+        self.assertEqual(sh.call_count, 1)
+
+    def test_the_reserve_does_what_the_main_model_cannot(self):
+        def sh(cmd, capture=True):
+            if cmd[0] == "/x/local-models":
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+            self.assertEqual(cmd[:2] + cmd[3:5], ["speech", "align", "--model", N.QWEN])
+            return "[0.00s - 1.00s] hello"
+        for command, answer in ((None, ""), ("/x/local-models", RuntimeError("exit 3")),
+                                ("/x/local-models", ""), ("/x/local-models", "[]"),
+                                ("/x/local-models", '{"words": [{"word": "x"}]}')):
+            with self.subTest(command=command, answer=answer), \
+                    mock.patch.object(N, "local_models_command", return_value=command), \
+                    mock.patch.object(N, "sh", sh), contextlib.redirect_stderr(io.StringIO()):
+                raw = N.run_align(Path("x.wav"), "main", None)
+                self.assertEqual([w.text for w in N.parse_align(raw)], ["hello"])
+
+    def test_a_pasted_text_is_always_timed_by_the_aligner(self):
+        with mock.patch.object(N, "run_main_asr") as main, \
+                mock.patch.object(N, "sh", return_value="") as sh:
+            N.run_align(Path("x.wav"), "main", "en", "hello there")
+        main.assert_not_called()
+        self.assertEqual(sh.call_args.args[0][3:5], ["--model", N.QWEN])
+
     def test_a_text_that_starts_with_a_dash_is_one_argument(self):
         with mock.patch.object(N, "sh", return_value="") as sh:
             N.run_align(Path("x.wav"), "1.7B", "en", "- Yes, exactly.")

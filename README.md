@@ -409,7 +409,13 @@ defaults` prints this list (`--json` for a program):
 | `ollama` | `qwen3:8b` | on this machine, about 5 GB of RAM |
 | `openai` | `qwen3:8b` | when an Ollama is behind it; for any other server name the model yourself |
 
-Speech recognition (`--model`) defaults to `1.7B`.
+Speech recognition (`--model`) defaults to `main`: the voice model that
+`~/.config/local-models.toml` names for this Mac, through the `local-models` command
+(Personal-AI-Brain, `tools/local-models`). Since 2026-12-27 that is Cohere Transcribe 2 Nano. A saved
+14-minute call took this pipeline 15 s and came to 2,064 words, against Qwen's 2,098, with about
+1 GB of memory against 6 to 7 GB. Qwen `1.7B` takes over when that command is missing, fails or does not know the
+language, and always times a pasted transcript. Set `--language` for a call in a language outside
+its 14 (ar de el en es fr it ja ko nl pl pt vi zh): it cannot tell by itself that it does not know one.
 
 To pick another: `--model-llm <name>`, the model field in DropMemo, or
 `CLAUDE_MODEL` / `OLLAMA_MODEL` for `process.sh`.
@@ -547,7 +553,8 @@ through. `--llm-backend claude-cli` has no such limit.
   of the words) is reassigned to the nearest named speaker and flagged `⚠️`. To cut it at the source, lower
   `--cluster-threshold` (speech default 0.715; lower = fewer speakers) toward
   your known head count.
-- **ASR size:** `--model 0.6B` is faster, `1.7B` (default) more accurate.
+- **Speech model:** `--model main` (default) is this Mac's own choice; `1.7B` and `0.6B` are Qwen,
+  the larger one more accurate.
 - **Bad attribution?** The single biggest lever is the `context:` block — add
   roles and who-asks-vs-answers. The model is told to *flag* rather than guess
   when unsure, so trust the `⚠️` marks and skim those in the audio. The roster
