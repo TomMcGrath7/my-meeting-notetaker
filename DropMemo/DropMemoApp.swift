@@ -612,18 +612,23 @@ final class VoiceNote: ObservableObject {
             .appendingPathComponent(".local/bin/local-models")
         proc.arguments = ["transcribe", wav.path, "--app", "notetaker"]
             + (language.isEmpty ? [] : ["--language", language])
-        let pipe = Pipe()
-        proc.standardOutput = pipe
+        // Into a file, not a pipe: something it started could hold a pipe open after it was ended.
+        let out = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dropmemo-\(UUID().uuidString).txt")
+        guard FileManager.default.createFile(atPath: out.path, contents: nil,
+                                             attributes: [.posixPermissions: 0o600]),
+              let written = try? FileHandle(forWritingTo: out) else { return nil }
+        defer { try? FileManager.default.removeItem(at: out) }
+        proc.standardOutput = written
         proc.standardError = FileHandle.nullDevice
         do { try proc.run() } catch { return nil }
         // A note takes seconds. Ended after three minutes, or the reserve would never get its turn.
         let hangs = DispatchWorkItem { if proc.isRunning { kill(proc.processIdentifier, SIGKILL) } }
         DispatchQueue.global().asyncAfter(deadline: .now() + 180, execute: hangs)
         defer { hangs.cancel() }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
         guard proc.terminationReason == .exit, proc.terminationStatus == 0,
-              let text = String(data: data, encoding: .utf8)?
+              let text = (try? String(contentsOf: out, encoding: .utf8))?
                 .trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
         return text
     }

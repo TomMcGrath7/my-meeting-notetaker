@@ -318,10 +318,18 @@ class TestTools(unittest.TestCase):
         with mock.patch.object(N, "MAIN_ASR_SECONDS", 0.5), \
                 tempfile.TemporaryDirectory() as d, contextlib.redirect_stderr(io.StringIO()):
             stuck = Path(d) / "local-models"
-            stuck.write_text("#!/bin/sh\nexec sleep 30\n")
+            # What it started holds its output open: ending the command alone would wait for that.
+            stuck.write_text("#!/bin/sh\nsleep 30 &\nwait\n")
             stuck.chmod(0o755)
-            with mock.patch.object(N, "local_models_command", return_value=str(stuck)):
+            with mock.patch.object(N, "local_models_command", return_value=str(stuck)), \
+                    mock.patch.object(N, "_main_hangs", False):
+                began = time.monotonic()
                 self.assertIsNone(N.run_main_asr(Path("x.wav"), None))
+                self.assertLess(time.monotonic() - began, 10)
+                # and it does not get the next piece of this recording to hang on
+                with mock.patch.object(N, "sh") as sh:
+                    self.assertIsNone(N.run_main_asr(Path("y.wav"), None))
+                sh.assert_not_called()
 
     def test_check_looks_at_the_format_of_speech_itself(self):
         # The main model's words come in our own writing of that format.
@@ -344,7 +352,10 @@ class TestTools(unittest.TestCase):
                                 ("/x/local-models", '{"words": []}'),
                                 ("/x/local-models", '{"words": {}}'),
                                 ("/x/local-models", '{"words": [{"word": "x", "start": NaN, "end": 1}]}'),
-                                ("/x/local-models", '{"words": [{"word": "x", "start": 2, "end": 1}]}')):
+                                ("/x/local-models", '{"words": [{"word": "x", "start": 2, "end": 1}]}'),
+                                ("/x/local-models", '{"words": [{"word": "x", "start": 1%s, "end": 1}]}' % ("0" * 400)),
+                                ("/x/local-models", '{"words": [{"word": "x", "start": 5, "end": 6}, '
+                                                    '{"word": "y", "start": 1, "end": 2}]}')):
             with self.subTest(command=command, answer=answer), \
                     mock.patch.object(N, "local_models_command", return_value=command), \
                     mock.patch.object(N, "sh", sh), contextlib.redirect_stderr(io.StringIO()):

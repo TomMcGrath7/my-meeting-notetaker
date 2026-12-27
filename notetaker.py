@@ -44,6 +44,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -67,9 +68,21 @@ from pathlib import Path
 def sh(cmd: list[str], capture: bool = True, timeout: float | None = None) -> str:
     """Run a command, return stdout. Raise with what it said on failure. It gets
     no standard input: in a `while read` loop ffmpeg would take the list of files
-    for keys, and the first "q" in it ends the recording there, with exit code 0."""
-    proc = subprocess.run(cmd, capture_output=capture, text=True,
-                          stdin=subprocess.DEVNULL, timeout=timeout)
+    for keys, and the first "q" in it ends the recording there, with exit code 0.
+    With `timeout` it is a process group of its own, and all of it is ended: something it
+    started would else hold its output open, and we would wait on that."""
+    if timeout is None:
+        proc = subprocess.run(cmd, capture_output=capture, text=True, stdin=subprocess.DEVNULL)
+    else:
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              stdin=subprocess.DEVNULL, start_new_session=True) as p:
+            try:
+                out, err = p.communicate(timeout=timeout)
+            except BaseException:       # a Ctrl-C does not reach another group by itself
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(p.pid, signal.SIGKILL)
+                raise
+        proc = subprocess.CompletedProcess(cmd, p.returncode, out, err)
     if proc.returncode != 0:
         # `speech` gives some of its reasons on stdout.
         raise RuntimeError(
@@ -408,6 +421,7 @@ QWEN = "1.7B"
 MAIN_ASR_SECONDS = 180      # a chunk takes about one; this long means it hangs
 _NO_BRACKETS = str.maketrans("[]", "()")
 _told_reserve = False
+_main_hangs = False        # once is enough: the rest of the recording goes to QWEN at once
 
 def local_models_command() -> str | None:
     # An app started from the Finder has a short PATH, so its usual place as well.
@@ -417,7 +431,9 @@ def local_models_command() -> str | None:
 def run_main_asr(wav: Path, language: str | None) -> str | None:
     """What the Mac's own voice model heard, written as `speech align` writes it.
     None: it could not, and QWEN has to."""
-    global _told_reserve
+    global _told_reserve, _main_hangs
+    if _main_hangs:
+        return None
     command = local_models_command()
     why = "`local-models` is not installed"
     if command:
@@ -428,11 +444,12 @@ def run_main_asr(wav: Path, language: str | None) -> str | None:
             found = json.loads(sh(cmd, timeout=MAIN_ASR_SECONDS).strip().split("\n")[-1])["words"]
             if not isinstance(found, list):
                 raise ValueError("its words are not a list")
-            words = []
+            words, last = [], 0.0
             for w in found:
                 start, end = float(w["start"]), float(w["end"])
-                if not 0 <= start <= end < math.inf:
+                if not 0 <= start <= end < math.inf or start < last:
                     raise ValueError(f"a word from {start} to {end}")
+                last = start
                 # Square brackets are how a line says its times: a word must not have any.
                 if text := " ".join(w["word"].translate(_NO_BRACKETS).split()):
                     words.append((start, end, text))
@@ -441,7 +458,8 @@ def run_main_asr(wav: Path, language: str | None) -> str | None:
                                  + [f"[{a:.2f}s - {b:.2f}s] {t}" for a, b, t in words])
             why = "it heard no words"      # the chunk was cut out as speech: ask another model
         except (RuntimeError, OSError, ValueError, LookupError, TypeError, AttributeError,
-                subprocess.TimeoutExpired) as e:
+                OverflowError, subprocess.TimeoutExpired) as e:
+            _main_hangs = isinstance(e, subprocess.TimeoutExpired)
             why = (str(e).strip().splitlines() or [type(e).__name__])[0]
     if not _told_reserve:
         _told_reserve = True
