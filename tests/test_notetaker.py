@@ -1121,6 +1121,38 @@ class TestNoProxyForThisMachine(unittest.TestCase):
             self.assertEqual(out, "notes")
             self.assertIn(b"PRIVATE", at_model[0][3])
 
+    def _post_with_a_proxy_set(self, url_of):
+        """One _post() with a real recording proxy in the environment and no
+        NO_PROXY. `url_of(server)` is where it goes: (answer, what the server
+        saw, what the proxy saw). urlopen keeps the opener it built first,
+        with the proxies of that moment, so each call here gets a fresh one;
+        retry waits are not waited."""
+        with _Server(lambda *a: (200, {}, {"at": "server"})) as server, \
+                _Server(lambda *a: (200, {}, {"at": "proxy"})) as proxy:
+            env = {k: proxy.url for k in ("http_proxy", "HTTP_PROXY", "all_proxy")}
+            env.update(no_proxy="", NO_PROXY="")
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch.object(N.urllib.request, "_opener", None), \
+                    mock.patch.object(N.time, "sleep", lambda s: None), \
+                    redirect_stderr(io.StringIO()):
+                out = N._post(url_of(server), {"text": "PRIVATE"}, {}, timeout=5)
+            return out, server.seen, proxy.seen
+
+    def test_post_to_this_machine_goes_straight_to_the_server(self):
+        out, at_server, at_proxy = self._post_with_a_proxy_set(
+            lambda s: s.url + "/v1/chat/completions")
+        self.assertEqual(at_proxy, [])
+        self.assertEqual(out, {"at": "server"})
+        self.assertIn(b"PRIVATE", at_server[0][3])
+
+    def test_post_elsewhere_still_goes_through_the_proxy(self):
+        # .invalid never resolves (RFC 2606): only the proxy can answer it.
+        out, at_server, at_proxy = self._post_with_a_proxy_set(
+            lambda s: "http://model.invalid/v1/messages")
+        self.assertEqual(at_server, [])
+        self.assertEqual(out, {"at": "proxy"})
+        self.assertEqual(at_proxy[0][1], "http://model.invalid/v1/messages")
+
 
 @contextlib.contextmanager
 def _elsewhere():
